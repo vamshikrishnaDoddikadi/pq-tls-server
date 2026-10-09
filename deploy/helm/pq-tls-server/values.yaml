@@ -147,6 +147,12 @@ server:
   # "http" rewrites X-Forwarded-* / X-PQ-* headers; "tcp" relays opaque bytes
   mode: http
 
+# Load balancers / ingress controllers in front of the server (IP or CIDR).
+# Their X-Forwarded-For chain is kept and X-Real-IP resolved from it; from
+# any other address these headers are replaced.
+trustedProxies: []
+# - "10.0.0.0/8"
+
 # Must exceed server.drainTimeoutMs (seconds)
 terminationGracePeriodSeconds: 30
 

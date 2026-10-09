@@ -158,6 +158,8 @@ static void print_help(const char *prog) {
     printf("                       [ipv6]:port, unix:/path/to/sock, host:port;weight=N\n");
     printf("  -m, --mode MODE      http (default: rewrites X-Forwarded-*/X-PQ-* headers)\n");
     printf("                       or tcp (opaque byte relay for non-HTTP protocols)\n");
+    printf("  -T, --trusted-proxy LIST  Comma-separated IPs/CIDRs of upstream proxies whose\n");
+    printf("                       X-Forwarded-* headers are kept and extended (repeatable)\n");
     printf("  -g, --groups LIST    TLS key exchange groups, in preference order\n");
     printf("                       (default: X25519MLKEM768:SecP256r1MLKEM768:X25519:P-256)\n");
     printf("  -Q, --require-pq     Refuse clients that cannot do post-quantum key exchange\n");

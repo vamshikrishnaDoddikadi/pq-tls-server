@@ -25,6 +25,7 @@
 #include "../mgmt/log_streamer.h"
 #include "../security/rate_limiter.h"
 #include "../security/acl.h"
+#include "../security/cidr.h"
 #include "../common/crypto_registry.h"
 
 #include <openssl/ssl.h>
@@ -675,6 +676,13 @@ static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
     const int require_pq      = mgr->config->require_pq;
     const int http_mode       = mgr->config->proxy_mode == PQ_PROXY_MODE_HTTP;
     const int access_log      = mgr->config->access_log;
+    pq_cidr_t trusted[PQ_MAX_TRUSTED_PROXIES];
+    int ntrusted = 0;
+    for (int i = 0; http_mode && i < mgr->config->trusted_proxy_count &&
+                    i < PQ_MAX_TRUSTED_PROXIES; i++) {
+        if (pq_cidr_parse(mgr->config->trusted_proxies[i], &trusted[ntrusted]) == 0)
+            ntrusted++;
+    }
     pq_conn_manager_config_unlock(mgr);
 
     int counted_active = 0;
@@ -783,6 +791,8 @@ static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
         .group_name        = group,
         .cipher_name       = cipher ? cipher : "unknown",
         .client_addr       = conn.client_addr,
+        .trusted_proxies   = trusted,
+        .trusted_count     = ntrusted,
         .is_pq             = is_pq,
         .rewrite_http      = http_mode,
         .header_timeout_ms = hs_timeout,

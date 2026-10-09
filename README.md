@@ -223,6 +223,21 @@ are removed (including `_` spellings). Requests with ambiguous framing are
 answered with `400`, oversized heads with `431`, and slow heads with `408`.
 Use `--mode tcp` for non-HTTP protocols.
 
+**Behind a load balancer.** If another proxy sits in front of this server,
+list it as trusted so the real client address survives:
+
+```bash
+pq-tls-server ... --trusted-proxy 10.0.0.0/8      # or [listen] trusted_proxy = 10.0.0.0/8
+```
+
+For connections from a trusted address, the incoming `X-Forwarded-For` chain
+is kept and the proxy's address appended, `X-Real-IP` is the right-most
+address in the chain that is not itself a trusted proxy (so a client cannot
+spoof it by prepending addresses), and `X-Forwarded-Proto`/`-Host`/`-Port`
+and `Forwarded` are passed through. `X-PQ-*` always describes this server's
+own handshake. Connections from any other address are treated as above.
+The ACL and rate limiter still see the TCP peer (the load balancer).
+
 ### Management Dashboard
 
 ```bash

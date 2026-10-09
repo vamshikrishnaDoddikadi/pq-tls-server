@@ -318,6 +318,11 @@ void mgmt_api_config_get(mgmt_api_ctx_t *ctx) {
     jb_object_start(&jb);
     jb_key_str(&jb, "address", cfg->bind_address);
     jb_key_int(&jb, "port", cfg->listen_port);
+    jb_key(&jb, "trusted_proxies");
+    jb_array_start(&jb);
+    for (int i = 0; i < cfg->trusted_proxy_count; i++)
+        jb_val_str(&jb, cfg->trusted_proxies[i]);
+    jb_array_end(&jb);
     jb_object_end(&jb);
 
     /* tls */

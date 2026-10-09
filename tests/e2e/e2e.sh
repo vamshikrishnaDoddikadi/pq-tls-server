@@ -16,6 +16,7 @@ BIN="${1:-$ROOT/build/bin/pq-tls-server}"
 WORK="$(mktemp -d)"
 PORT="${E2E_PORT:-28443}"
 PQ_PORT=$((PORT + 1))
+TRUST_PORT=$((PORT + 2))
 BACKEND_PORT="${E2E_BACKEND_PORT:-28080}"
 PASS=0
 FAIL=0
@@ -184,6 +185,24 @@ elif grep -q "no post-quantum key exchange is available" "$WORK/pq.log"; then
     ok "--require-pq refuses to start without PQ support"
 else
     bad "--require-pq server failed unexpectedly"; cat "$WORK/pq.log"
+fi
+
+echo "== trusted upstream proxy"
+sed -e "s/^port = $PORT/port = $TRUST_PORT/" -e 's/^\[listen\]/[listen]\ntrusted_proxy = 127.0.0.0\/8/' \
+    "$WORK/server.conf" >"$WORK/trust.conf"
+"$BIN" --config "$WORK/trust.conf" >"$WORK/trust.log" 2>&1 &
+PIDS+=($!)
+if wait_port "$TRUST_PORT"; then
+    out=$(curl -sk "https://127.0.0.1:$TRUST_PORT/t" -H "X-Forwarded-For: 1.1.1.1, 203.0.113.9" \
+          -H "X-Real-IP: 6.6.6.6" -H "X-Forwarded-Proto: http" -H "X-PQ-KEM: spoofed")
+    check "trusted peer: chain kept and extended" \
+        'grep -qi "X-Forwarded-For: 1.1.1.1, 203.0.113.9, 127.0.0.1" <<<"$out"'
+    check "trusted peer: X-Real-IP is the right-most untrusted hop" \
+        'grep -qi "X-Real-IP: 203.0.113.9" <<<"$out" && ! grep -q "6.6.6.6" <<<"$out"'
+    check "trusted peer: X-Forwarded-Proto kept, X-PQ-* still replaced" \
+        'grep -qi "X-Forwarded-Proto: http\$" <<<"$(tr -d "\r" <<<"$out")" && ! grep -q "spoofed" <<<"$out"'
+else
+    bad "server with trusted_proxy failed to start"; cat "$WORK/trust.log"
 fi
 
 echo "== shutdown"

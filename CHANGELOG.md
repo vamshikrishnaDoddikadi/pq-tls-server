@@ -47,6 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`[server] drain_timeout`); IPv6 listen and backend addresses.
 - `[tls] require_pq`, `[tls] handshake_timeout`, `[upstream] mode = http|tcp`,
   `--mode`, `X-Forwarded-Proto` / `X-Real-IP` headers, ALPN `http/1.1`.
+- Trusted upstream proxies (`[listen] trusted_proxy`, `--trusted-proxy`):
+  for connections from a load balancer, its `X-Forwarded-For` chain is kept
+  and extended and `X-Real-IP` is resolved from it.
 - Prometheus metrics: `pqtls_pq_available`, `pqtls_pq_required`,
   `pqtls_pq_rejected_total`, `pqtls_rate_limited_total`,
   `pqtls_overload_rejected_total`, `pqtls_bad_requests_total`,

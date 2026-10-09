@@ -264,11 +264,11 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, int idle_timeout_ms,
     if (!buf || !obuf) { result.error = -1; goto done; }
 
     if (info && info->rewrite_http) {
-        char inject[PQ_RW_MAX_INJECT];
-        if (pq_http_render_forward_headers(inject, sizeof(inject), info->client_addr,
-                                           info->group_name, info->cipher_name,
-                                           info->is_pq) < 0 ||
-            !(rw = pq_http_rewriter_new(inject))) {
+        char pq_headers[PQ_RW_MAX_INJECT];
+        if (pq_http_render_pq_headers(pq_headers, sizeof(pq_headers), info->group_name,
+                                      info->cipher_name, info->is_pq) < 0 ||
+            !(rw = pq_http_rewriter_new_forwarding(info->client_addr, info->trusted_proxies,
+                                                   info->trusted_count, pq_headers))) {
             result.error = -1;
             goto done;
         }

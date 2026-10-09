@@ -19,6 +19,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../security/cidr.h"
+
 typedef struct {
     size_t        bytes_from_client;   /* client -> backend */
     size_t        bytes_from_backend;  /* backend -> client */
@@ -39,6 +41,8 @@ typedef struct {
     const char *group_name;          /* e.g. "X25519MLKEM768"                  */
     const char *cipher_name;         /* e.g. "TLS_AES_256_GCM_SHA384"          */
     const char *client_addr;         /* peer IP, for X-Forwarded-For           */
+    const pq_cidr_t *trusted_proxies;/* peers whose X-Forwarded-* are kept     */
+    int         trusted_count;
     int         is_pq;               /* 1 if a post-quantum group was used     */
     int         rewrite_http;        /* 1 = HTTP mode, 0 = opaque TCP relay    */
     int         header_timeout_ms;   /* max time to receive one request head   */

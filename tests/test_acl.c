@@ -13,6 +13,7 @@
 
 /* Include the ACL header */
 #include "../src/security/acl.h"
+#include "../src/security/cidr.h"
 
 /* Simple test framework macros */
 #define TEST(name) static void name(void)
@@ -418,6 +419,40 @@ TEST(test_acl_replace_concurrent) {
 }
 
 /* Run all ACL tests */
+/* Test: shared CIDR helpers (also used for trusted proxies) */
+TEST(test_cidr_helpers) {
+    uint8_t a[16];
+    char text[64];
+    pq_cidr_t list[2];
+
+    ASSERT(pq_cidr_parse_addr("192.0.2.1", a) == 32);
+    ASSERT(pq_cidr_format_addr(a, text, sizeof(text)) == 0);
+    ASSERT(strcmp(text, "192.0.2.1") == 0);
+    ASSERT(pq_cidr_parse_addr("::ffff:192.0.2.1", a) == 128);
+    ASSERT(pq_cidr_format_addr(a, text, sizeof(text)) == 0);
+    ASSERT(strcmp(text, "192.0.2.1") == 0);           /* mapped -> IPv4 form */
+    ASSERT(pq_cidr_parse_addr("2001:DB8:0::1", a) == 128);
+    ASSERT(pq_cidr_format_addr(a, text, sizeof(text)) == 0);
+    ASSERT(strcmp(text, "2001:db8::1") == 0);         /* RFC 5952 */
+    ASSERT(pq_cidr_format_addr(a, text, 4) == -1);
+    ASSERT(pq_cidr_parse_addr("not-an-ip", a) == -1);
+    ASSERT(pq_cidr_parse_addr(NULL, a) == -1);
+
+    ASSERT(pq_cidr_parse("10.0.0.0/8", &list[0]) == 0);
+    ASSERT(pq_cidr_parse("2001:db8::/32", &list[1]) == 0);
+    ASSERT(pq_cidr_parse_addr("10.200.1.1", a) == 32);
+    ASSERT(pq_cidr_list_match(list, 2, a));
+    ASSERT(pq_cidr_parse_addr("2001:db8:1::5", a) == 128);
+    ASSERT(pq_cidr_list_match(list, 2, a));
+    ASSERT(!pq_cidr_list_match(list, 1, a));
+    ASSERT(pq_cidr_parse_addr("11.0.0.1", a) == 32);
+    ASSERT(!pq_cidr_list_match(list, 2, a));
+    ASSERT(!pq_cidr_list_match(list, 0, a));
+    ASSERT(pq_cidr_parse("10.0.0.0/33", &list[0]) == -1);
+    ASSERT(pq_cidr_parse("10.0.0.0/", &list[0]) == -1);
+    PASS("test_cidr_helpers");
+}
+
 int run_acl_tests(void) {
     test_allowlist();
     test_blocklist();
@@ -434,6 +469,7 @@ int run_acl_tests(void) {
     test_unparseable_client();
     test_acl_replace();
     test_acl_replace_concurrent();
+    test_cidr_helpers();
 
     return 0;
 }

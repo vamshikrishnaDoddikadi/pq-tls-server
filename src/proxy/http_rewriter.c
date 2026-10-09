@@ -11,6 +11,7 @@
  */
 
 #include "http_rewriter.h"
+#include "../security/cidr.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -19,6 +20,8 @@
 #include <strings.h>
 
 #define PQ_RW_MAX_LINE 4096  /* chunk-size line or single trailer line */
+#define PQ_RW_MAX_XFF_LINES 16   /* X-Forwarded-For field lines per request */
+#define PQ_RW_MAX_XFF_HOPS  64   /* chain elements examined for X-Real-IP */
 
 typedef enum {
     ST_HEAD,         /* accumulating a request head                 */
@@ -56,6 +59,14 @@ struct pq_http_rewriter {
 
     char          inject[PQ_RW_MAX_INJECT];
     size_t        inject_len;
+
+    /* Forwarding mode (pq_http_rewriter_new_forwarding) */
+    int           fwd;
+    int           peer_trusted;     /* keep and extend the peer's forwarding headers */
+    uint8_t       peer_addr[16];
+    char          peer_text[64];
+    pq_cidr_t     trusted[PQ_RW_MAX_TRUSTED];
+    int           ntrusted;
     unsigned char out[PQ_RW_MAX_HEAD + PQ_RW_MAX_INJECT + 8];
 };
 
@@ -98,16 +109,29 @@ static int name_eq(const unsigned char *name, size_t len, const char *lit) {
     return 1;
 }
 
-/* Headers the proxy owns: removed from client input, set by the proxy. */
+/* Headers the proxy owns. */
+typedef enum {
+    MH_NONE = 0,
+    MH_XFF,          /* X-Forwarded-For                                */
+    MH_REAL_IP,      /* X-Real-IP                                      */
+    MH_PROTO,        /* X-Forwarded-Proto                              */
+    MH_KEEPABLE,     /* X-Forwarded-Host / -Port, Forwarded            */
+    MH_PQ            /* X-PQ-*: describes this proxy's own handshake   */
+} managed_kind_t;
+
+static managed_kind_t managed_kind(const unsigned char *name, size_t len) {
+    if (name_eq(name, len, "x-forwarded-for"))   return MH_XFF;
+    if (name_eq(name, len, "x-real-ip"))         return MH_REAL_IP;
+    if (name_eq(name, len, "x-forwarded-proto")) return MH_PROTO;
+    if (name_eq(name, len, "x-forwarded-host") ||
+        name_eq(name, len, "x-forwarded-port") ||
+        name_eq(name, len, "forwarded"))         return MH_KEEPABLE;
+    if (len >= 5 && name_eq(name, 5, "x-pq-"))   return MH_PQ;
+    return MH_NONE;
+}
+
 static int is_managed_header(const unsigned char *name, size_t len) {
-    static const char *const managed[] = {
-        "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host",
-        "x-forwarded-port", "x-real-ip", "forwarded", NULL
-    };
-    for (int i = 0; managed[i]; i++) {
-        if (name_eq(name, len, managed[i])) return 1;
-    }
-    return len >= 5 && name_eq(name, 5, "x-pq-");
+    return managed_kind(name, len) != MH_NONE;
 }
 
 /* ======================================================================== */
@@ -177,6 +201,89 @@ static int next_list_elem(const unsigned char *v, size_t len, size_t *pos,
     return 0;
 }
 
+/* Replace anything outside visible ASCII so a value can never inject
+ * additional header lines. */
+static void sanitize_value(char *dst, size_t dst_len, const char *src) {
+    size_t j = 0;
+    if (!src || !*src) src = "unknown";
+    for (size_t i = 0; src[i] && j + 1 < dst_len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        dst[j++] = (c >= 0x21 && c <= 0x7e) ? (char)c : '_';
+    }
+    dst[j] = '\0';
+}
+
+/* ======================================================================== */
+/* Forwarding headers                                                       */
+/* ======================================================================== */
+
+typedef struct { size_t off, len; } span_t;
+
+/* Address of one X-Forwarded-For element: "a.b.c.d", "a.b.c.d:port", an
+ * IPv6 address, "[v6]" or "[v6]:port". Returns 0 and fills @p addr, or -1. */
+static int xff_elem_addr(const unsigned char *tok, size_t len, uint8_t addr[16]) {
+    char b[64];
+    if (len == 0 || len >= sizeof(b)) return -1;
+    memcpy(b, tok, len);
+    b[len] = '\0';
+    char *a = b, *port = NULL;
+    if (a[0] == '[') {
+        char *rb = strchr(a, ']');
+        if (!rb) return -1;
+        *rb = '\0';
+        a++;
+        if (rb[1] == ':') port = rb + 2;
+        else if (rb[1] != '\0') return -1;
+    } else {
+        char *c = strchr(a, ':');
+        if (c && !strchr(c + 1, ':')) {                 /* IPv4:port */
+            *c = '\0';
+            port = c + 1;
+        }
+    }
+    if (port) {
+        size_t pl = strlen(port);
+        if (pl == 0 || pl > 5) return -1;
+        for (size_t k = 0; k < pl; k++) {
+            if (port[k] < '0' || port[k] > '9') return -1;
+        }
+    }
+    return pq_cidr_parse_addr(a, addr) < 0 ? -1 : 0;
+}
+
+/* Client address for X-Real-IP behind trusted proxies: the right-most
+ * element of "<X-Forwarded-For chain>, <peer>" that is not a trusted proxy
+ * (or the left-most one if all are). An element that is not a valid address
+ * ends the walk at the trusted hop that reported it, so unvalidated text
+ * never becomes X-Real-IP. Only the last PQ_RW_MAX_XFF_HOPS elements are
+ * examined. */
+static void resolve_client(const pq_http_rewriter_t *rw, const unsigned char *h,
+                           const span_t *xff, int nxff, uint8_t out[16]) {
+    const unsigned char *tok[PQ_RW_MAX_XFF_HOPS];
+    size_t tlen[PQ_RW_MAX_XFF_HOPS];
+    int count = 0;
+    for (int i = 0; i < nxff; i++) {
+        size_t p = 0;
+        const unsigned char *t;
+        size_t l;
+        while (next_list_elem(h + xff[i].off, xff[i].len, &p, &t, &l)) {
+            tok[count % PQ_RW_MAX_XFF_HOPS] = t;
+            tlen[count % PQ_RW_MAX_XFF_HOPS] = l;
+            count++;
+        }
+    }
+
+    memcpy(out, rw->peer_addr, 16);
+    int oldest = count > PQ_RW_MAX_XFF_HOPS ? count - PQ_RW_MAX_XFF_HOPS : 0;
+    for (int k = count - 1; k >= oldest; k--) {
+        uint8_t a[16];
+        int slot = k % PQ_RW_MAX_XFF_HOPS;
+        if (xff_elem_addr(tok[slot], tlen[slot], a) != 0) return;
+        memcpy(out, a, 16);
+        if (!pq_cidr_list_match(rw->trusted, rw->ntrusted, a)) return;
+    }
+}
+
 /* ======================================================================== */
 /* Request head                                                             */
 /* ======================================================================== */
@@ -239,6 +346,8 @@ static int process_head(pq_http_rewriter_t *rw, pq_rw_emit_fn emit, void *ctx) {
     int chunked_count = 0, last_chunked = 0;
     int has_upgrade = 0, conn_upgrade = 0;
     uint64_t cl = 0;
+    span_t xff[PQ_RW_MAX_XFF_LINES];
+    int nxff = 0, saw_proto = 0;
 
     size_t pos = rl_len + 2;
     for (;;) {
@@ -254,7 +363,24 @@ static int process_head(pq_http_rewriter_t *rw, pq_rw_emit_fn emit, void *ctx) {
         size_t vlen = v1 - v0;
         pos = line_end + 2;
 
-        if (is_managed_header(line, nlen)) continue;
+        managed_kind_t mk = managed_kind(line, nlen);
+        if (mk != MH_NONE) {
+            /* Client-supplied values are dropped, unless the peer is a
+             * trusted proxy whose forwarding headers are kept and extended.
+             * X-Real-IP and X-PQ-* are always set by this proxy alone. */
+            if (!rw->peer_trusted || mk == MH_REAL_IP || mk == MH_PQ) continue;
+            if (mk == MH_XFF) {
+                if (vlen == 0) continue;
+                if (nxff >= PQ_RW_MAX_XFF_LINES) return fail(rw, PQ_RW_BAD_REQUEST);
+                xff[nxff].off = (size_t)(val - h);
+                xff[nxff].len = vlen;
+                nxff++;
+                continue;
+            }
+            if (mk == MH_PROTO) saw_proto = 1;
+            OUT_APPEND(line, llen + 2);
+            continue;
+        }
 
         if (name_eq(line, nlen, "host")) {
             host_count++;
@@ -315,6 +441,27 @@ static int process_head(pq_http_rewriter_t *rw, pq_rw_emit_fn emit, void *ctx) {
     if (has_te && (!v11 || !last_chunked || chunked_count != 1))
         return fail(rw, PQ_RW_BAD_REQUEST);
 
+    if (rw->fwd) {
+        char real[64];
+        uint8_t client[16];
+        if (rw->peer_trusted) {
+            resolve_client(rw, h, xff, nxff, client);
+            if (pq_cidr_format_addr(client, real, sizeof(real)) != 0)
+                snprintf(real, sizeof(real), "%s", rw->peer_text);
+        } else {
+            snprintf(real, sizeof(real), "%s", rw->peer_text);
+        }
+        OUT_APPEND("X-Forwarded-For: ", 17);
+        for (int k = 0; k < nxff; k++) {
+            OUT_APPEND(h + xff[k].off, xff[k].len);
+            OUT_APPEND(", ", 2);
+        }
+        OUT_APPEND(rw->peer_text, strlen(rw->peer_text));
+        OUT_APPEND("\r\nX-Real-IP: ", 13);
+        OUT_APPEND(real, strlen(real));
+        OUT_APPEND("\r\n", 2);
+        if (!saw_proto) OUT_APPEND("X-Forwarded-Proto: https\r\n", 26);
+    }
     OUT_APPEND(rw->inject, rw->inject_len);
     OUT_APPEND("\r\n", 2);
 
@@ -426,6 +573,27 @@ pq_http_rewriter_t *pq_http_rewriter_new(const char *inject) {
     rw->first = 1;
     if (ilen) memcpy(rw->inject, inject, ilen);
     rw->inject_len = ilen;
+    return rw;
+}
+
+pq_http_rewriter_t *pq_http_rewriter_new_forwarding(const char *peer_ip,
+                                                    const pq_cidr_t *trusted,
+                                                    int ntrusted, const char *extra) {
+    if (ntrusted < 0 || ntrusted > PQ_RW_MAX_TRUSTED || (ntrusted > 0 && !trusted))
+        return NULL;
+    pq_http_rewriter_t *rw = pq_http_rewriter_new(extra);
+    if (!rw) return NULL;
+    rw->fwd = 1;
+    if (pq_cidr_parse_addr(peer_ip, rw->peer_addr) >= 0 &&
+        pq_cidr_format_addr(rw->peer_addr, rw->peer_text, sizeof(rw->peer_text)) == 0) {
+        if (ntrusted > 0) {
+            memcpy(rw->trusted, trusted, (size_t)ntrusted * sizeof(*trusted));
+            rw->ntrusted = ntrusted;
+            rw->peer_trusted = pq_cidr_list_match(rw->trusted, ntrusted, rw->peer_addr);
+        }
+    } else {
+        sanitize_value(rw->peer_text, sizeof(rw->peer_text), peer_ip);
+    }
     return rw;
 }
 
@@ -604,31 +772,16 @@ unsigned long pq_http_rewriter_request_count(const pq_http_rewriter_t *rw) {
     return rw ? rw->requests : 0;
 }
 
-static void sanitize_value(char *dst, size_t dst_len, const char *src) {
-    size_t j = 0;
-    if (!src || !*src) src = "unknown";
-    for (size_t i = 0; src[i] && j + 1 < dst_len; i++) {
-        unsigned char c = (unsigned char)src[i];
-        dst[j++] = (c >= 0x21 && c <= 0x7e) ? (char)c : '_';
-    }
-    dst[j] = '\0';
-}
-
-int pq_http_render_forward_headers(char *out, size_t out_len,
-                                   const char *client_ip, const char *group,
-                                   const char *cipher, int is_pq) {
-    char ip[64], grp[128], ciph[128];
-    sanitize_value(ip, sizeof(ip), client_ip);
+int pq_http_render_pq_headers(char *out, size_t out_len, const char *group,
+                              const char *cipher, int is_pq) {
+    char grp[128], ciph[128];
     sanitize_value(grp, sizeof(grp), group);
     sanitize_value(ciph, sizeof(ciph), cipher);
     int n = snprintf(out, out_len,
-                     "X-Forwarded-For: %s\r\n"
-                     "X-Real-IP: %s\r\n"
-                     "X-Forwarded-Proto: https\r\n"
                      "X-PQ-KEM: %s\r\n"
                      "X-PQ-Group: %s\r\n"
                      "X-PQ-Cipher: %s\r\n",
-                     ip, ip, is_pq ? grp : "none", grp, ciph);
+                     is_pq ? grp : "none", grp, ciph);
     if (n < 0 || (size_t)n >= out_len) return -1;
     return n;
 }

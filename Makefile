@@ -84,6 +84,7 @@ TEST_MOD_SRCS := $(PROJ)/src/http/http_parser.c \
                  $(PROJ)/src/proxy/http_rewriter.c \
                  $(PROJ)/src/security/rate_limiter.c \
                  $(PROJ)/src/security/acl.c \
+                 $(PROJ)/src/security/cidr.c \
                  $(COMMON_SRCS)
 TEST_ALL_SRCS := $(TEST_SRCS) $(TEST_MOD_SRCS)
 TEST_OBJS    := $(patsubst $(PROJ)/%.c,$(BUILDDIR)/%.o,$(TEST_ALL_SRCS))

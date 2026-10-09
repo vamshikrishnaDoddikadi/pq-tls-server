@@ -8,7 +8,11 @@
  *
  *   - Client-supplied X-Forwarded-For / X-Forwarded-Proto / X-Forwarded-Host /
  *     X-Forwarded-Port / X-Real-IP / Forwarded and all X-PQ-* headers are
- *     removed, and authoritative values are appended.
+ *     removed, and authoritative values are appended. If the peer is a
+ *     configured trusted proxy, its X-Forwarded-* and Forwarded headers are
+ *     kept instead: the peer address is appended to X-Forwarded-For and
+ *     X-Real-IP is resolved from the chain (see
+ *     pq_http_rewriter_new_forwarding).
  *   - Message framing is tracked exactly (Content-Length and chunked), so
  *     bytes inside a request body are never mistaken for a new header block.
  *   - Ambiguous framing that enables request smuggling is rejected with 400:
@@ -29,10 +33,14 @@
 
 #include <stddef.h>
 
+#include "../security/cidr.h"
+
 /** Maximum size of a request head (request line + header fields). */
 #define PQ_RW_MAX_HEAD      (32 * 1024)
 /** Maximum size of the pre-rendered header block appended to each request. */
 #define PQ_RW_MAX_INJECT    1024
+/** Maximum number of trusted proxy ranges. */
+#define PQ_RW_MAX_TRUSTED   64
 
 typedef enum {
     PQ_RW_OK          = 0,
@@ -49,10 +57,35 @@ typedef struct pq_http_rewriter pq_http_rewriter_t;
 /**
  * Create a rewriter.
  * @param inject  header block appended to every request head, already
- *                rendered as "Name: value\r\n..." (see pq_http_render_forward_headers)
+ *                rendered as "Name: value\r\n...". Client-supplied
+ *                forwarding and X-PQ-* headers are removed.
  * @return NULL on allocation failure or if @p inject is too large.
  */
 pq_http_rewriter_t *pq_http_rewriter_new(const char *inject);
+
+/**
+ * Create a rewriter that sets the forwarding headers of every request for
+ * a connection from @p peer_ip:
+ *
+ *   untrusted peer (the default):
+ *     X-Forwarded-For: <peer>
+ *     X-Real-IP: <peer>
+ *     X-Forwarded-Proto: https
+ *   peer inside one of the @p trusted ranges:
+ *     X-Forwarded-For: <the peer's X-Forwarded-For chain>, <peer>
+ *     X-Real-IP: the right-most chain address that is not a trusted proxy
+ *     X-Forwarded-Proto / -Host / -Port and Forwarded: kept as sent
+ *       (X-Forwarded-Proto: https is added if the peer sent none)
+ *
+ * X-PQ-* headers are always removed; @p extra (e.g. the output of
+ * pq_http_render_pq_headers) is appended after the forwarding headers.
+ * The trusted ranges are copied.
+ * @return NULL on allocation failure or invalid arguments.
+ */
+pq_http_rewriter_t *pq_http_rewriter_new_forwarding(const char *peer_ip,
+                                                    const pq_cidr_t *trusted,
+                                                    int ntrusted, const char *extra);
+
 void pq_http_rewriter_free(pq_http_rewriter_t *rw);
 
 /**
@@ -86,15 +119,13 @@ int pq_http_rewriter_is_passthrough(const pq_http_rewriter_t *rw);
 unsigned long pq_http_rewriter_request_count(const pq_http_rewriter_t *rw);
 
 /**
- * Render the authoritative forwarding headers for a connection into @p out:
- *   X-Forwarded-For, X-Real-IP, X-Forwarded-Proto: https,
- *   X-PQ-KEM, X-PQ-Group, X-PQ-Cipher
- * Characters outside visible ASCII are replaced, so values can never inject
- * additional header lines.
+ * Render the X-PQ-* headers describing this connection's TLS handshake
+ * into @p out: X-PQ-KEM, X-PQ-Group, X-PQ-Cipher. Characters outside
+ * visible ASCII are replaced, so values can never inject additional
+ * header lines.
  * @return length written, or -1 if @p out is too small.
  */
-int pq_http_render_forward_headers(char *out, size_t out_len,
-                                   const char *client_ip, const char *group,
-                                   const char *cipher, int is_pq);
+int pq_http_render_pq_headers(char *out, size_t out_len, const char *group,
+                              const char *cipher, int is_pq);
 
 #endif /* PQ_HTTP_REWRITER_H */

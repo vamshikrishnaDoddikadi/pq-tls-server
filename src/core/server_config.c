@@ -11,6 +11,7 @@
  */
 
 #include "server_config.h"
+#include "../security/cidr.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -136,6 +137,32 @@ static int parse_upstream(const char *str, pq_upstream_t *u) {
     return 0;
 }
 
+/* Append one trusted-proxy range ("10.0.0.0/8", "2001:db8::1"). */
+static int add_trusted_proxy(pq_server_config_t *cfg, const char *val) {
+    pq_cidr_t c;
+    if (cfg->trusted_proxy_count >= PQ_MAX_TRUSTED_PROXIES ||
+        strlen(val) >= sizeof(cfg->trusted_proxies[0]) || pq_cidr_parse(val, &c) != 0)
+        return -1;
+    safe_copy(cfg->trusted_proxies[cfg->trusted_proxy_count++], val,
+              sizeof(cfg->trusted_proxies[0]));
+    return 0;
+}
+
+/* Comma-separated list form used on the command line. */
+static int add_trusted_proxy_list(pq_server_config_t *cfg, const char *list) {
+    char buf[1024];
+    if (strlen(list) >= sizeof(buf)) return -1;
+    safe_copy(buf, list, sizeof(buf));
+    char *save = NULL;
+    int added = 0;
+    for (char *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        trim(tok);
+        if (add_trusted_proxy(cfg, tok) != 0) return -1;
+        added++;
+    }
+    return added ? 0 : -1;
+}
+
 /* ======================================================================== */
 /* Defaults                                                                 */
 /* ======================================================================== */
@@ -199,6 +226,8 @@ static key_result_t apply_key(pq_server_config_t *cfg, const char *section,
                               const char *key, const char *val) {
     if (strcmp(section, "listen") == 0) {
         STR_KEY("address", bind_address);
+        if (strcmp(key, "trusted_proxy") == 0)
+            return add_trusted_proxy(cfg, val) == 0 ? KEY_OK : KEY_INVALID;
         if (strcmp(key, "port") == 0) {
             long v;
             if (parse_long(val, 1, 65535, &v) != 0) return KEY_INVALID;
@@ -380,6 +409,7 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) 
         {"json-log",       no_argument,       NULL, 'j'},
         {"session-cache",  required_argument, NULL, 'S'},
         {"mode",           required_argument, NULL, 'm'},
+        {"trusted-proxy",  required_argument, NULL, 'T'},
         {"help",           no_argument,       NULL, 'h'},
         {NULL, 0, NULL, 0}
     };
@@ -387,7 +417,7 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) 
     optind = 1;
     int opt;
     long v;
-    while ((opt = getopt_long(argc, argv, "p:c:k:a:b:w:l:vdf:H:g:R:jS:m:hQ",
+    while ((opt = getopt_long(argc, argv, "p:c:k:a:b:w:l:vdf:H:g:R:jS:m:hQT:",
                               long_opts, NULL)) != -1) {
         switch (opt) {
         case 'p':
@@ -441,6 +471,14 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) 
             else if (strcmp(optarg, "tcp") == 0) cfg->proxy_mode = PQ_PROXY_MODE_TCP;
             else {
                 fprintf(stderr, "invalid value '%s' for --mode (expected http or tcp)\n", optarg);
+                return -1;
+            }
+            break;
+        case 'T':
+            if (add_trusted_proxy_list(cfg, optarg) != 0) {
+                fprintf(stderr, "invalid value '%s' for --trusted-proxy (expected a "
+                        "comma-separated list of IP addresses or CIDR ranges, max %d)\n",
+                        optarg, PQ_MAX_TRUSTED_PROXIES);
                 return -1;
             }
             break;
@@ -526,6 +564,12 @@ int pq_server_config_validate(const pq_server_config_t *cfg) {
 void pq_server_config_print(const pq_server_config_t *cfg) {
     printf("PQ-TLS Server Configuration:\n");
     printf("  Listen:       %s:%u\n", cfg->bind_address, cfg->listen_port);
+    if (cfg->trusted_proxy_count > 0) {
+        printf("  Trusted proxies:");
+        for (int i = 0; i < cfg->trusted_proxy_count; i++)
+            printf(" %s", cfg->trusted_proxies[i]);
+        printf("\n");
+    }
     printf("  TLS cert:     %s\n", cfg->cert_file);
     printf("  TLS key:      %s\n", cfg->key_file);
     if (cfg->ca_file[0])

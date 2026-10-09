@@ -145,6 +145,7 @@ set(METRICS_SOURCES
 set(SECURITY_SOURCES
     src/security/rate_limiter.c
     src/security/acl.c
+    src/security/cidr.c
 )
 
 set(BENCHMARK_SOURCES
@@ -257,6 +258,7 @@ add_executable(pq-tls-tests
     src/proxy/http_rewriter.c
     src/security/rate_limiter.c
     src/security/acl.c
+    src/security/cidr.c
 )
 
 target_include_directories(pq-tls-tests PRIVATE

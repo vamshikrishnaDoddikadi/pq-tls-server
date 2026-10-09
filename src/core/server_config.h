@@ -17,6 +17,7 @@
 #define PQ_MAX_UPSTREAMS  16
 #define PQ_MAX_GROUPS     512
 #define PQ_MAX_ACL        256
+#define PQ_MAX_TRUSTED_PROXIES 64
 
 /* ======================================================================== */
 /* ACL mode (mirrors acl.h but avoids circular include)                     */
@@ -56,6 +57,9 @@ typedef struct {
     /* --- Listen --- */
     char      bind_address[64];
     uint16_t  listen_port;
+    /* Upstream proxies (IP or CIDR) whose X-Forwarded-* headers are kept */
+    char      trusted_proxies[PQ_MAX_TRUSTED_PROXIES][64];
+    int       trusted_proxy_count;
 
     /* --- TLS --- */
     char      cert_file[PQ_MAX_PATH];

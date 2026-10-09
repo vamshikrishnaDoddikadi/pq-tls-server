@@ -1004,7 +1004,9 @@ pq-tls-server benchmark --format csv
    produce a warning.
 3. Client-supplied `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto`,
    `Forwarded` and `X-PQ-*` headers are removed. If this proxy sits behind
-   another trusted proxy, those headers now carry the address of that proxy.
+   a load balancer or another proxy, list it with `[listen] trusted_proxy`
+   (or `--trusted-proxy`) so its forwarding headers are kept; otherwise they
+   carry the address of that proxy.
 4. `workers` now sets the number of acceptor threads; concurrency is bounded
    by `max_connections` instead of by the worker count.
 5. The default config path is `/etc/pq-tls-server/pq-tls-server.conf`

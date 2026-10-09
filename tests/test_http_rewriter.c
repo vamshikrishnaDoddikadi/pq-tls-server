@@ -309,22 +309,160 @@ TEST(test_emit_failure) {
     PASS("test_emit_failure");
 }
 
-TEST(test_render_forward_headers) {
+TEST(test_render_pq_headers) {
     char out[PQ_RW_MAX_INJECT];
-    int n = pq_http_render_forward_headers(out, sizeof(out), "198.51.100.2",
-                                           "X25519MLKEM768", "TLS_AES_256_GCM_SHA384", 1);
+    int n = pq_http_render_pq_headers(out, sizeof(out), "X25519MLKEM768",
+                                      "TLS_AES_256_GCM_SHA384", 1);
     ASSERT(n > 0);
-    ASSERT(strstr(out, "X-Forwarded-For: 198.51.100.2\r\n") != NULL);
-    ASSERT(strstr(out, "X-Forwarded-Proto: https\r\n") != NULL);
-    ASSERT(strstr(out, "X-PQ-KEM: X25519MLKEM768\r\n") != NULL);
+    ASSERT(strcmp(out, "X-PQ-KEM: X25519MLKEM768\r\n"
+                       "X-PQ-Group: X25519MLKEM768\r\n"
+                       "X-PQ-Cipher: TLS_AES_256_GCM_SHA384\r\n") == 0);
 
-    n = pq_http_render_forward_headers(out, sizeof(out), "1.2.3.4\r\nEvil: 1",
-                                       "x25519", "C", 0);
+    n = pq_http_render_pq_headers(out, sizeof(out), "x25519\r\nEvil: 1", "C", 0);
     ASSERT(n > 0);
     ASSERT(strstr(out, "\r\nEvil") == NULL);
     ASSERT(strstr(out, "X-PQ-KEM: none\r\n") != NULL);
-    ASSERT(pq_http_render_forward_headers(out, 8, "1.2.3.4", "g", "c", 0) == -1);
-    PASS("test_render_forward_headers");
+    ASSERT(pq_http_render_pq_headers(out, 8, "g", "c", 0) == -1);
+    PASS("test_render_pq_headers");
+}
+
+/* ---- forwarding mode / trusted proxies ---- */
+
+static const char *PQH = "X-PQ-KEM: X25519MLKEM768\r\n";
+
+static pq_cidr_t g_trusted[4];
+
+static int forward(const char *peer, int ntrusted, const char *in, sink_t *s) {
+    memset(s, 0, sizeof(*s));
+    pq_http_rewriter_t *rw = pq_http_rewriter_new_forwarding(peer, g_trusted, ntrusted, PQH);
+    ASSERT(rw);
+    int rc = feed_all(rw, s, in);
+    pq_http_rewriter_free(rw);
+    return rc;
+}
+
+static void set_trusted(const char *a, const char *b) {
+    ASSERT(pq_cidr_parse(a, &g_trusted[0]) == 0);
+    if (b) ASSERT(pq_cidr_parse(b, &g_trusted[1]) == 0);
+}
+
+static const char *SPOOFED =
+    "GET / HTTP/1.1\r\nHost: a\r\n"
+    "X-Forwarded-For: 1.1.1.1\r\nX-Real-IP: 2.2.2.2\r\n"
+    "X-Forwarded-Proto: http\r\nX-Forwarded-Host: evil\r\n"
+    "Forwarded: for=3.3.3.3\r\nX-PQ-KEM: fake\r\n\r\n";
+
+TEST(test_forwarding_untrusted_peer) {
+    ASSERT(forward("198.51.100.2", 0, SPOOFED, &g_a) == PQ_RW_OK);
+    ASSERT(strcmp(g_a.buf,
+        "GET / HTTP/1.1\r\nHost: a\r\n"
+        "X-Forwarded-For: 198.51.100.2\r\n"
+        "X-Real-IP: 198.51.100.2\r\n"
+        "X-Forwarded-Proto: https\r\n"
+        "X-PQ-KEM: X25519MLKEM768\r\n\r\n") == 0);
+
+    /* A trusted list that does not contain the peer changes nothing, and a
+     * dual-stack peer address is reported in its IPv4 form. */
+    set_trusted("10.0.0.0/8", NULL);
+    ASSERT(forward("::ffff:198.51.100.2", 1, SPOOFED, &g_b) == PQ_RW_OK);
+    ASSERT(strcmp(g_a.buf, g_b.buf) == 0);
+    PASS("test_forwarding_untrusted_peer");
+}
+
+TEST(test_forwarding_trusted_peer) {
+    set_trusted("10.0.0.0/8", NULL);
+    ASSERT(forward("10.0.0.5", 1,
+        "GET / HTTP/1.1\r\nHost: a\r\n"
+        "X-Forwarded-For: 203.0.113.9, 10.0.0.3\r\n"
+        "X-Real-IP: 6.6.6.6\r\n"
+        "X-Forwarded-Proto: http\r\n"
+        "Forwarded: for=203.0.113.9\r\n"
+        "X-Forwarded-For: 10.0.0.4\r\n"
+        "X-PQ-KEM: fake\r\n\r\n", &g_a) == PQ_RW_OK);
+    ASSERT(strcmp(g_a.buf,
+        "GET / HTTP/1.1\r\nHost: a\r\n"
+        "X-Forwarded-Proto: http\r\n"
+        "Forwarded: for=203.0.113.9\r\n"
+        "X-Forwarded-For: 203.0.113.9, 10.0.0.3, 10.0.0.4, 10.0.0.5\r\n"
+        "X-Real-IP: 203.0.113.9\r\n"
+        "X-PQ-KEM: X25519MLKEM768\r\n\r\n") == 0);
+
+    /* No forwarding headers from the proxy: the peer is the client. */
+    ASSERT(forward("10.0.0.5", 1, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", &g_a) == PQ_RW_OK);
+    ASSERT(strstr(g_a.buf, "X-Forwarded-For: 10.0.0.5\r\nX-Real-IP: 10.0.0.5\r\n"
+                           "X-Forwarded-Proto: https\r\n") != NULL);
+    PASS("test_forwarding_trusted_peer");
+}
+
+static void expect_real_ip(const char *peer, const char *xff, const char *want) {
+    char req[512];
+    snprintf(req, sizeof(req), "GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: %s\r\n\r\n", xff);
+    ASSERT(forward(peer, 2, req, &g_a) == PQ_RW_OK);
+    char line[128];
+    snprintf(line, sizeof(line), "\r\nX-Real-IP: %s\r\n", want);
+    if (!strstr(g_a.buf, line)) {
+        fprintf(stderr, "X-Forwarded-For '%s': expected X-Real-IP %s in:\n%s\n", xff, want, g_a.buf);
+        ASSERT(0);
+    }
+}
+
+TEST(test_forwarding_real_ip_resolution) {
+    set_trusted("10.0.0.0/8", "2001:db8:ffff::/48");
+    /* The right-most untrusted address wins; a client cannot spoof itself
+     * past the proxy by prepending addresses. */
+    expect_real_ip("10.0.0.5", "1.1.1.1, 203.0.113.9", "203.0.113.9");
+    expect_real_ip("10.0.0.5", "1.1.1.1, 203.0.113.9, 10.9.9.9", "203.0.113.9");
+    /* All hops trusted: the left-most one. */
+    expect_real_ip("10.0.0.5", "10.0.0.1, 10.0.0.2", "10.0.0.1");
+    /* Garbage stops the walk at the trusted hop that reported it. */
+    expect_real_ip("10.0.0.5", "evil, 10.0.0.3", "10.0.0.3");
+    expect_real_ip("10.0.0.5", "<script>", "10.0.0.5");
+    expect_real_ip("10.0.0.5", "203.0.113.9:abc", "10.0.0.5");
+    /* Ports, brackets, IPv6, canonical output, unknown. */
+    expect_real_ip("10.0.0.5", "192.0.2.1:8080", "192.0.2.1");
+    expect_real_ip("10.0.0.5", "[2001:DB8::0001]:443", "2001:db8::1");
+    expect_real_ip("10.0.0.5", "2001:db8::7, [2001:db8:ffff::1]", "2001:db8::7");
+    expect_real_ip("2001:db8:ffff::9", "198.51.100.1", "198.51.100.1");
+    expect_real_ip("10.0.0.5", "unknown", "10.0.0.5");
+    PASS("test_forwarding_real_ip_resolution");
+}
+
+TEST(test_forwarding_limits_and_injection) {
+    set_trusted("10.0.0.0/8", NULL);
+
+    /* Too many X-Forwarded-For lines from a trusted peer. */
+    char req[4096] = "GET / HTTP/1.1\r\nHost: a\r\n";
+    for (int i = 0; i < 17; i++) strcat(req, "X-Forwarded-For: 10.0.0.1\r\n");
+    strcat(req, "\r\n");
+    ASSERT(forward("10.0.0.5", 1, req, &g_a) == PQ_RW_BAD_REQUEST);
+
+    /* A long chain is passed through; only the last hops are examined. */
+    char chain[2048] = "198.51.100.77";
+    for (int i = 0; i < 100; i++) strcat(chain, ", 10.1.1.1");
+    expect_real_ip("10.0.0.5", "198.51.100.77, 203.0.113.1", "203.0.113.1");
+    char big[2304];
+    snprintf(big, sizeof(big), "GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: %s\r\n\r\n", chain);
+    ASSERT(forward("10.0.0.5", 1, big, &g_a) == PQ_RW_OK);
+    ASSERT(strstr(g_a.buf, chain) != NULL);
+    ASSERT(strstr(g_a.buf, "\r\nX-Real-IP: 10.1.1.1\r\n") != NULL);
+
+    /* An unparseable peer address cannot inject header lines. */
+    ASSERT(forward("bad\r\nEvil: 1", 1, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", &g_a) == PQ_RW_OK);
+    ASSERT(strstr(g_a.buf, "\r\nEvil") == NULL);
+    ASSERT(strstr(g_a.buf, "X-Forwarded-For: bad__Evil:_1\r\n") != NULL);
+
+    /* Every keep-alive request is rewritten. */
+    ASSERT(forward("10.0.0.5", 1,
+        "GET /1 HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 203.0.113.1\r\n\r\n"
+        "GET /2 HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 203.0.113.2\r\n\r\n", &g_a) == PQ_RW_OK);
+    ASSERT(count_occurrences(g_a.buf, "X-Real-IP: ") == 2);
+    ASSERT(strstr(g_a.buf, "X-Real-IP: 203.0.113.1\r\n") != NULL);
+    ASSERT(strstr(g_a.buf, "X-Real-IP: 203.0.113.2\r\n") != NULL);
+
+    /* Argument validation. */
+    ASSERT(pq_http_rewriter_new_forwarding("1.2.3.4", g_trusted, PQ_RW_MAX_TRUSTED + 1, NULL) == NULL);
+    ASSERT(pq_http_rewriter_new_forwarding("1.2.3.4", NULL, 1, NULL) == NULL);
+    PASS("test_forwarding_limits_and_injection");
 }
 
 int run_http_rewriter_tests(void) {
@@ -341,6 +479,10 @@ int run_http_rewriter_tests(void) {
     test_upgrade_accepted();
     test_upgrade_refused_resumes_http();
     test_emit_failure();
-    test_render_forward_headers();
+    test_render_pq_headers();
+    test_forwarding_untrusted_peer();
+    test_forwarding_trusted_peer();
+    test_forwarding_real_ip_resolution();
+    test_forwarding_limits_and_injection();
     return 0;
 }

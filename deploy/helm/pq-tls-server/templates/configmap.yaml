@@ -9,6 +9,9 @@ data:
     [listen]
     address = 0.0.0.0
     port = {{ .Values.server.port }}
+    {{- range .Values.trustedProxies }}
+    trusted_proxy = {{ . }}
+    {{- end }}
 
     [tls]
     cert = /etc/pq-tls-server/certs/tls.crt
