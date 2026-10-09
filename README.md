@@ -51,6 +51,7 @@ Every request forwarded to the backend carries authoritative `X-Forwarded-For`, 
 - **OCSP Stapling** — Staples a pre-fetched OCSP response after checking it is signed for this certificate; stale responses are withdrawn automatically
 - **Load-Balancer Aware** — Trusted upstream proxies keep their `X-Forwarded-For` chain and the real client IP is resolved safely
 - **Unix Socket Backends** — Proxy to local Unix domain sockets
+- **TLS to Backends** — `tls://` upstreams with certificate verification, SNI override, mutual TLS and post-quantum key exchange
 - **Weighted Load Balancing** — Weighted round-robin with active health checks
 - **Structured JSON Logging** — Machine-parseable logs for log aggregation pipelines
 - **Real-time Log Viewer** — Stream logs in the browser with level filters and search
@@ -169,6 +170,9 @@ See `etc/pq-tls-server.conf` for a fully commented example.
 | `-m, --mode MODE` | `http` (rewrite forwarding headers) or `tcp` (opaque relay) | http |
 | `-T, --trusted-proxy LIST` | IPs/CIDRs of upstream proxies whose `X-Forwarded-*` headers are kept | none |
 | `-O, --ocsp-response FILE` | DER OCSP response to staple | none |
+| `--backend-ca FILE` | CA bundle for `tls://` backends | system store |
+| `--backend-cert FILE`, `--backend-key FILE` | Client certificate for `tls://` backends | none |
+| `--backend-no-verify` | Don't verify `tls://` backend certificates (insecure) | off |
 | `-w, --workers N` | Acceptor threads (0 = auto); connections get their own threads | 0 |
 | `-l, --log FILE` | Log file | stderr |
 | `-j, --json-log` | Structured JSON logging | off |
@@ -193,10 +197,23 @@ See `etc/pq-tls-server.conf` for a fully commented example.
 
 # Unix domain socket
 --backend unix:/var/run/app.sock
+
+# TLS to the backend (re-encrypted, certificate verified)
+--backend tls://app.internal:8443
+--backend "tls://10.0.0.5:8443;sni=app.internal"   # connect by IP, verify the name
 ```
 
-TLS to backends (`tls://`) is not supported yet and is rejected at startup —
-keep backends on a trusted network or a Unix socket.
+`tls://` backends are verified against the system CA store, or against
+`[upstream] tls_ca` / `--backend-ca`. The certificate must match the
+backend's host name, or its address (IP SAN) when given as an IP; `;sni=NAME`
+sends and verifies a different name. A client certificate for mutual TLS is
+set with `[upstream] tls_cert` / `tls_key`. The backend connection offers the
+same key exchange groups as the frontend, post-quantum first, so a
+PQ-capable backend gets post-quantum protection end to end (the negotiated
+group is logged as `upstream_group=`). `[upstream] tls_verify = false` turns
+verification off — encrypted but unauthenticated, for testing only. Failed
+backend handshakes are answered with `502` and counted in
+`pqtls_backend_tls_failures_total`.
 
 ### Post-quantum policy
 
@@ -545,7 +562,7 @@ scrape_configs:
     metrics_path: '/metrics'
 ```
 
-Available metrics: `pqtls_connections_total`, `pqtls_connections_active`, `pqtls_handshake_failures_total`, `pqtls_bytes_received_total`, `pqtls_bytes_sent_total`, `pqtls_pq_negotiations_total`, `pqtls_classical_negotiations_total`, `pqtls_pq_rejected_total`, `pqtls_rate_limited_total`, `pqtls_overload_rejected_total`, `pqtls_bad_requests_total`, `pqtls_pq_available`, `pqtls_pq_required`, `pqtls_ocsp_stapling`, `pqtls_ocsp_next_update_timestamp_seconds`, `pqtls_max_connections`, `pqtls_workers`, `pqtls_uptime_seconds`, `pqtls_build_info`.
+Available metrics: `pqtls_connections_total`, `pqtls_connections_active`, `pqtls_handshake_failures_total`, `pqtls_bytes_received_total`, `pqtls_bytes_sent_total`, `pqtls_pq_negotiations_total`, `pqtls_classical_negotiations_total`, `pqtls_pq_rejected_total`, `pqtls_rate_limited_total`, `pqtls_overload_rejected_total`, `pqtls_bad_requests_total`, `pqtls_backend_tls_failures_total`, `pqtls_pq_available`, `pqtls_pq_required`, `pqtls_ocsp_stapling`, `pqtls_ocsp_next_update_timestamp_seconds`, `pqtls_max_connections`, `pqtls_workers`, `pqtls_uptime_seconds`, `pqtls_build_info`.
 
 A useful alert: `pqtls_pq_available == 0` (the server is running without post-quantum key exchange).
 

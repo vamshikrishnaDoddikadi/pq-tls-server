@@ -44,7 +44,8 @@ static int unsafe_value(const char *s) {
 static int config_values_safe(const pq_server_config_t *cfg) {
     const char *fields[] = {
         cfg->bind_address, cfg->cert_file, cfg->key_file, cfg->ca_file,
-        cfg->ocsp_response_file,
+        cfg->ocsp_response_file, cfg->backend_tls_ca, cfg->backend_tls_cert,
+        cfg->backend_tls_key,
         cfg->tls_groups, cfg->pid_file, cfg->log_file, cfg->mgmt_admin_user,
         cfg->mgmt_admin_pass_hash, cfg->mgmt_totp_secret, cfg->cert_store_path,
     };
@@ -52,7 +53,8 @@ static int config_values_safe(const pq_server_config_t *cfg) {
         if (unsafe_value(fields[i])) return 0;
     }
     for (int i = 0; i < cfg->upstream_count; i++) {
-        if (unsafe_value(cfg->upstreams[i].host)) return 0;
+        if (unsafe_value(cfg->upstreams[i].host) || unsafe_value(cfg->upstreams[i].sni))
+            return 0;
     }
     for (int i = 0; i < cfg->acl_count; i++) {
         if (unsafe_value(cfg->acl_entries[i])) return 0;
@@ -119,6 +121,8 @@ int pq_server_config_save(const pq_server_config_t *cfg, const char *path) {
                     u->host, u->port);
             if (u->weight != 1)
                 fprintf(fp, ";weight=%d", u->weight);
+            if (u->use_tls && u->sni[0])
+                fprintf(fp, ";sni=%s", u->sni);
             fprintf(fp, "\n");
         }
     }
@@ -127,6 +131,14 @@ int pq_server_config_save(const pq_server_config_t *cfg, const char *path) {
     if (cfg->upstream_connect_timeout_ms != 5000)
         write_kv_int(fp, "connect_timeout", cfg->upstream_connect_timeout_ms);
     write_kv(fp, "mode", cfg->proxy_mode == PQ_PROXY_MODE_TCP ? "tcp" : "http");
+    if (cfg->backend_tls_ca[0])
+        write_kv(fp, "tls_ca", cfg->backend_tls_ca);
+    if (cfg->backend_tls_cert[0]) {
+        write_kv(fp, "tls_cert", cfg->backend_tls_cert);
+        write_kv(fp, "tls_key", cfg->backend_tls_key);
+    }
+    if (!cfg->backend_tls_verify)
+        write_kv_bool(fp, "tls_verify", 0);
 
     /* [server] / [workers] */
     write_section(fp, "server");

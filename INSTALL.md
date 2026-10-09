@@ -414,8 +414,12 @@ session_cache_size = 20000
 [upstream]
 # Backend servers — supports multiple entries for load balancing
 # Formats: host:port, tls://host:port, unix:/path/to/sock
-# Weighted: host:port;weight=3
+# Weighted: host:port;weight=3   TLS name override: tls://10.0.0.5:443;sni=app.internal
 backend = 127.0.0.1:8080
+# tls:// backends: CA bundle (default: system store), optional client cert
+# tls_ca = /etc/pq-tls-server/backend-ca.pem
+# tls_cert = /etc/pq-tls-server/proxy-client.pem
+# tls_key  = /etc/pq-tls-server/proxy-client.key
 # Connection timeout to backend (milliseconds)
 connect_timeout = 5000
 # Idle timeout (milliseconds)
@@ -506,8 +510,8 @@ pq-tls-server benchmark [--iterations N] [--format table|json|csv]
 # Unix domain socket
 --backend unix:/var/run/app.sock
 
-# TLS backend (re-encrypts to upstream)
---backend tls://10.0.0.1:443
+# TLS backend (re-encrypts to upstream; certificate verified)
+--backend tls://app.internal:443 --backend-ca /etc/ssl/internal-ca.pem
 ```
 
 ---
@@ -995,9 +999,11 @@ pq-tls-server benchmark --format csv
 
 **Breaking Changes:**
 
-1. `tls://` backends are rejected at startup. They were never encrypted —
-   traffic was sent in plaintext. Use a plain backend on a trusted network,
-   a `unix:` socket, or a local TLS sidecar.
+1. `tls://` backends were never encrypted before — traffic was sent in
+   plaintext. They now really use TLS and the backend certificate is
+   verified (system CA store, or `[upstream] tls_ca`), so a backend with a
+   self-signed or mismatched certificate now gets `502` until you configure
+   its CA or `;sni=` name.
 2. Configuration files are validated strictly: an invalid value (e.g.
    `port = abc`, a malformed ACL entry) now stops the server with a
    `file:line` message instead of being silently ignored. Unknown keys only

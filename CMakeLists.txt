@@ -248,6 +248,7 @@ add_executable(pq-tls-tests
     tests/test_master_worker.c   # #includes src/core/master_worker.c itself
     tests/test_crypto_hpke.c      # links pq_common (see below)
     tests/test_crypto_providers.c # links pq_common (see below)
+    tests/test_server_config.c
     # Dependencies for the modules under test
     src/http/http_parser.c
     src/http/conn_pool.c
@@ -256,6 +257,7 @@ add_executable(pq-tls-tests
     src/core/epoll_reactor.c
     src/core/graceful_drain.c
     src/core/tls_policy.c
+    src/core/server_config.c
     src/proxy/http_rewriter.c
     src/security/rate_limiter.c
     src/security/acl.c

@@ -62,6 +62,10 @@ int pq_prometheus_format(const pq_conn_manager_t *mgr, char *buf, size_t len) {
         "# TYPE pqtls_bad_requests_total counter\n"
         "pqtls_bad_requests_total %ld\n"
         "\n"
+        "# HELP pqtls_backend_tls_failures_total Failed TLS handshakes to tls:// backends\n"
+        "# TYPE pqtls_backend_tls_failures_total counter\n"
+        "pqtls_backend_tls_failures_total %ld\n"
+        "\n"
         "# HELP pqtls_pq_available 1 if a post-quantum key exchange group is offered\n"
         "# TYPE pqtls_pq_available gauge\n"
         "pqtls_pq_available %d\n"
@@ -104,6 +108,7 @@ int pq_prometheus_format(const pq_conn_manager_t *mgr, char *buf, size_t len) {
         atomic_load(&mgr->rate_limited_connections),
         atomic_load(&mgr->rejected_overload),
         atomic_load(&mgr->bad_requests),
+        atomic_load(&mgr->backend_tls_failures),
         atomic_load(&mgr->pq_available) ? 1 : 0,
         mgr->config->require_pq ? 1 : 0,
         pq_conn_manager_ocsp_stapling(mgr),

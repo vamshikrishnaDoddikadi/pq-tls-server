@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rewritten by a framing-aware HTTP/1.1 parser that strips spoofed headers and
   rejects ambiguous requests (CL+TE, obs-fold, invalid chunking).
 - **`tls://` backends were plaintext** (the flag was parsed but ignored);
-  they are now rejected at startup.
+  they now use TLS with certificate verification (see Added).
 - Denial of service: a few idle connections could occupy every worker (no
   timeouts, workers = CPU count); one stalled client could block the whole
   management server; unauthenticated stream endpoint spawned unbounded
@@ -51,6 +51,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--ocsp-response`), validated against the certificate and its issuer,
   withdrawn once stale; `pqtls_ocsp_stapling` and
   `pqtls_ocsp_next_update_timestamp_seconds` metrics.
+- TLS to backends: `tls://host:port`, optionally `;sni=NAME`; verified
+  against the system store or `[upstream] tls_ca`, client certificates via
+  `tls_cert`/`tls_key`, `tls_verify = false` for testing. The backend
+  connection offers the frontend's groups (post-quantum first) and the
+  negotiated group is logged; `pqtls_backend_tls_failures_total` metric.
 - Trusted upstream proxies (`[listen] trusted_proxy`, `--trusted-proxy`):
   for connections from a load balancer, its `X-Forwarded-For` chain is kept
   and extended and `X-Real-IP` is resolved from it.

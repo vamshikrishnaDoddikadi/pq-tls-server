@@ -70,10 +70,22 @@ static int parse_bool(const char *s, int *out) {
     return -1;
 }
 
+/* DNS name for TLS SNI / certificate verification: letters, digits, '-'
+ * and '.', 1-253 characters. */
+static int valid_server_name(const char *s) {
+    size_t n = strlen(s);
+    if (n == 0 || n > 253) return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!isalnum(c) && c != '-' && c != '.') return 0;
+    }
+    return 1;
+}
+
 /**
  * Parse "host:port" into an upstream.  weight defaults to 1.
  * Supports "unix:/path/to/sock", "[v6addr]:port", "tls://" and "http://"
- * prefixes and a ";weight=N" suffix.
+ * prefixes and ";weight=N" / ";sni=NAME" (tls:// only) suffixes.
  * @return 0 on success, -1 on a malformed specification.
  */
 static int parse_upstream(const char *str, pq_upstream_t *u) {
@@ -101,11 +113,19 @@ static int parse_upstream(const char *str, pq_upstream_t *u) {
     char *semi = strchr(buf, ';');
     if (semi) {
         *semi = '\0';
-        const char *opt = semi + 1;
-        if (strncmp(opt, "weight=", 7) != 0) return -1;
-        long w;
-        if (parse_long(opt + 7, 1, 100, &w) != 0) return -1;
-        u->weight = (int)w;
+        char *save = NULL;
+        for (char *opt = strtok_r(semi + 1, ";", &save); opt; opt = strtok_r(NULL, ";", &save)) {
+            if (strncmp(opt, "weight=", 7) == 0) {
+                long w;
+                if (parse_long(opt + 7, 1, 100, &w) != 0) return -1;
+                u->weight = (int)w;
+            } else if (strncmp(opt, "sni=", 4) == 0 && u->use_tls) {
+                if (!valid_server_name(opt + 4)) return -1;
+                safe_copy(u->sni, opt + 4, sizeof(u->sni));
+            } else {
+                return -1;
+            }
+        }
     }
 
     const char *host = buf;
@@ -183,6 +203,7 @@ void pq_server_config_defaults(pq_server_config_t *cfg) {
     cfg->upstream_timeout_ms = 30000;
     cfg->upstream_connect_timeout_ms = 5000;
     cfg->proxy_mode = PQ_PROXY_MODE_HTTP;
+    cfg->backend_tls_verify = 1;
     cfg->worker_threads = 0; /* auto */
     cfg->max_connections = 1024;
     cfg->drain_timeout_ms = 10000;
@@ -258,6 +279,10 @@ static key_result_t apply_key(pq_server_config_t *cfg, const char *section,
             cfg->upstream_count++;
             return KEY_OK;
         }
+        STR_KEY("tls_ca", backend_tls_ca);
+        STR_KEY("tls_cert", backend_tls_cert);
+        STR_KEY("tls_key", backend_tls_key);
+        BOOL_KEY("tls_verify", backend_tls_verify);
         INT_KEY("timeout", upstream_timeout_ms, 100, 86400000);
         INT_KEY("connect_timeout", upstream_connect_timeout_ms, 10, 600000);
         if (strcmp(key, "mode") == 0) {
@@ -391,6 +416,14 @@ static int cli_int(const char *opt, const char *arg, long min, long max, long *o
     return 0;
 }
 
+/* Long-only options */
+enum {
+    OPT_BACKEND_CA = 1000,
+    OPT_BACKEND_CERT,
+    OPT_BACKEND_KEY,
+    OPT_BACKEND_NO_VERIFY,
+};
+
 int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) {
     static struct option long_opts[] = {
         {"port",           required_argument, NULL, 'p'},
@@ -412,6 +445,10 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) 
         {"mode",           required_argument, NULL, 'm'},
         {"trusted-proxy",  required_argument, NULL, 'T'},
         {"ocsp-response",  required_argument, NULL, 'O'},
+        {"backend-ca",     required_argument, NULL, OPT_BACKEND_CA},
+        {"backend-cert",   required_argument, NULL, OPT_BACKEND_CERT},
+        {"backend-key",    required_argument, NULL, OPT_BACKEND_KEY},
+        {"backend-no-verify", no_argument,    NULL, OPT_BACKEND_NO_VERIFY},
         {"help",           no_argument,       NULL, 'h'},
         {NULL, 0, NULL, 0}
     };
@@ -437,7 +474,8 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) 
             }
             if (parse_upstream(optarg, &cfg->upstreams[cfg->upstream_count]) != 0) {
                 fprintf(stderr, "invalid backend '%s' (expected host:port, [v6]:port, "
-                        "unix:/path or host:port;weight=N)\n", optarg);
+                        "unix:/path, tls://host:port, with optional ;weight=N "
+                        "and ;sni=NAME for tls://)\n", optarg);
                 return -1;
             }
             cfg->upstream_count++;
@@ -484,6 +522,18 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) 
                         optarg, PQ_MAX_TRUSTED_PROXIES);
                 return -1;
             }
+            break;
+        case OPT_BACKEND_CA:
+            safe_copy(cfg->backend_tls_ca, optarg, sizeof(cfg->backend_tls_ca));
+            break;
+        case OPT_BACKEND_CERT:
+            safe_copy(cfg->backend_tls_cert, optarg, sizeof(cfg->backend_tls_cert));
+            break;
+        case OPT_BACKEND_KEY:
+            safe_copy(cfg->backend_tls_key, optarg, sizeof(cfg->backend_tls_key));
+            break;
+        case OPT_BACKEND_NO_VERIFY:
+            cfg->backend_tls_verify = 0;
             break;
         case 'h':
             return 1; /* signal caller to print help */
@@ -540,16 +590,20 @@ int pq_server_config_validate(const pq_server_config_t *cfg) {
     }
     for (int i = 0; i < cfg->upstream_count; i++) {
         const pq_upstream_t *u = &cfg->upstreams[i];
-        if (u->use_tls) {
-            /* Refuse rather than silently sending plaintext to a backend the
-             * operator believes is encrypted. */
-            fprintf(stderr, "config: backend 'tls://%s:%u': TLS to backends is not supported yet; "
-                    "use a plain backend on a trusted network, a unix: socket, "
-                    "or a local TLS sidecar\n", u->host, u->port);
-            return -1;
-        }
         if (strncmp(u->host, "unix:", 5) != 0 && u->port == 0) {
             fprintf(stderr, "config: backend '%s' has no valid port\n", u->host);
+            return -1;
+        }
+    }
+    if (!cfg->backend_tls_cert[0] != !cfg->backend_tls_key[0]) {
+        fprintf(stderr, "config: [upstream] tls_cert and tls_key must be set together\n");
+        return -1;
+    }
+    const char *backend_files[] = { cfg->backend_tls_ca, cfg->backend_tls_cert,
+                                    cfg->backend_tls_key };
+    for (size_t i = 0; i < sizeof(backend_files) / sizeof(backend_files[0]); i++) {
+        if (backend_files[i][0] && access(backend_files[i], R_OK) != 0) {
+            fprintf(stderr, "config: backend TLS file not readable: %s\n", backend_files[i]);
             return -1;
         }
     }
@@ -591,11 +645,17 @@ void pq_server_config_print(const pq_server_config_t *cfg) {
     printf("  Proxy mode:   %s\n", cfg->proxy_mode == PQ_PROXY_MODE_TCP ? "tcp" : "http");
     printf("  Upstreams:    %d\n", cfg->upstream_count);
     for (int i = 0; i < cfg->upstream_count; i++) {
-        printf("    [%d] %s%s:%u (weight %d)\n", i,
+        printf("    [%d] %s%s:%u (weight %d)%s%s\n", i,
                cfg->upstreams[i].use_tls ? "tls://" : "",
                cfg->upstreams[i].host, cfg->upstreams[i].port,
-               cfg->upstreams[i].weight);
+               cfg->upstreams[i].weight,
+               cfg->upstreams[i].sni[0] ? " sni=" : "", cfg->upstreams[i].sni);
     }
+    if (cfg->backend_tls_ca[0] || cfg->backend_tls_cert[0] || !cfg->backend_tls_verify)
+        printf("  Backend TLS:  verify %s, CA %s%s%s\n",
+               cfg->backend_tls_verify ? "on" : "OFF",
+               cfg->backend_tls_ca[0] ? cfg->backend_tls_ca : "(system store)",
+               cfg->backend_tls_cert[0] ? ", client cert " : "", cfg->backend_tls_cert);
     printf("  Timeouts:     handshake %dms, idle %dms, connect %dms, drain %dms\n",
            cfg->handshake_timeout_ms, cfg->upstream_timeout_ms,
            cfg->upstream_connect_timeout_ms, cfg->drain_timeout_ms);

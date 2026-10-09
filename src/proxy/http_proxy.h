@@ -3,10 +3,11 @@
  * @brief Bidirectional relay between the TLS frontend and an upstream backend
  *
  * This module handles:
- *   1. Connecting to an upstream backend (plain TCP) with a timeout.
- *   2. Relaying data between the SSL* frontend and the backend fd using
- *      poll(), with idle/header timeouts, half-close support and graceful
- *      drain on shutdown.
+ *   1. Connecting to an upstream backend with a timeout, optionally followed
+ *      by a verified TLS handshake (tls:// backends).
+ *   2. Relaying data between the SSL* frontend and the backend (plain socket
+ *      or TLS) using poll(), with idle/header timeouts, half-close support
+ *      and graceful drain on shutdown.
  *   3. In HTTP mode, rewriting every request head (see http_rewriter.h) so
  *      the backend receives authoritative X-Forwarded-* and X-PQ-* headers.
  */
@@ -51,12 +52,28 @@ typedef struct {
 } pq_proxy_info_t;
 
 /**
- * Relay between a TLS frontend (ssl, on a blocking socket with SO_RCVTIMEO /
- * SO_SNDTIMEO set) and a backend socket until either side closes, the
- * connection is idle for idle_timeout_ms, or shutdown is requested.
+ * TLS handshake with a backend over the connected, blocking socket @p fd
+ * (its SO_RCVTIMEO / SO_SNDTIMEO bound the handshake). The certificate is
+ * checked against @p sni if set, else @p host (as an IP SAN for IP
+ * literals, which are not sent as SNI); whether a failed check aborts the
+ * handshake depends on the verify mode of @p ctx.
+ *
+ * @param alpn_http1  offer ALPN "http/1.1"
+ * @param err         receives the reason on failure
+ * @return the connected SSL, or NULL
  */
-pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, int idle_timeout_ms,
-                                 const pq_proxy_info_t *info);
+SSL *pq_proxy_backend_tls(SSL_CTX *ctx, int fd, const char *host, const char *sni,
+                          int alpn_http1, char *err, size_t err_len);
+
+/**
+ * Relay between a TLS frontend (ssl, on a blocking socket with SO_RCVTIMEO /
+ * SO_SNDTIMEO set) and a backend until either side closes, the connection
+ * is idle for idle_timeout_ms, or shutdown is requested. @p backend_ssl is
+ * the TLS session on @p backend_fd for tls:// backends, NULL otherwise; the
+ * caller frees it.
+ */
+pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, SSL *backend_ssl,
+                                 int idle_timeout_ms, const pq_proxy_info_t *info);
 
 /**
  * Send a minimal "HTTP/1.1 <status>" response with Connection: close.

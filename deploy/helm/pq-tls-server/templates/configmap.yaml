@@ -32,6 +32,16 @@ data:
     connect_timeout = 5000
     timeout = 30000
     mode = {{ .Values.server.mode }}
+    {{- with .Values.backendTls }}
+    {{- if .ca }}
+    tls_ca = {{ .ca }}
+    {{- end }}
+    {{- if .clientCert }}
+    tls_cert = {{ .clientCert }}
+    tls_key = {{ .clientKey }}
+    {{- end }}
+    tls_verify = {{ .verify }}
+    {{- end }}
 
     [server]
     workers = {{ .Values.server.workers }}

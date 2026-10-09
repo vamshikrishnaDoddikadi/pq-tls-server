@@ -68,6 +68,8 @@ var UpstreamsPage = {
             '<div class="form-group inline-flex"><label>Use TLS</label>' +
             '<label class="toggle"><input type="checkbox" id="beTls">' +
             '<span class="toggle-slider"></span></label></div>' +
+            '<div class="form-group"><label>TLS server name (optional)</label>' +
+            '<input type="text" id="beSni" placeholder="defaults to host"></div>' +
             '<div class="modal-footer">' +
             '<button class="btn" onclick="Modal.hide()">Cancel</button>' +
             '<button class="btn btn-primary" onclick="UpstreamsPage.confirmAdd()">Add</button></div>'
@@ -85,6 +87,7 @@ var UpstreamsPage = {
             port: port,
             weight: Form.getInt('beWeight') || 1,
             use_tls: Form.getValue('beTls'),
+            sni: Form.getValue('beSni') || '',
             healthy: true
         });
         Modal.hide();
@@ -107,6 +110,9 @@ var UpstreamsPage = {
             '<label class="toggle"><input type="checkbox" id="beTls"' +
             (b.use_tls ? ' checked' : '') + '>' +
             '<span class="toggle-slider"></span></label></div>' +
+            '<div class="form-group"><label>TLS server name (optional)</label>' +
+            '<input type="text" id="beSni" value="' + escHtml(b.sni || '') +
+            '" placeholder="defaults to host"></div>' +
             '<div class="modal-footer">' +
             '<button class="btn" onclick="Modal.hide()">Cancel</button>' +
             '<button class="btn btn-primary" id="beUpdateBtn">Update</button></div>'
@@ -116,6 +122,7 @@ var UpstreamsPage = {
             b.port = Form.getInt('bePort');
             b.weight = Form.getInt('beWeight') || 1;
             b.use_tls = Form.getValue('beTls');
+            b.sni = Form.getValue('beSni') || '';
             Modal.hide();
             UpstreamsPage.renderTable();
         };
@@ -131,7 +138,8 @@ var UpstreamsPage = {
     save: function() {
         API.putUpstreams({
             backends: this.backends.map(function(b) {
-                return { host: b.host, port: b.port, weight: b.weight, use_tls: b.use_tls };
+                return { host: b.host, port: b.port, weight: b.weight, use_tls: b.use_tls,
+                         sni: b.use_tls ? (b.sni || '') : '' };
             }),
             timeout_ms: Form.getInt('upRespTimeout'),
             connect_timeout_ms: Form.getInt('upConnTimeout')

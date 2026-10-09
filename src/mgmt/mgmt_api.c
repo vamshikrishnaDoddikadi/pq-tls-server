@@ -114,6 +114,20 @@ static int valid_text(const char *s) {
     return 1;
 }
 
+/* TLS server name for a backend: empty, or a DNS name (letters, digits,
+ * '-', '.'; at most 253 characters). */
+static int valid_sni(const char *s) {
+    size_t n = strlen(s);
+    if (n > 253) return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '-' || c == '.'))
+            return 0;
+    }
+    return 1;
+}
+
 /* TLS group lists: names, separators and OpenSSL 3.5 list syntax only. */
 static int valid_groups(const char *s) {
     for (; *s; s++) {
@@ -354,6 +368,7 @@ void mgmt_api_config_get(mgmt_api_ctx_t *ctx) {
         jb_key_int(&jb, "port", u->port);
         jb_key_int(&jb, "weight", u->weight);
         jb_key_bool(&jb, "use_tls", u->use_tls);
+        jb_key_str(&jb, "sni", u->sni);
         jb_key_bool(&jb, "healthy", atomic_load(&ctx->mgr->upstream_healthy[i]));
         jb_object_end(&jb);
     }
@@ -637,10 +652,13 @@ void mgmt_api_config_put_upstreams(mgmt_api_ctx_t *ctx) {
                             weight = jp_int_value(&jp);
                         else if (strcmp(field, "use_tls") == 0 && t == JSON_TOK_BOOL)
                             u->use_tls = jp_bool_value(&jp);
+                        else if (strcmp(field, "sni") == 0 && t == JSON_TOK_STRING)
+                            jp_string_value(&jp, u->sni, sizeof(u->sni));
                     }
 
                     int is_unix = strncmp(u->host, "unix:", 5) == 0;
-                    if (!u->host[0] || !valid_text(u->host) || u->use_tls ||
+                    if (!u->host[0] || !valid_text(u->host) || (is_unix && u->use_tls) ||
+                        !valid_sni(u->sni) || (u->sni[0] && !u->use_tls) ||
                         weight < 1 || weight > 100 ||
                         (!is_unix && (port < 1 || port > 65535))) {
                         bad = 1;
@@ -670,7 +688,7 @@ void mgmt_api_config_put_upstreams(mgmt_api_ctx_t *ctx) {
     if (bad || (have_list && count == 0)) {
         send_error(ctx->client_fd, "400 Bad Request",
                    "Invalid backends: each needs a host, a port 1-65535 (unless unix:) "
-                   "and weight 1-100; tls:// backends are not supported");
+                   "and weight 1-100; sni must be a DNS name and needs use_tls");
         return;
     }
 

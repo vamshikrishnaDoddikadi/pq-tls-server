@@ -165,6 +165,15 @@ terminationGracePeriodSeconds: 30
 backends: []
 # - address: "backend-service:8080"
 #   weight: 1
+# - address: "tls://secure-backend:8443;sni=secure-backend.internal"
+
+# TLS to tls:// backends (paths inside the container; mount the files with
+# volumes/volumeMounts). Empty ca = system CA store.
+backendTls:
+  ca: ""
+  clientCert: ""
+  clientKey: ""
+  verify: true
 
 # TLS key exchange groups, in preference order (unsupported ones are skipped)
 groups: "X25519MLKEM768:SecP256r1MLKEM768:X25519:P-256"

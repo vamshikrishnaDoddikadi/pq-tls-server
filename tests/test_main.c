@@ -23,6 +23,7 @@ int run_graceful_drain_tests(void);
 int run_master_worker_tests(void);
 int run_crypto_hpke_tests(void);
 int run_crypto_provider_tests(void);
+int run_server_config_tests(void);
 
 typedef struct {
     const char *name;
@@ -43,6 +44,7 @@ static const test_suite_t suites[] = {
     { "Master/Worker",      run_master_worker_tests },
     { "Crypto: HPKE",       run_crypto_hpke_tests },
     { "Crypto: Providers",  run_crypto_provider_tests },
+    { "Server Config",      run_server_config_tests },
 };
 
 int main(void) {

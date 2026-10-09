@@ -18,7 +18,10 @@ PORT="${E2E_PORT:-28443}"
 PQ_PORT=$((PORT + 1))
 TRUST_PORT=$((PORT + 2))
 OCSP_PORT=$((PORT + 3))
+BTLS_PORT=$((PORT + 4))
 BACKEND_PORT="${E2E_BACKEND_PORT:-28080}"
+BACKEND_TLS_PORT=$((BACKEND_PORT + 1))
+BACKEND_PQ_PORT=$((BACKEND_PORT + 2))
 PASS=0
 FAIL=0
 SKIP=0
@@ -255,6 +258,81 @@ printf 'not ocsp' >"$WORK/bad.ocsp"
 sed "s|ocsp_response = .*|ocsp_response = $WORK/bad.ocsp|" "$WORK/ocsp.conf" >"$WORK/ocsp-bad.conf"
 check "malformed OCSP response refused at startup" \
     '! timeout 5 "$BIN" --config "$WORK/ocsp-bad.conf" >"$WORK/ocsp-bad.log" 2>&1 && grep -q "not a DER-encoded OCSP response" "$WORK/ocsp-bad.log"'
+
+echo "== TLS to backends"
+# Backend certificate for the name backend.test only (no IP SAN), issued by the e2e CA.
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=backend.test" \
+    -keyout "$WORK/backend.key" -out "$WORK/backend.csr" 2>/dev/null
+printf "subjectAltName=DNS:backend.test\n" >"$WORK/backend.ext"
+openssl x509 -req -in "$WORK/backend.csr" -CA "$WORK/ca.pem" -CAkey "$WORK/ca.key" -CAcreateserial \
+    -days 2 -out "$WORK/backend.pem" -extfile "$WORK/backend.ext" 2>/dev/null
+E2E_BIG_FILE="$WORK/big.bin" python3 "$ROOT/tests/e2e/echo_backend.py" "$BACKEND_TLS_PORT" \
+    "$WORK/backend.pem" "$WORK/backend.key" &
+PIDS+=($!)
+wait_port "$BACKEND_TLS_PORT" || bad "TLS backend did not start"
+
+# start_btls NAME BACKEND_LINE [EXTRA_UPSTREAM_LINES]: server on BTLS_PORT (stops the previous one)
+BTLS_SERVER=""
+start_btls() {
+    [ -n "$BTLS_SERVER" ] && { kill "$BTLS_SERVER" 2>/dev/null; wait "$BTLS_SERVER" 2>/dev/null; }
+    sed -e "s/^port = $PORT/port = $BTLS_PORT/" \
+        -e "s|^backend = .*|backend = $2\ntls_ca = $WORK/ca.pem${3:+\\n$3}|" \
+        "$WORK/server.conf" >"$WORK/$1.conf"
+    "$BIN" --config "$WORK/$1.conf" >"$WORK/$1.log" 2>&1 &
+    BTLS_SERVER=$!
+    PIDS+=($BTLS_SERVER)
+    wait_port "$BTLS_PORT"
+}
+BURL="https://127.0.0.1:$BTLS_PORT"
+
+if start_btls btls "tls://127.0.0.1:$BACKEND_TLS_PORT;sni=backend.test"; then
+    out=$(curl -sk "$BURL/via-tls" -H "X-Forwarded-For: 6.6.6.6")
+    check "tls:// backend verified by name (sni=), request rewritten" \
+        'grep -q "path=/via-tls" <<<"$out" && grep -qi "X-Forwarded-For: 127.0.0.1" <<<"$out" && ! grep -q 6.6.6.6 <<<"$out"'
+    got=$(curl -sk "$BURL/big" | sha256sum | cut -d" " -f1)
+    check "3 MB response through a TLS backend intact" '[ "$got" = "$want" ]'
+    head -c 200000 /dev/urandom | base64 -w0 >"$WORK/post.txt"
+    out=$(curl -sk "$BURL/post" --data-binary @"$WORK/post.txt")
+    check "200 KB request body through a TLS backend intact" 'grep -qF "$(tail -c 64 "$WORK/post.txt")" <<<"$out"'
+    out=$(curl -sk "$BURL/k1" "$BURL/k2")
+    check "keep-alive over a TLS backend" '[ "$(grep -c "path=/k" <<<"$out")" = 2 ]'
+else
+    bad "server with a tls:// backend failed to start"; cat "$WORK/btls.log"
+fi
+
+if start_btls btls-nosni "tls://127.0.0.1:$BACKEND_TLS_PORT"; then
+    code=$(curl -sk -o /dev/null -w "%{http_code}" "$BURL/x")
+    check "certificate not valid for the address: 502, reason logged" \
+        '[ "$code" = 502 ] && grep -q "certificate verification failed" "$WORK/btls-nosni.log"'
+else
+    bad "server (tls:// backend without sni) failed to start"; cat "$WORK/btls-nosni.log"
+fi
+
+if start_btls btls-noverify "tls://127.0.0.1:$BACKEND_TLS_PORT" "tls_verify = false"; then
+    code=$(curl -sk -o /dev/null -w "%{http_code}" "$BURL/x")
+    check "tls_verify = false: connects, warns at startup" \
+        '[ "$code" = 200 ] && grep -q "verification is DISABLED" "$WORK/btls-noverify.log"'
+else
+    bad "server (tls_verify = false) failed to start"; cat "$WORK/btls-noverify.log"
+fi
+
+if [ "$HAVE_PQ" = 1 ]; then
+    timeout 60 openssl s_server -quiet -www -accept "$BACKEND_PQ_PORT" -cert "$WORK/backend.pem" \
+        -key "$WORK/backend.key" -groups X25519MLKEM768 "${PROVIDER_ARGS[@]}" >/dev/null 2>&1 &
+    PIDS+=($!)
+    wait_port "$BACKEND_PQ_PORT"
+    if start_btls btls-pq "tls://127.0.0.1:$BACKEND_PQ_PORT;sni=backend.test"; then
+        code=$(curl -sk -o /dev/null -w "%{http_code}" "$BURL/")
+        for _ in $(seq 1 30); do grep -q "upstream_group=" "$WORK/btls-pq.log" && break; sleep 0.1; done
+        check "post-quantum key exchange to the backend too" \
+            '[ "$code" = 200 ] && grep -q "upstream_group=X25519MLKEM768" "$WORK/btls-pq.log"'
+    else
+        bad "server (PQ TLS backend) failed to start"; cat "$WORK/btls-pq.log"
+    fi
+else
+    skip "post-quantum key exchange to the backend (no PQ-capable openssl CLI)"
+fi
+[ -n "$BTLS_SERVER" ] && { kill "$BTLS_SERVER" 2>/dev/null; wait "$BTLS_SERVER" 2>/dev/null; }
 
 echo "== shutdown"
 kill -TERM "$SERVER"

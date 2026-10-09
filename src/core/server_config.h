@@ -47,6 +47,7 @@ typedef struct {
     uint16_t port;
     int weight;           /* load-balancing weight (1-100)  */
     int use_tls;          /* connect to backend via TLS?    */
+    char sni[256];        /* TLS server name to send and verify (default: host) */
 } pq_upstream_t;
 
 /* ======================================================================== */
@@ -79,6 +80,11 @@ typedef struct {
     int           upstream_timeout_ms;          /* idle timeout while relaying */
     int           upstream_connect_timeout_ms;
     pq_proxy_mode_t proxy_mode;                 /* http (default) or tcp       */
+    /* TLS to tls:// backends */
+    char      backend_tls_ca[PQ_MAX_PATH];      /* CA bundle (empty = system store) */
+    char      backend_tls_cert[PQ_MAX_PATH];    /* client certificate (optional)    */
+    char      backend_tls_key[PQ_MAX_PATH];
+    int       backend_tls_verify;               /* verify backend certificates (1)  */
 
     /* --- Worker threads --- */
     int       worker_threads;             /* acceptor threads, 0 = auto   */

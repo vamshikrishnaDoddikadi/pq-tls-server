@@ -156,7 +156,12 @@ static void print_help(const char *prog) {
     printf("  -a, --ca FILE        CA certificate for client auth\n");
     printf("  -O, --ocsp-response FILE  DER OCSP response to staple (refresh + SIGHUP)\n");
     printf("  -b, --backend ADDR   Upstream backend (repeatable): host:port,\n");
-    printf("                       [ipv6]:port, unix:/path/to/sock, host:port;weight=N\n");
+    printf("                       [ipv6]:port, unix:/path/to/sock, tls://host:port,\n");
+    printf("                       with ;weight=N and (tls://) ;sni=NAME options\n");
+    printf("      --backend-ca FILE     CA bundle for tls:// backends (default: system)\n");
+    printf("      --backend-cert FILE   Client certificate for tls:// backends\n");
+    printf("      --backend-key FILE    Its private key\n");
+    printf("      --backend-no-verify   Do not verify backend certificates (insecure)\n");
     printf("  -m, --mode MODE      http (default: rewrites X-Forwarded-*/X-PQ-* headers)\n");
     printf("                       or tcp (opaque byte relay for non-HTTP protocols)\n");
     printf("  -T, --trusted-proxy LIST  Comma-separated IPs/CIDRs of upstream proxies whose\n");

@@ -422,6 +422,75 @@ fail:
     return NULL;
 }
 
+/**
+ * Client-side SSL_CTX for tls:// backends. It offers the same key exchange
+ * groups as the frontend, post-quantum first, but does not require them:
+ * --require-pq is a policy for clients, and backends often run older TLS
+ * stacks. Caller must hold config_lock (read).
+ */
+static SSL_CTX *build_backend_ctx(pq_conn_manager_t *mgr) {
+    const pq_server_config_t *cfg = mgr->config;
+    char req[PQ_MAX_GROUPS], groups[PQ_MAX_GROUPS], dropped[PQ_MAX_GROUPS];
+    requested_groups(mgr, req, sizeof(req));
+    int ngroups = pq_tls_resolve_groups(req, 0, groups, sizeof(groups),
+                                        dropped, sizeof(dropped));
+
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) {
+        log_openssl_error(mgr, "SSL_CTX_new (backend)");
+        return NULL;
+    }
+    if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1 ||
+        SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) != 1 ||
+        SSL_CTX_set_ciphersuites(ctx, "TLS_AES_256_GCM_SHA384:"
+                                      "TLS_CHACHA20_POLY1305_SHA256:"
+                                      "TLS_AES_128_GCM_SHA256") != 1 ||
+        SSL_CTX_set_cipher_list(ctx, "ECDHE+AESGCM:ECDHE+CHACHA20:!aNULL:!SHA1") != 1 ||
+        (ngroups > 0 && SSL_CTX_set1_groups_list(ctx, groups) != 1)) {
+        log_openssl_error(mgr, "Configuring backend TLS");
+        goto fail;
+    }
+    SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
+    SSL_CTX_set_mode(ctx, SSL_MODE_RELEASE_BUFFERS | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+
+    if (cfg->backend_tls_verify) {
+        int ok = cfg->backend_tls_ca[0]
+            ? SSL_CTX_load_verify_locations(ctx, cfg->backend_tls_ca, NULL)
+            : SSL_CTX_set_default_verify_paths(ctx);
+        if (ok != 1) {
+            log_openssl_error(mgr, "Loading backend CA certificates");
+            goto fail;
+        }
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    } else {
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+    }
+
+    if (cfg->backend_tls_cert[0]) {
+        if (SSL_CTX_use_certificate_chain_file(ctx, cfg->backend_tls_cert) != 1 ||
+            SSL_CTX_use_PrivateKey_file(ctx, cfg->backend_tls_key, SSL_FILETYPE_PEM) != 1 ||
+            SSL_CTX_check_private_key(ctx) != 1) {
+            log_openssl_error(mgr, "Loading backend client certificate");
+            goto fail;
+        }
+    }
+
+    for (int i = 0; i < cfg->upstream_count; i++) {
+        if (cfg->upstreams[i].use_tls && !cfg->backend_tls_verify) {
+            LOG_WARN(mgr, "Backend certificate verification is DISABLED ([upstream] "
+                     "tls_verify = false): tls:// backends are encrypted but not "
+                     "authenticated");
+            break;
+        }
+    }
+    ERR_clear_error();
+    return ctx;
+
+fail:
+    SSL_CTX_free(ctx);
+    return NULL;
+}
+
 /* ======================================================================== */
 /* Listening socket                                                         */
 /* ======================================================================== */
@@ -750,6 +819,8 @@ static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
 
     int counted_active = 0;
     SSL *ssl = NULL;
+    SSL *backend_ssl = NULL;
+    const char *backend_group = "";
 
     /* --- ACL check --- */
     if (!pq_acl_check(conn.client_addr)) {
@@ -846,8 +917,33 @@ static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
         goto cleanup;
     }
     slot_set(mgr, slot, client_fd, conn.backend_fd);
-    LOG_DEBUG(mgr, "Upstream connected %s:%u -> %s:%u",
-              conn.client_addr, conn.client_port, up.host, up.port);
+
+    if (up.use_tls) {
+        pthread_rwlock_rdlock(&mgr->ssl_ctx_lock);
+        SSL_CTX *bctx = mgr->backend_ctx;
+        if (bctx) SSL_CTX_up_ref(bctx);
+        pthread_rwlock_unlock(&mgr->ssl_ctx_lock);
+
+        char err[256] = "backend TLS is not initialized";
+        set_io_timeout(conn.backend_fd, connect_timeout);   /* bounds the handshake */
+        if (bctx) {
+            backend_ssl = pq_proxy_backend_tls(bctx, conn.backend_fd, up.host, up.sni,
+                                               http_mode, err, sizeof(err));
+            SSL_CTX_free(bctx);                 /* the SSL holds its own reference */
+        }
+        if (!backend_ssl) {
+            atomic_fetch_add(&mgr->backend_tls_failures, 1);
+            LOG_ERROR(mgr, "Upstream TLS failed %s:%u -> tls://%s:%u: %s",
+                      conn.client_addr, conn.client_port, up.host, up.port, err);
+            if (http_mode) pq_proxy_send_status(ssl, 502, 1000);
+            goto cleanup;
+        }
+        backend_group = pq_tls_negotiated_group(backend_ssl);
+    }
+    LOG_DEBUG(mgr, "Upstream connected %s:%u -> %s%s:%u%s%s",
+              conn.client_addr, conn.client_port, up.use_tls ? "tls://" : "",
+              up.host, up.port, backend_ssl ? " group=" : "",
+              backend_ssl ? backend_group : "");
 
     /* --- Relay --- */
     pq_proxy_info_t info = {
@@ -862,7 +958,8 @@ static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
         .running           = &mgr->running,
         .force_stop        = &mgr->force_close,
     };
-    pq_proxy_result_t result = pq_proxy_relay(ssl, conn.backend_fd, idle_timeout, &info);
+    pq_proxy_result_t result = pq_proxy_relay(ssl, conn.backend_fd, backend_ssl,
+                                              idle_timeout, &info);
 
     conn.bytes_in  = result.bytes_from_client;
     conn.bytes_out = result.bytes_from_backend;
@@ -875,13 +972,20 @@ static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
     }
 
     if (access_log) {
-        LOG_INFO(mgr, "CLOSE %s:%u  upstream=%s:%u  requests=%lu in=%zu out=%zu",
-                 conn.client_addr, conn.client_port, up.host, up.port,
+        LOG_INFO(mgr, "CLOSE %s:%u  upstream=%s%s:%u%s%s  requests=%lu in=%zu out=%zu",
+                 conn.client_addr, conn.client_port, up.use_tls ? "tls://" : "",
+                 up.host, up.port, backend_ssl ? " upstream_group=" : "",
+                 backend_ssl ? backend_group : "",
                  result.requests, conn.bytes_in, conn.bytes_out);
     }
 
 cleanup:
     conn.state = CONN_STATE_CLOSED;
+    if (backend_ssl) {
+        SSL_shutdown(backend_ssl);                  /* best effort close_notify */
+        SSL_free(backend_ssl);
+        ERR_clear_error();
+    }
     if (ssl) {
         if (SSL_is_init_finished(ssl)) {
             set_io_timeout(client_fd, 1000);        /* don't linger on close_notify */
@@ -1047,6 +1151,8 @@ pq_conn_manager_t* pq_conn_manager_create(const pq_server_config_t *cfg) {
 
     mgr->ssl_ctx = build_ssl_ctx(mgr, mgr->effective_groups, sizeof(mgr->effective_groups));
     if (!mgr->ssl_ctx) goto fail;
+    mgr->backend_ctx = build_backend_ctx(mgr);
+    if (!mgr->backend_ctx) goto fail;
     LOG_INFO(mgr, "TLS key exchange groups: %s%s", mgr->effective_groups,
              cfg->require_pq ? "  (post-quantum required)" : "");
 
@@ -1089,6 +1195,7 @@ pq_conn_manager_t* pq_conn_manager_create(const pq_server_config_t *cfg) {
 fail:
     if (mgr->listen_fd >= 0) close(mgr->listen_fd);
     if (mgr->ssl_ctx) SSL_CTX_free(mgr->ssl_ctx);
+    if (mgr->backend_ctx) SSL_CTX_free(mgr->backend_ctx);
     unload_providers(mgr);
     if (mgr->crypto_registry) pq_registry_destroy(mgr->crypto_registry);
     if (mgr->log_fp && mgr->log_fp != stderr) fclose(mgr->log_fp);
@@ -1231,6 +1338,8 @@ void pq_conn_manager_destroy(pq_conn_manager_t *mgr) {
     pthread_rwlock_wrlock(&mgr->ssl_ctx_lock);
     if (mgr->ssl_ctx) SSL_CTX_free(mgr->ssl_ctx);
     mgr->ssl_ctx = NULL;
+    if (mgr->backend_ctx) SSL_CTX_free(mgr->backend_ctx);
+    mgr->backend_ctx = NULL;
     pthread_rwlock_unlock(&mgr->ssl_ctx_lock);
 
     unload_providers(mgr);
@@ -1287,6 +1396,7 @@ int pq_conn_manager_metrics_json(pq_conn_manager_t *mgr, char *buf, size_t len) 
         "\"rate_limited\":%ld,"
         "\"overload_rejected\":%ld,"
         "\"bad_requests\":%ld,"
+        "\"backend_tls_failures\":%ld,"
         "\"workers\":%d,"
         "\"max_connections\":%d,"
         "\"uptime_seconds\":%ld"
@@ -1307,6 +1417,7 @@ int pq_conn_manager_metrics_json(pq_conn_manager_t *mgr, char *buf, size_t len) 
         atomic_load(&mgr->rate_limited_connections),
         atomic_load(&mgr->rejected_overload),
         atomic_load(&mgr->bad_requests),
+        atomic_load(&mgr->backend_tls_failures),
         mgr->worker_count,
         mgr->slot_count,
         uptime);
@@ -1326,20 +1437,27 @@ int pq_conn_manager_reload(pq_conn_manager_t *mgr) {
 
     char groups[PQ_MAX_GROUPS];
     pq_conn_manager_config_rdlock(mgr);
-    SSL_CTX *new_ctx = build_ssl_ctx(mgr, groups, sizeof(groups));
+    /* Backend context first: build_ssl_ctx publishes PQ/OCSP state on
+     * success, which must only happen if the reload goes through. */
+    SSL_CTX *new_backend_ctx = build_backend_ctx(mgr);
+    SSL_CTX *new_ctx = new_backend_ctx ? build_ssl_ctx(mgr, groups, sizeof(groups)) : NULL;
     pq_conn_manager_config_unlock(mgr);
-    if (!new_ctx) {
+    if (!new_ctx || !new_backend_ctx) {
+        SSL_CTX_free(new_backend_ctx);
         LOG_ERROR(mgr, "TLS reload FAILED — keeping the previous configuration");
         return -1;
     }
 
     pthread_rwlock_wrlock(&mgr->ssl_ctx_lock);
     SSL_CTX *old_ctx = mgr->ssl_ctx;
+    SSL_CTX *old_backend_ctx = mgr->backend_ctx;
     mgr->ssl_ctx = new_ctx;
+    mgr->backend_ctx = new_backend_ctx;
     snprintf(mgr->effective_groups, sizeof(mgr->effective_groups), "%s", groups);
     pthread_rwlock_unlock(&mgr->ssl_ctx_lock);
 
     SSL_CTX_free(old_ctx);
+    SSL_CTX_free(old_backend_ctx);
 
     LOG_INFO(mgr, "TLS configuration reloaded (groups: %s)", groups);
     return 0;

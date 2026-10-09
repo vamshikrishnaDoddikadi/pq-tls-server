@@ -82,6 +82,7 @@ TEST_MOD_SRCS := $(PROJ)/src/http/http_parser.c \
                  $(PROJ)/src/core/epoll_reactor.c \
                  $(PROJ)/src/core/graceful_drain.c \
                  $(PROJ)/src/core/tls_policy.c \
+                 $(PROJ)/src/core/server_config.c \
                  $(PROJ)/src/proxy/http_rewriter.c \
                  $(PROJ)/src/security/rate_limiter.c \
                  $(PROJ)/src/security/acl.c \

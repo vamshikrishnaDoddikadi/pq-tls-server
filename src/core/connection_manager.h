@@ -56,7 +56,9 @@ typedef struct {
 typedef struct {
     /* TLS context (protected by ssl_ctx_lock for hot-reload safety) */
     SSL_CTX          *ssl_ctx;
-    pthread_rwlock_t  ssl_ctx_lock;     /* readers: workers, writer: reload */
+    SSL_CTX          *backend_ctx;      /* client side, for tls:// backends */
+    pthread_rwlock_t  ssl_ctx_lock;     /* guards ssl_ctx and backend_ctx;
+                                           readers: workers, writer: reload */
     void             *oqs_provider;      /* OSSL_PROVIDER* (NULL if not needed/available) */
     void             *default_provider;  /* OSSL_PROVIDER* */
     char              effective_groups[PQ_MAX_GROUPS]; /* groups actually offered (ssl_ctx_lock) */
@@ -105,6 +107,7 @@ typedef struct {
     atomic_long       rate_limited_connections;
     atomic_long       rejected_overload;       /* max_connections reached */
     atomic_long       bad_requests;            /* 400/408/431 sent by the proxy */
+    atomic_long       backend_tls_failures;    /* failed TLS handshakes to backends */
 
     /* Per-instance upstream health (avoids global state) */
     atomic_int        upstream_healthy[PQ_MAX_UPSTREAMS];

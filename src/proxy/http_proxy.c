@@ -7,6 +7,7 @@
 #include "http_rewriter.h"
 
 #include <openssl/err.h>
+#include <openssl/x509v3.h>
 #include <limits.h>
 #include <time.h>
 
@@ -205,10 +206,22 @@ void pq_proxy_send_status(SSL *ssl, int status, int timeout_ms) {
         (void)ssl_write_all(ssl, resp, (size_t)n, timeout_ms);
 }
 
-/* Buffered writer for rewritten client data (coalesces small pieces such
- * as chunk-size lines into few send() calls). */
+/* Backend transport: a plain socket or a TLS session over it. */
 typedef struct {
-    int            fd;
+    int  fd;
+    SSL *ssl;           /* NULL: plain TCP / unix socket */
+    int  want_write;    /* the last SSL_read needs the socket writable */
+} backend_t;
+
+static int backend_write_all(const backend_t *b, const void *data, size_t len, int timeout_ms) {
+    return b->ssl ? ssl_write_all(b->ssl, data, len, timeout_ms)
+                  : send_all(b->fd, data, len, timeout_ms);
+}
+
+/* Buffered writer for rewritten client data (coalesces small pieces such
+ * as chunk-size lines into few writes / TLS records). */
+typedef struct {
+    const backend_t *be;
     int            timeout_ms;
     unsigned char *buf;
     size_t         len;
@@ -217,7 +230,7 @@ typedef struct {
 
 static int out_flush(backend_out_t *o) {
     if (o->len == 0) return 0;
-    int r = send_all(o->fd, o->buf, o->len, o->timeout_ms);
+    int r = backend_write_all(o->be, o->buf, o->len, o->timeout_ms);
     o->len = 0;
     return r;
 }
@@ -226,16 +239,16 @@ static int out_emit(void *ctx, const void *data, size_t len) {
     backend_out_t *o = ctx;
     if (o->len + len > o->cap) {
         if (out_flush(o) != 0) return -1;
-        if (len > o->cap) return send_all(o->fd, data, len, o->timeout_ms);
+        if (len > o->cap) return backend_write_all(o->be, data, len, o->timeout_ms);
     }
     memcpy(o->buf + o->len, data, len);
     o->len += len;
     return 0;
 }
 
-/* True if SSL_read's failure means the client finished sending (close_notify,
+/* True if SSL_read's failure means the peer finished sending (close_notify,
  * or a TCP FIN without one), as opposed to a protocol error. */
-static int client_eof_error(int ssl_err) {
+static int tls_eof_error(int ssl_err) {
     if (ssl_err == SSL_ERROR_ZERO_RETURN) return 1;
     if (ssl_err == SSL_ERROR_SYSCALL && ERR_peek_error() == 0) return 1;
 #ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
@@ -246,12 +259,109 @@ static int client_eof_error(int ssl_err) {
     return 0;
 }
 
+/* Read from the backend: >0 bytes, 0 when it finished sending, -1 on
+ * error, -2 when nothing is available right now. */
+static ssize_t backend_read(backend_t *b, void *buf, size_t len) {
+    if (!b->ssl) {
+        ssize_t n = recv(b->fd, buf, len, 0);
+        if (n >= 0) return n;
+        return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? -2 : -1;
+    }
+    b->want_write = 0;
+    int n = SSL_read(b->ssl, buf, len > (size_t)INT_MAX ? INT_MAX : (int)len);
+    if (n > 0) return n;
+    int e = SSL_get_error(b->ssl, n);
+    ssize_t r;
+    if (e == SSL_ERROR_WANT_READ) {
+        r = -2;
+    } else if (e == SSL_ERROR_WANT_WRITE) {
+        b->want_write = 1;
+        r = -2;
+    } else {
+        r = tls_eof_error(e) ? 0 : -1;
+    }
+    ERR_clear_error();
+    return r;
+}
+
+/* Pass a client half-close on: TCP FIN, or close_notify on a TLS backend
+ * (the backend can still send its response afterwards). */
+static void backend_shutdown_write(const backend_t *b) {
+    if (b->ssl) {
+        SSL_shutdown(b->ssl);
+        ERR_clear_error();
+    } else {
+        shutdown(b->fd, SHUT_WR);
+    }
+}
+
+/* ======================================================================== */
+/* TLS to backends                                                          */
+/* ======================================================================== */
+
+static int is_ip_literal(const char *s) {
+    unsigned char a[sizeof(struct in6_addr)];
+    return inet_pton(AF_INET, s, a) == 1 || inet_pton(AF_INET6, s, a) == 1;
+}
+
+SSL *pq_proxy_backend_tls(SSL_CTX *ctx, int fd, const char *host, const char *sni,
+                          int alpn_http1, char *err, size_t err_len) {
+    const char *name = (sni && sni[0]) ? sni : host;
+    SSL *ssl = SSL_new(ctx);
+    if (!ssl || SSL_set_fd(ssl, fd) != 1) {
+        snprintf(err, err_len, "SSL_new failed");
+        SSL_free(ssl);
+        ERR_clear_error();
+        return NULL;
+    }
+
+    /* The certificate must match the name we connect to. IP literals are
+     * checked against IP SANs and never sent as SNI (RFC 6066 §3). */
+    int setup_ok;
+    if (is_ip_literal(name)) {
+        setup_ok = X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), name) == 1;
+    } else {
+        SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        setup_ok = SSL_set_tlsext_host_name(ssl, name) == 1 && SSL_set1_host(ssl, name) == 1;
+    }
+    /* SSL_set_alpn_protos returns 0 on success */
+    if (setup_ok && alpn_http1)
+        setup_ok = SSL_set_alpn_protos(ssl, (const unsigned char *)"\x08http/1.1", 9) == 0;
+    if (!setup_ok) {
+        snprintf(err, err_len, "cannot use '%s' as TLS server name", name);
+        SSL_free(ssl);
+        ERR_clear_error();
+        return NULL;
+    }
+
+    /* The socket is blocking with SO_RCVTIMEO/SO_SNDTIMEO set by the caller,
+     * which bounds the handshake. */
+    if (SSL_connect(ssl) != 1) {
+        long vr = SSL_get_verify_result(ssl);
+        unsigned long e = ERR_peek_last_error();
+        if (vr != X509_V_OK) {
+            snprintf(err, err_len, "certificate verification failed for '%s': %s",
+                     name, X509_verify_cert_error_string(vr));
+        } else if (e) {
+            char buf[200];
+            ERR_error_string_n(e, buf, sizeof(buf));
+            snprintf(err, err_len, "TLS handshake failed: %s", buf);
+        } else {
+            snprintf(err, err_len, "TLS handshake failed: connection closed or timed out");
+        }
+        SSL_free(ssl);
+        ERR_clear_error();
+        return NULL;
+    }
+    return ssl;
+}
+
 /* ======================================================================== */
 /* Bidirectional relay                                                      */
 /* ======================================================================== */
 
-pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, int idle_timeout_ms,
-                                 const pq_proxy_info_t *info) {
+pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, SSL *backend_ssl,
+                                 int idle_timeout_ms, const pq_proxy_info_t *info) {
     pq_proxy_result_t result = {0, 0, 0, 0, 0};
     const int client_fd = SSL_get_fd(ssl);
     const int tick = idle_timeout_ms < RELAY_TICK_MS ? idle_timeout_ms : RELAY_TICK_MS;
@@ -259,7 +369,8 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, int idle_timeout_ms,
     unsigned char *buf  = malloc(PROXY_BUF_SIZE);
     unsigned char *obuf = malloc(PROXY_BUF_SIZE);
     pq_http_rewriter_t *rw = NULL;
-    backend_out_t out = { backend_fd, idle_timeout_ms, obuf, 0, PROXY_BUF_SIZE };
+    backend_t be = { backend_fd, backend_ssl, 0 };
+    backend_out_t out = { &be, idle_timeout_ms, obuf, 0, PROXY_BUF_SIZE };
 
     if (!buf || !obuf) { result.error = -1; goto done; }
 
@@ -286,18 +397,21 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, int idle_timeout_ms,
         int draining = info && info->running && !atomic_load(info->running);
 
         int want_client = !client_eof && !(rw && pq_http_rewriter_awaiting_response(rw));
-        int pending = want_client ? SSL_pending(ssl) : 0;
+        /* Data already decrypted inside OpenSSL never shows up in poll(). */
+        int client_pending  = want_client ? SSL_pending(ssl) : 0;
+        int backend_pending = be.ssl ? SSL_pending(be.ssl) : 0;
+        int pending = client_pending > 0 || backend_pending > 0;
 
         struct pollfd fds[2];
         fds[0].fd = want_client ? client_fd : -1;   /* -1: not polled at all */
         fds[0].events = POLLIN;
         fds[0].revents = 0;
         fds[1].fd = backend_fd;
-        fds[1].events = POLLIN;
+        fds[1].events = POLLIN | (be.want_write ? POLLOUT : 0);
         fds[1].revents = 0;
 
         int nready = 0;
-        if (pending <= 0) {
+        if (!pending) {
             nready = poll(fds, 2, tick);
             if (nready < 0) {
                 if (errno == EINTR) continue;
@@ -321,14 +435,14 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, int idle_timeout_ms,
             }
         }
 
-        if (pending <= 0 && nready == 0) {
+        if (!pending && nready == 0) {
             if (draining) break;                         /* idle: safe to close */
             if (elapsed_ms(&last_activity) >= idle_timeout_ms) break;
             continue;
         }
 
         /* ---- client -> backend ---- */
-        if (want_client && (pending > 0 || fds[0].revents)) {
+        if (want_client && (client_pending > 0 || fds[0].revents)) {
             int n = SSL_read(ssl, buf, PROXY_BUF_SIZE);
             if (n > 0) {
                 clock_gettime(CLOCK_MONOTONIC, &last_activity);
@@ -347,7 +461,7 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, int idle_timeout_ms,
                         result.error = -1;
                         break;
                     }
-                } else if (send_all(backend_fd, buf, (size_t)n, idle_timeout_ms) != 0) {
+                } else if (backend_write_all(&be, buf, (size_t)n, idle_timeout_ms) != 0) {
                     result.error = -1;
                     break;
                 }
@@ -355,11 +469,11 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, int idle_timeout_ms,
                 int e = SSL_get_error(ssl, n);
                 if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
                     /* partial TLS record; poll again */
-                } else if (client_eof_error(e)) {
+                } else if (tls_eof_error(e)) {
                     /* Client finished sending: pass the half-close on and
                      * keep delivering the backend's response. */
                     client_eof = 1;
-                    shutdown(backend_fd, SHUT_WR);
+                    backend_shutdown_write(&be);
                 } else {
                     ERR_clear_error();
                     result.error = -1;
@@ -370,8 +484,8 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, int idle_timeout_ms,
         }
 
         /* ---- backend -> client ---- */
-        if (fds[1].revents) {
-            ssize_t n = recv(backend_fd, buf, PROXY_BUF_SIZE, 0);
+        if (backend_pending > 0 || fds[1].revents) {
+            ssize_t n = backend_read(&be, buf, PROXY_BUF_SIZE);
             if (n > 0) {
                 clock_gettime(CLOCK_MONOTONIC, &last_activity);
                 result.bytes_from_backend += (size_t)n;
@@ -391,7 +505,7 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, int idle_timeout_ms,
                 }
             } else if (n == 0) {
                 break;                                   /* backend closed */
-            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            } else if (n == -1) {
                 result.error = -1;
                 break;
             }
