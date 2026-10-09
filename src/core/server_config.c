@@ -160,11 +160,11 @@ static int parse_upstream(const char *str, pq_upstream_t *u) {
 /* Append one trusted-proxy range ("10.0.0.0/8", "2001:db8::1"). */
 static int add_trusted_proxy(pq_server_config_t *cfg, const char *val) {
     pq_cidr_t c;
-    if (cfg->trusted_proxy_count >= PQ_MAX_TRUSTED_PROXIES ||
-        strlen(val) >= sizeof(cfg->trusted_proxies[0]) || pq_cidr_parse(val, &c) != 0)
+    if (cfg->forwarding_proxy_count >= PQ_MAX_TRUSTED_PROXIES ||
+        strlen(val) >= sizeof(cfg->forwarding_proxies[0]) || pq_cidr_parse(val, &c) != 0)
         return -1;
-    safe_copy(cfg->trusted_proxies[cfg->trusted_proxy_count++], val,
-              sizeof(cfg->trusted_proxies[0]));
+    safe_copy(cfg->forwarding_proxies[cfg->forwarding_proxy_count++], val,
+              sizeof(cfg->forwarding_proxies[0]));
     return 0;
 }
 
@@ -625,10 +625,10 @@ int pq_server_config_validate(const pq_server_config_t *cfg) {
 void pq_server_config_print(const pq_server_config_t *cfg) {
     printf("PQ-TLS Server Configuration:\n");
     printf("  Listen:       %s:%u\n", cfg->bind_address, cfg->listen_port);
-    if (cfg->trusted_proxy_count > 0) {
+    if (cfg->forwarding_proxy_count > 0) {
         printf("  Trusted proxies:");
-        for (int i = 0; i < cfg->trusted_proxy_count; i++)
-            printf(" %s", cfg->trusted_proxies[i]);
+        for (int i = 0; i < cfg->forwarding_proxy_count; i++)
+            printf(" %s", cfg->forwarding_proxies[i]);
         printf("\n");
     }
     printf("  TLS cert:     %s\n", cfg->cert_file);

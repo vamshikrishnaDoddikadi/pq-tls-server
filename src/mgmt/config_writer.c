@@ -59,8 +59,8 @@ static int config_values_safe(const pq_server_config_t *cfg) {
     for (int i = 0; i < cfg->acl_count; i++) {
         if (unsafe_value(cfg->acl_entries[i])) return 0;
     }
-    for (int i = 0; i < cfg->trusted_proxy_count; i++) {
-        if (unsafe_value(cfg->trusted_proxies[i])) return 0;
+    for (int i = 0; i < cfg->forwarding_proxy_count; i++) {
+        if (unsafe_value(cfg->forwarding_proxies[i])) return 0;
     }
     return 1;
 }
@@ -89,8 +89,8 @@ int pq_server_config_save(const pq_server_config_t *cfg, const char *path) {
     write_section(fp, "listen");
     write_kv(fp, "address", cfg->bind_address);
     write_kv_int(fp, "port", cfg->listen_port);
-    for (int i = 0; i < cfg->trusted_proxy_count; i++)
-        write_kv(fp, "trusted_proxy", cfg->trusted_proxies[i]);
+    for (int i = 0; i < cfg->forwarding_proxy_count; i++)
+        write_kv(fp, "trusted_proxy", cfg->forwarding_proxies[i]);
 
     /* [tls] */
     write_section(fp, "tls");

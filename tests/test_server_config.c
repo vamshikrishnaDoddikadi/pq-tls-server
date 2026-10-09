@@ -66,10 +66,10 @@ TEST(test_backend_specs) {
 
 TEST(test_trusted_proxies) {
     ASSERT(PARSE("--trusted-proxy", "10.0.0.0/8, 2001:db8::/32", "-T", "192.0.2.7") == 0);
-    ASSERT(g_cfg.trusted_proxy_count == 3);
-    ASSERT(strcmp(g_cfg.trusted_proxies[0], "10.0.0.0/8") == 0);
-    ASSERT(strcmp(g_cfg.trusted_proxies[1], "2001:db8::/32") == 0);
-    ASSERT(strcmp(g_cfg.trusted_proxies[2], "192.0.2.7") == 0);
+    ASSERT(g_cfg.forwarding_proxy_count == 3);
+    ASSERT(strcmp(g_cfg.forwarding_proxies[0], "10.0.0.0/8") == 0);
+    ASSERT(strcmp(g_cfg.forwarding_proxies[1], "2001:db8::/32") == 0);
+    ASSERT(strcmp(g_cfg.forwarding_proxies[2], "192.0.2.7") == 0);
 
     ASSERT(PARSE("--trusted-proxy", "10.0.0.0/33") == -1);
     ASSERT(PARSE("--trusted-proxy", "proxy.example") == -1);
@@ -121,7 +121,7 @@ TEST(test_ini_and_validate) {
     write_file(conf, ini);
     pq_server_config_defaults(&g_cfg);
     ASSERT(pq_server_config_load(&g_cfg, conf) == 0);
-    ASSERT(g_cfg.trusted_proxy_count == 2);
+    ASSERT(g_cfg.forwarding_proxy_count == 2);
     ASSERT(strcmp(g_cfg.ocsp_response_file, pem) == 0);
     ASSERT(strcmp(g_cfg.backend_tls_ca, pem) == 0);
     ASSERT(g_cfg.backend_tls_verify == 0);

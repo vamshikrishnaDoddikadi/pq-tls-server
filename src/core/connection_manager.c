@@ -810,9 +810,9 @@ static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
     const int access_log      = mgr->config->access_log;
     pq_cidr_t trusted[PQ_MAX_TRUSTED_PROXIES];
     int ntrusted = 0;
-    for (int i = 0; http_mode && i < mgr->config->trusted_proxy_count &&
+    for (int i = 0; http_mode && i < mgr->config->forwarding_proxy_count &&
                     i < PQ_MAX_TRUSTED_PROXIES; i++) {
-        if (pq_cidr_parse(mgr->config->trusted_proxies[i], &trusted[ntrusted]) == 0)
+        if (pq_cidr_parse(mgr->config->forwarding_proxies[i], &trusted[ntrusted]) == 0)
             ntrusted++;
     }
     pq_conn_manager_config_unlock(mgr);
