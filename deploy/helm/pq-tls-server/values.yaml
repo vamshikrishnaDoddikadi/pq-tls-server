@@ -129,6 +129,11 @@ tls:
   cert: ""
   # PEM-encoded private key
   key: ""
+  # Path (inside the container) of a DER OCSP response to staple. Mount it
+  # with volumes/volumeMounts and keep it fresh, e.g. from a sidecar (a
+  # replaced file is picked up within ~10 s); the cert must then include the
+  # issuing CA.
+  ocspResponseFile: ""
 
 # Server configuration
 server:

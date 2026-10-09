@@ -331,6 +331,7 @@ void mgmt_api_config_get(mgmt_api_ctx_t *ctx) {
     jb_key_str(&jb, "cert", cfg->cert_file);
     jb_key_str(&jb, "key", cfg->key_file);
     jb_key_str(&jb, "ca", cfg->ca_file);
+    jb_key_str(&jb, "ocsp_response", cfg->ocsp_response_file);
     jb_key_bool(&jb, "client_auth", cfg->require_client_auth);
     jb_key_str(&jb, "groups", cfg->tls_groups);
     jb_key_str(&jb, "effective_groups", effective_groups);

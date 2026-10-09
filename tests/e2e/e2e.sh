@@ -17,6 +17,7 @@ WORK="$(mktemp -d)"
 PORT="${E2E_PORT:-28443}"
 PQ_PORT=$((PORT + 1))
 TRUST_PORT=$((PORT + 2))
+OCSP_PORT=$((PORT + 3))
 BACKEND_PORT="${E2E_BACKEND_PORT:-28080}"
 PASS=0
 FAIL=0
@@ -204,6 +205,56 @@ if wait_port "$TRUST_PORT"; then
 else
     bad "server with trusted_proxy failed to start"; cat "$WORK/trust.log"
 fi
+
+echo "== OCSP stapling"
+# A small CA, a leaf with an OCSP URI, and responses from `openssl ocsp`.
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=e2e CA" \
+    -keyout "$WORK/ca.key" -out "$WORK/ca.pem" -addext basicConstraints=critical,CA:TRUE \
+    -addext keyUsage=critical,keyCertSign,cRLSign,digitalSignature 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=localhost" \
+    -keyout "$WORK/leaf.key" -out "$WORK/leaf.csr" 2>/dev/null
+printf "subjectAltName=DNS:localhost,IP:127.0.0.1\nauthorityInfoAccess=OCSP;URI:http://127.0.0.1:9/\n" >"$WORK/leaf.ext"
+openssl x509 -req -in "$WORK/leaf.csr" -CA "$WORK/ca.pem" -CAkey "$WORK/ca.key" -CAcreateserial \
+    -days 2 -out "$WORK/leaf.pem" -extfile "$WORK/leaf.ext" 2>/dev/null
+cat "$WORK/leaf.pem" "$WORK/ca.pem" >"$WORK/chain.pem"
+serial=$(openssl x509 -in "$WORK/leaf.pem" -noout -serial | cut -d= -f2)
+exp=$(date -u -d "+2 days" +%y%m%d%H%M%SZ)
+printf "V\t%s\t\t%s\tunknown\t/CN=localhost\n" "$exp" "$serial" >"$WORK/good.idx"
+printf "R\t%s\t%s\t%s\tunknown\t/CN=localhost\n" "$exp" "$(date -u +%y%m%d%H%M%SZ)" "$serial" >"$WORK/revoked.idx"
+openssl ocsp -issuer "$WORK/ca.pem" -cert "$WORK/leaf.pem" -reqout "$WORK/ocsp.req" -no_nonce 2>/dev/null
+for st in good revoked; do
+    openssl ocsp -index "$WORK/$st.idx" -rsigner "$WORK/ca.pem" -rkey "$WORK/ca.key" -CA "$WORK/ca.pem" \
+        -reqin "$WORK/ocsp.req" -respout "$WORK/$st.ocsp" -ndays 1 >/dev/null 2>&1
+done
+ocsp_status() {
+    echo | timeout 5 openssl s_client -connect "127.0.0.1:$OCSP_PORT" -status -CAfile "$WORK/ca.pem" \
+        -servername localhost 2>/dev/null | grep -E "Cert Status|no response sent"
+}
+cp "$WORK/revoked.ocsp" "$WORK/staple.ocsp"
+sed -e "s/^port = $PORT/port = $OCSP_PORT/" -e "s|^cert = .*|cert = $WORK/chain.pem|" \
+    -e "s|^key = .*|key = $WORK/leaf.key\nocsp_response = $WORK/staple.ocsp|" \
+    "$WORK/server.conf" >"$WORK/ocsp.conf"
+"$BIN" --config "$WORK/ocsp.conf" >"$WORK/ocsp.log" 2>&1 &
+OCSP_SERVER=$!
+PIDS+=($OCSP_SERVER)
+if wait_port "$OCSP_PORT"; then
+    check "revoked response: not stapled, server still starts" \
+        'ocsp_status | grep -q "no response sent" && grep -q "REVOKED" "$WORK/ocsp.log"'
+    cp "$WORK/good.ocsp" "$WORK/staple.ocsp"
+    kill -HUP "$OCSP_SERVER"
+    sleep 1
+    check "fresh response + SIGHUP: stapled, status good" 'ocsp_status | grep -q "Cert Status: good"'
+    cp "$WORK/revoked.ocsp" "$WORK/staple.tmp" && mv "$WORK/staple.tmp" "$WORK/staple.ocsp"
+    for _ in $(seq 1 15); do ocsp_status | grep -q "no response sent" && break; sleep 1; done
+    check "replaced response file picked up without SIGHUP" \
+        'ocsp_status | grep -q "no response sent" && grep -q "OCSP response file .* changed" "$WORK/ocsp.log"'
+else
+    bad "server with ocsp_response failed to start"; cat "$WORK/ocsp.log"
+fi
+printf 'not ocsp' >"$WORK/bad.ocsp"
+sed "s|ocsp_response = .*|ocsp_response = $WORK/bad.ocsp|" "$WORK/ocsp.conf" >"$WORK/ocsp-bad.conf"
+check "malformed OCSP response refused at startup" \
+    '! timeout 5 "$BIN" --config "$WORK/ocsp-bad.conf" >"$WORK/ocsp-bad.log" 2>&1 && grep -q "not a DER-encoded OCSP response" "$WORK/ocsp-bad.log"'
 
 echo "== shutdown"
 kill -TERM "$SERVER"

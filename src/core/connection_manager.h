@@ -61,6 +61,8 @@ typedef struct {
     void             *default_provider;  /* OSSL_PROVIDER* */
     char              effective_groups[PQ_MAX_GROUPS]; /* groups actually offered (ssl_ctx_lock) */
     atomic_int        pq_available;      /* effective groups include a PQ group */
+    atomic_long       ocsp_next_update;  /* stapled response: 0 none, -1 no nextUpdate,
+                                            else its nextUpdate as a Unix time */
 
     /* Listening */
     int               listen_fd;
@@ -162,6 +164,9 @@ int pq_conn_manager_metrics_json(pq_conn_manager_t *mgr, char *buf, size_t len);
 
 /** Copy the TLS groups currently offered to clients into buf. */
 void pq_conn_manager_tls_groups(pq_conn_manager_t *mgr, char *buf, size_t len);
+
+/** 1 while a valid (unexpired) OCSP response is being stapled. */
+int pq_conn_manager_ocsp_stapling(const pq_conn_manager_t *mgr);
 
 /** Take / release the live-configuration lock (see config_lock). */
 void pq_conn_manager_config_rdlock(pq_conn_manager_t *mgr);

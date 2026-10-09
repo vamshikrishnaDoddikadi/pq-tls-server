@@ -154,6 +154,7 @@ static void print_help(const char *prog) {
     printf("  -c, --cert FILE      TLS certificate file (PEM)\n");
     printf("  -k, --key FILE       TLS private key file (PEM)\n");
     printf("  -a, --ca FILE        CA certificate for client auth\n");
+    printf("  -O, --ocsp-response FILE  DER OCSP response to staple (refresh + SIGHUP)\n");
     printf("  -b, --backend ADDR   Upstream backend (repeatable): host:port,\n");
     printf("                       [ipv6]:port, unix:/path/to/sock, host:port;weight=N\n");
     printf("  -m, --mode MODE      http (default: rewrites X-Forwarded-*/X-PQ-* headers)\n");

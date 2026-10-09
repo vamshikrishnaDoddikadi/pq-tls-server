@@ -49,7 +49,8 @@ CORE_SRCS   := $(PROJ)/src/core/server_config.c \
                $(PROJ)/src/core/epoll_reactor.c \
                $(PROJ)/src/core/graceful_drain.c \
                $(PROJ)/src/core/master_worker.c \
-               $(PROJ)/src/core/tls_policy.c
+               $(PROJ)/src/core/tls_policy.c \
+               $(PROJ)/src/core/ocsp_staple.c
 HTTP_SRCS   := $(wildcard $(PROJ)/src/http/*.c)
 PROXY_SRCS  := $(PROJ)/src/proxy/http_proxy.c \
                $(PROJ)/src/proxy/http_rewriter.c

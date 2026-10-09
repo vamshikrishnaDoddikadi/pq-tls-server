@@ -44,6 +44,7 @@ static int unsafe_value(const char *s) {
 static int config_values_safe(const pq_server_config_t *cfg) {
     const char *fields[] = {
         cfg->bind_address, cfg->cert_file, cfg->key_file, cfg->ca_file,
+        cfg->ocsp_response_file,
         cfg->tls_groups, cfg->pid_file, cfg->log_file, cfg->mgmt_admin_user,
         cfg->mgmt_admin_pass_hash, cfg->mgmt_totp_secret, cfg->cert_store_path,
     };
@@ -95,6 +96,8 @@ int pq_server_config_save(const pq_server_config_t *cfg, const char *path) {
     write_kv(fp, "key", cfg->key_file);
     if (cfg->ca_file[0])
         write_kv(fp, "ca", cfg->ca_file);
+    if (cfg->ocsp_response_file[0])
+        write_kv(fp, "ocsp_response", cfg->ocsp_response_file);
     if (cfg->require_client_auth)
         write_kv_bool(fp, "client_auth", cfg->require_client_auth);
     write_kv(fp, "groups", cfg->tls_groups);

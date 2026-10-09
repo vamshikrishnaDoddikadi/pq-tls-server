@@ -238,6 +238,7 @@ static key_result_t apply_key(pq_server_config_t *cfg, const char *section,
         STR_KEY("cert", cert_file);
         STR_KEY("key", key_file);
         STR_KEY("ca", ca_file);
+        STR_KEY("ocsp_response", ocsp_response_file);
         BOOL_KEY("client_auth", require_client_auth);
         STR_KEY("groups", tls_groups);
         BOOL_KEY("require_pq", require_pq);
@@ -410,6 +411,7 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) 
         {"session-cache",  required_argument, NULL, 'S'},
         {"mode",           required_argument, NULL, 'm'},
         {"trusted-proxy",  required_argument, NULL, 'T'},
+        {"ocsp-response",  required_argument, NULL, 'O'},
         {"help",           no_argument,       NULL, 'h'},
         {NULL, 0, NULL, 0}
     };
@@ -417,7 +419,7 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) 
     optind = 1;
     int opt;
     long v;
-    while ((opt = getopt_long(argc, argv, "p:c:k:a:b:w:l:vdf:H:g:R:jS:m:hQT:",
+    while ((opt = getopt_long(argc, argv, "p:c:k:a:b:w:l:vdf:H:g:R:jS:m:hQT:O:",
                               long_opts, NULL)) != -1) {
         switch (opt) {
         case 'p':
@@ -427,6 +429,7 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) 
         case 'c': safe_copy(cfg->cert_file, optarg, sizeof(cfg->cert_file)); break;
         case 'k': safe_copy(cfg->key_file, optarg, sizeof(cfg->key_file)); break;
         case 'a': safe_copy(cfg->ca_file, optarg, sizeof(cfg->ca_file)); break;
+        case 'O': safe_copy(cfg->ocsp_response_file, optarg, sizeof(cfg->ocsp_response_file)); break;
         case 'b':
             if (cfg->upstream_count >= PQ_MAX_UPSTREAMS) {
                 fprintf(stderr, "too many backends (max %d)\n", PQ_MAX_UPSTREAMS);
@@ -527,6 +530,10 @@ int pq_server_config_validate(const pq_server_config_t *cfg) {
         fprintf(stderr, "config: key file not readable: %s\n", cfg->key_file);
         return -1;
     }
+    if (cfg->ocsp_response_file[0] && access(cfg->ocsp_response_file, R_OK) != 0) {
+        fprintf(stderr, "config: OCSP response file not readable: %s\n", cfg->ocsp_response_file);
+        return -1;
+    }
     if (cfg->upstream_count == 0) {
         fprintf(stderr, "config: at least one upstream backend is required (--backend or [upstream] backend=)\n");
         return -1;
@@ -574,6 +581,8 @@ void pq_server_config_print(const pq_server_config_t *cfg) {
     printf("  TLS key:      %s\n", cfg->key_file);
     if (cfg->ca_file[0])
         printf("  CA file:      %s\n", cfg->ca_file);
+    if (cfg->ocsp_response_file[0])
+        printf("  OCSP staple:  %s\n", cfg->ocsp_response_file);
     printf("  Client auth:  %s\n", cfg->require_client_auth ? "required" : "off");
     printf("  TLS groups:   %s\n", cfg->tls_groups[0] ? cfg->tls_groups : "(crypto registry)");
     printf("  Require PQ:   %s\n", cfg->require_pq ? "yes" : "no");

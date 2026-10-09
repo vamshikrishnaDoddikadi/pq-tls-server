@@ -109,6 +109,7 @@ set(CORE_SOURCES
     src/core/graceful_drain.c
     src/core/master_worker.c
     src/core/tls_policy.c
+    src/core/ocsp_staple.c
 )
 
 set(HTTP_SOURCES

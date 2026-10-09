@@ -16,6 +16,9 @@ data:
     [tls]
     cert = /etc/pq-tls-server/certs/tls.crt
     key  = /etc/pq-tls-server/certs/tls.key
+    {{- with .Values.tls.ocspResponseFile }}
+    ocsp_response = {{ . }}
+    {{- end }}
     groups = {{ .Values.groups }}
     require_pq = {{ .Values.requirePq }}
     min_version = 1.3

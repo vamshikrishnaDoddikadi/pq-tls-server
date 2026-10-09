@@ -65,6 +65,7 @@ typedef struct {
     char      cert_file[PQ_MAX_PATH];
     char      key_file[PQ_MAX_PATH];
     char      ca_file[PQ_MAX_PATH];
+    char      ocsp_response_file[PQ_MAX_PATH]; /* DER OCSP response to staple */
     int       require_client_auth;
     char      tls_groups[PQ_MAX_GROUPS];  /* e.g. "X25519MLKEM768:X25519" */
     int       require_pq;                 /* Fail if PQ unavailable (C-2/H-3) */

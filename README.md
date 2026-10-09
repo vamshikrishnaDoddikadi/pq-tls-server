@@ -48,6 +48,8 @@ Every request forwarded to the backend carries authoritative `X-Forwarded-For`, 
 - **Per-IP Rate Limiting** — Token bucket algorithm protects against connection floods
 - **IP Access Control** — CIDR-based allowlist/blocklist ACLs
 - **TLS Session Resumption** — Server-side session cache for faster reconnects
+- **OCSP Stapling** — Staples a pre-fetched OCSP response after checking it is signed for this certificate; stale responses are withdrawn automatically
+- **Load-Balancer Aware** — Trusted upstream proxies keep their `X-Forwarded-For` chain and the real client IP is resolved safely
 - **Unix Socket Backends** — Proxy to local Unix domain sockets
 - **Weighted Load Balancing** — Weighted round-robin with active health checks
 - **Structured JSON Logging** — Machine-parseable logs for log aggregation pipelines
@@ -165,6 +167,8 @@ See `etc/pq-tls-server.conf` for a fully commented example.
 | `-g, --groups LIST` | TLS key exchange groups, in preference order | X25519MLKEM768:SecP256r1MLKEM768:X25519:P-256 |
 | `-Q, --require-pq` | Refuse clients that cannot negotiate PQ key exchange | off |
 | `-m, --mode MODE` | `http` (rewrite forwarding headers) or `tcp` (opaque relay) | http |
+| `-T, --trusted-proxy LIST` | IPs/CIDRs of upstream proxies whose `X-Forwarded-*` headers are kept | none |
+| `-O, --ocsp-response FILE` | DER OCSP response to staple | none |
 | `-w, --workers N` | Acceptor threads (0 = auto); connections get their own threads | 0 |
 | `-l, --log FILE` | Log file | stderr |
 | `-j, --json-log` | Structured JSON logging | off |
@@ -312,6 +316,33 @@ kill -HUP $(cat /var/run/pq-tls-server.pid)
 ```
 
 Existing connections continue with the old certificate. New connections use the reloaded certificate. If the new configuration fails to load, the previous one stays active.
+
+### OCSP Stapling
+
+The server staples an OCSP response that you fetch out of band, so clients
+don't have to contact the CA themselves:
+
+```bash
+# certificate file must contain the leaf followed by its issuing CA
+openssl ocsp -issuer issuer.pem -cert server.pem -no_nonce \
+    -url "$(openssl x509 -in server.pem -noout -ocsp_uri)" -respout /etc/pq-tls-server/server.ocsp
+```
+
+```ini
+[tls]
+ocsp_response = /etc/pq-tls-server/server.ocsp
+```
+
+Refresh the file before its `nextUpdate` (for example from cron every few
+hours); write it to a temporary name and `mv` it into place. The server
+notices the new file within about 10 seconds and reloads (`SIGHUP` works too).
+At load time the response must be a successful
+response for this certificate, signed by its issuer or a delegated responder;
+otherwise the server refuses to start (or keeps the previous configuration on
+reload). A response that has expired or says the certificate is revoked is not
+stapled and a warning is logged. A stapled response is withdrawn as soon as its
+`nextUpdate` passes. `pqtls_ocsp_next_update_timestamp_seconds` makes a good
+alert: `pqtls_ocsp_next_update_timestamp_seconds - time() < 3600`.
 
 ### Graceful Shutdown
 
@@ -514,7 +545,7 @@ scrape_configs:
     metrics_path: '/metrics'
 ```
 
-Available metrics: `pqtls_connections_total`, `pqtls_connections_active`, `pqtls_handshake_failures_total`, `pqtls_bytes_received_total`, `pqtls_bytes_sent_total`, `pqtls_pq_negotiations_total`, `pqtls_classical_negotiations_total`, `pqtls_pq_rejected_total`, `pqtls_rate_limited_total`, `pqtls_overload_rejected_total`, `pqtls_bad_requests_total`, `pqtls_pq_available`, `pqtls_pq_required`, `pqtls_max_connections`, `pqtls_workers`, `pqtls_uptime_seconds`, `pqtls_build_info`.
+Available metrics: `pqtls_connections_total`, `pqtls_connections_active`, `pqtls_handshake_failures_total`, `pqtls_bytes_received_total`, `pqtls_bytes_sent_total`, `pqtls_pq_negotiations_total`, `pqtls_classical_negotiations_total`, `pqtls_pq_rejected_total`, `pqtls_rate_limited_total`, `pqtls_overload_rejected_total`, `pqtls_bad_requests_total`, `pqtls_pq_available`, `pqtls_pq_required`, `pqtls_ocsp_stapling`, `pqtls_ocsp_next_update_timestamp_seconds`, `pqtls_max_connections`, `pqtls_workers`, `pqtls_uptime_seconds`, `pqtls_build_info`.
 
 A useful alert: `pqtls_pq_available == 0` (the server is running without post-quantum key exchange).
 

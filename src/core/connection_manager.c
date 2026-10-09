@@ -19,6 +19,7 @@
 
 #include "connection_manager.h"
 #include "tls_policy.h"
+#include "ocsp_staple.h"
 #include "../proxy/http_proxy.h"
 #include "../dashboard/dashboard.h"
 #include "../mgmt/mgmt_server.h"
@@ -49,6 +50,7 @@
 #include <netdb.h>
 #include <sys/types.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <netinet/in.h>
@@ -360,6 +362,22 @@ static SSL_CTX *build_ssl_ctx(pq_conn_manager_t *mgr, char *effective, size_t ef
         goto fail;
     }
 
+    /* ---- OCSP stapling ---- */
+    if (cfg->ocsp_response_file[0]) {
+        char msg[512];
+        int r = pq_ocsp_stapling_configure(ctx, cfg->ocsp_response_file, msg, sizeof(msg));
+        if (r == PQ_OCSP_ERROR) {
+            LOG_ERROR(mgr, "OCSP stapling: %s", msg);
+            goto fail;
+        }
+        if (r == PQ_OCSP_NOT_STAPLED) LOG_WARN(mgr, "OCSP stapling disabled: %s", msg);
+        else LOG_INFO(mgr, "OCSP stapling: %s", msg);
+    }
+    if (pq_ocsp_cert_must_staple(ctx) && pq_ocsp_staple_next_update(ctx) == 0) {
+        LOG_WARN(mgr, "The certificate requires OCSP stapling (Must-Staple) but no valid "
+                 "OCSP response is stapled: clients that enforce it will refuse to connect");
+    }
+
     /* ---- client authentication (mTLS) ---- */
     if (cfg->require_client_auth) {
         if (SSL_CTX_load_verify_locations(ctx, cfg->ca_file, NULL) != 1) {
@@ -395,6 +413,7 @@ static SSL_CTX *build_ssl_ctx(pq_conn_manager_t *mgr, char *effective, size_t ef
 
     snprintf(effective, eff_len, "%s", groups);
     atomic_store(&mgr->pq_available, have_pq);
+    atomic_store(&mgr->ocsp_next_update, (long)pq_ocsp_staple_next_update(ctx));
     ERR_clear_error();
     return ctx;
 
@@ -604,11 +623,55 @@ static int connect_backend(const pq_upstream_t *up, int timeout_ms) {
  * Health check thread — periodically probes backends with a connect().
  * Probes run on a snapshot, without holding the config lock.
  */
+/* Identity of a file version: replacing it (rename or rewrite) changes it. */
+typedef struct { dev_t dev; ino_t ino; off_t size; struct timespec mtime; } file_stamp_t;
+
+static int file_stamp(const char *path, file_stamp_t *out) {
+    struct stat st;
+    if (!path[0] || stat(path, &st) != 0) return -1;
+    memset(out, 0, sizeof(*out));
+    out->dev = st.st_dev;
+    out->ino = st.st_ino;
+    out->size = st.st_size;
+    out->mtime = st.st_mtim;
+    return 0;
+}
+
+static int file_stamp_eq(const file_stamp_t *a, const file_stamp_t *b) {
+    return a->dev == b->dev && a->ino == b->ino && a->size == b->size &&
+           a->mtime.tv_sec == b->mtime.tv_sec && a->mtime.tv_nsec == b->mtime.tv_nsec;
+}
+
+/* Reload the TLS context when the OCSP response file is replaced, so a cron
+ * job or sidecar only has to write the new file (no SIGHUP needed). */
+static void check_ocsp_file(pq_conn_manager_t *mgr, file_stamp_t *seen, int *have_seen) {
+    char path[PQ_MAX_PATH];
+    pq_conn_manager_config_rdlock(mgr);
+    snprintf(path, sizeof(path), "%s", mgr->config->ocsp_response_file);
+    pq_conn_manager_config_unlock(mgr);
+
+    file_stamp_t now;
+    if (file_stamp(path, &now) != 0) return;
+    if (!*have_seen) {
+        *seen = now;
+        *have_seen = 1;
+        return;
+    }
+    if (file_stamp_eq(seen, &now)) return;
+    *seen = now;                                  /* one attempt per version */
+    LOG_INFO(mgr, "OCSP response file %s changed, reloading TLS configuration", path);
+    pq_conn_manager_reload(mgr);
+}
+
 static void* health_check_thread(void *arg) {
     pq_conn_manager_t *mgr = (pq_conn_manager_t*)arg;
     const int interval_sec = 10;
+    file_stamp_t ocsp_seen;
+    int ocsp_have_seen = 0;
 
     while (atomic_load(&mgr->running)) {
+        check_ocsp_file(mgr, &ocsp_seen, &ocsp_have_seen);
+
         pq_upstream_t snap[PQ_MAX_UPSTREAMS];
         int n, connect_timeout;
 
@@ -1190,6 +1253,11 @@ void pq_conn_manager_tls_groups(pq_conn_manager_t *mgr, char *buf, size_t len) {
     pthread_rwlock_unlock(&mgr->ssl_ctx_lock);
 }
 
+int pq_conn_manager_ocsp_stapling(const pq_conn_manager_t *mgr) {
+    long next = atomic_load(&mgr->ocsp_next_update);
+    return next == -1 || (next > 0 && (long)time(NULL) < next);
+}
+
 int pq_conn_manager_metrics_json(pq_conn_manager_t *mgr, char *buf, size_t len) {
     /* Individual atomic reads are consistent per field; the snapshot as a
      * whole is not. Acceptable for monitoring. */
@@ -1198,6 +1266,7 @@ int pq_conn_manager_metrics_json(pq_conn_manager_t *mgr, char *buf, size_t len) 
 
     char groups[PQ_MAX_GROUPS];
     pq_conn_manager_tls_groups(mgr, groups, sizeof(groups));
+    long ocsp_next = atomic_load(&mgr->ocsp_next_update);
 
     return snprintf(buf, len,
         "{"
@@ -1213,6 +1282,8 @@ int pq_conn_manager_metrics_json(pq_conn_manager_t *mgr, char *buf, size_t len) 
         "\"pq_available\":%s,"
         "\"pq_required\":%s,"
         "\"tls_groups\":\"%s\","
+        "\"ocsp_stapling\":%s,"
+        "\"ocsp_next_update\":%ld,"
         "\"rate_limited\":%ld,"
         "\"overload_rejected\":%ld,"
         "\"bad_requests\":%ld,"
@@ -1231,6 +1302,8 @@ int pq_conn_manager_metrics_json(pq_conn_manager_t *mgr, char *buf, size_t len) 
         atomic_load(&mgr->pq_available) ? "true" : "false",
         mgr->config->require_pq ? "true" : "false",
         groups,
+        pq_conn_manager_ocsp_stapling(mgr) ? "true" : "false",
+        ocsp_next > 0 ? ocsp_next : 0L,
         atomic_load(&mgr->rate_limited_connections),
         atomic_load(&mgr->rejected_overload),
         atomic_load(&mgr->bad_requests),
