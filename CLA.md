@@ -17,17 +17,19 @@ Any code change, new feature, performance optimization, or bug fix exceeding 10 
 ## How to Sign
 
 1. Read the full CLA text below
-2. Add a file named `CLA_SIGNED.txt` to the root of your pull request with the following content:
+2. Add a file named `CLA_SIGNED.txt` to the root of your pull request. Run this in your clone; it fills in your name from `git config user.name`, your GitHub username from the GitHub CLI (`gh`) and today's date (YYYY-MM-DD):
 
+```bash
+printf 'I, %s, agree to the terms of the PQ-TLS Server Contributor License Agreement.\nGitHub Username: %s\nDate: %s\n' \
+    "$(git config user.name)" "$(gh api user --jq .login)" "$(date +%F)" > CLA_SIGNED.txt
+cat CLA_SIGNED.txt
 ```
-I, [YOUR FULL NAME], agree to the terms of the PQ-TLS Server Contributor License Agreement.
-GitHub Username: [YOUR GITHUB USERNAME]
-Date: [YYYY-MM-DD]
-```
+
+Check that the first line has your full name and the second your GitHub username (without `gh`, type the username in yourself), then commit the file with your change.
 
 3. The project maintainer will verify this before merging your PR.
 
-Alternatively, you can sign via the CLA Assistant GitHub App (once configured).
+The repository also has a CLA Assistant workflow (`.github/workflows/cla.yml`) that is meant to take the signature as a pull request comment (`I have read the CLA Document and I hereby sign the CLA`), but its runs on pull requests have failed so far (checked 2026-12-14), so sign with the file.
 
 ---
 
