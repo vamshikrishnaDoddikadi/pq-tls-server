@@ -641,8 +641,8 @@ each option.
 Add post-quantum TLS to any existing HTTP server without code changes:
 
 ```bash
-# Your app runs on port 3000
-node app.js &
+# Your app runs on port 3000 (here a stand-in that serves the current directory)
+python3 -m http.server 3000 --bind 127.0.0.1 &
 
 # PQ-TLS proxy in front of it
 pq-tls-server --cert certs/server.crt --key certs/server.key --backend 127.0.0.1:3000
@@ -1062,8 +1062,8 @@ uses one of 8 slots reserved for logged-in clients.
 ### Logs
 
 Log lines carry ISO 8601 timestamps with the UTC offset
-(`[2026-12-14T09:00:00+01:00] [WARN] ...`; with `-j`:
-`{"ts":"2026-12-14T09:00:00+01:00","level":"WARN","msg":"..."}`). Every
+(`[2026-12-14T09:00:00+01:00] [WARN] AUDIT event=LOGIN_FAIL ip=1.2.3.4 user="admin"`;
+with `-j`: `{"ts":"2026-12-14T09:00:00+01:00","level":"WARN","msg":"AUDIT event=LOGIN_FAIL ip=1.2.3.4 user=\"admin\""}`). Every
 handshake is logged (`Handshake OK ... group=... pq=yes|no`), every connection
 with `access_log` (`CLOSE ...`). Authentication events are
 `AUDIT event=LOGIN_FAIL ip=1.2.3.4 user="admin"` (WARN for failures, INFO for

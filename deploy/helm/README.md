@@ -11,9 +11,10 @@ the configuration (init container, `persistence.existingClaim`),
 - Helm 3.8+
 - Cert-manager (recommended for TLS certificate management)
 - A PQ-TLS Server image. The default is `vamshikrishna/pq-tls-server:2.3.0`
-  (`image.tag` defaults to the chart's appVersion, 2.3.0). CI pushes it to
-  Docker Hub when the git tag `v2.3.0` is pushed; until then it does not
-  exist, so build your own in the checkout. For a local cluster, build it
+  (`image.tag` defaults to the chart's appVersion, 2.3.0). The CI workflow
+  can push it to Docker Hub for the tag `v2.3.0` once the repository has the
+  `DOCKER_USERNAME` and `DOCKER_PASSWORD` secrets; it has none yet, so the
+  image does not exist: build your own in the checkout. For a local cluster, build it
   under the default name and load it into the nodes:
 
   ```bash

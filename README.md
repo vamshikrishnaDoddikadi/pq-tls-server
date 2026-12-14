@@ -949,7 +949,7 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/). Breaking 
 
 ### Roadmap
 
-See [CHANGELOG.md](CHANGELOG.md) for what's shipped and [GitHub Projects](https://github.com/vamshikrishnaDoddikadi/pq-tls-server/projects) for upcoming work.
+See [CHANGELOG.md](CHANGELOG.md) for what has shipped. Planned work is tracked in [GitHub Issues](https://github.com/vamshikrishnaDoddikadi/pq-tls-server/issues).
 
 ## License
 

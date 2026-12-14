@@ -6,9 +6,11 @@
 replicaCount: 1
 
 # Docker image configuration
-# The CI workflow publishes vamshikrishna/pq-tls-server:<version> for every
-# v<version> release tag. To run an image you built yourself:
-#   docker build -t registry.example.com/pq-tls-server:dev . && docker push ...
+# The CI workflow can publish vamshikrishna/pq-tls-server:2.3.0 for the release
+# tag v2.3.0 once the repository has the DOCKER_USERNAME and DOCKER_PASSWORD
+# secrets; it has none yet, so no image is published. To run an image you
+# built yourself:
+#   docker build -t registry.example.com/pq-tls-server:dev . && docker push registry.example.com/pq-tls-server:dev
 #   --set image.repository=registry.example.com/pq-tls-server --set image.tag=dev
 image:
   repository: vamshikrishna/pq-tls-server

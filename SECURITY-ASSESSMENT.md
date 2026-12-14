@@ -279,7 +279,7 @@ tests are named by file and function.
 | FE-R2 (with PKG-R13) | CI and the Dockerfile regenerated `static_assets.c`, so the stale-asset check could not fail | CI step `bash tools/embed_assets.sh --check` (not run here); `frontend.sh` "src/mgmt/static_assets.c is in sync with src/mgmt/static" checks the tree |
 | FE-R3, PKG-R3 | CI ran only `e2e.sh` and `packaging.sh`; `frontend.sh` passed without a browser | `.github/workflows/ci.yml` runs every suite with `E2E_REQUIRE_PQ=1` and `E2E_REQUIRE_BROWSER=1`; emulated in containers, not run on GitHub |
 | CB-01 | The Ed25519 registry provider signed with an unchecked public half (key recovery) | `tests/test_crypto_providers.c` test_sig_providers ("signature providers (Ed25519 sign with sig_len=0 input, mismatched public half refused)") |
-| PKG-R2 | No shipped container deployment could save the dashboard setup | `packaging.sh` "writable config: an init container copies it to an emptyDir, the server runs --config there", "persistence.existingClaim: that PersistentVolumeClaim instead of the emptyDir"; the `docker`, `compose` and `helm-pod` sections ("dashboard first-run setup creates the admin account (HTTP $code)", "the admin account survives a container restart (login HTTP $code)", ...) need Docker and passed in the fixer's run (56 passed), not in the final run |
+| PKG-R2 | No shipped container deployment could save the dashboard setup | `packaging.sh` "writable config: an init container copies it to an emptyDir, the server runs --config there", "persistence.existingClaim: that PersistentVolumeClaim instead of the emptyDir"; the `docker`, `compose` and `helm-pod` sections ("dashboard first-run setup creates the admin account (HTTP 200)", "the admin account survives a container restart (login HTTP 200)", ...) need Docker and passed in a Docker run of the final code on 2026-12-14 (53 checks) |
 | PKG-R4 | `tls.sh` and `mgmt-api.sh` skipped every PQ check on OpenSSL 3.0 | With `E2E_REQUIRE_PQ=1` the skips are failures; run on OpenSSL 3.0 + oqs-provider by the fixer in a container (`tls.sh` 45 passed, 2 skipped); the final run is on OpenSSL 3.6 |
 
 ### Low and informational findings
@@ -362,8 +362,8 @@ printed:
   unit tests) and make bench link (rc=0)", "Makefile: make test and make
   test-registry pass, the plugin loader tests run (rc=0)"); PKG-R7 (sample
   config comment, and the `tls.sh` pid file check); PKG-R8 (`packaging.sh`
-  docker "HEALTHCHECK with the mounted sample config (no [health] port): $st",
-  not in the final run); PKG-R9 ("bundles only the liboqs files, not the
+  docker "HEALTHCHECK with the mounted sample config (no [health] port): healthy",
+  in the Docker run of the final code); PKG-R9 ("bundles only the liboqs files, not the
   directory tree around them"); PKG-R10 ("numbers from a values file render
   as integers (max_connections = 1000000, no 1e+06)"); PKG-R11
   ("serviceAccount.create=false: no ServiceAccount rendered (the pod uses

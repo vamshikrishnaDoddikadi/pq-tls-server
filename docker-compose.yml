@@ -26,8 +26,9 @@ services:
     depends_on:
       - backend
 
-  # Example backend — replace with your actual application. It is reachable
-  # only through the proxy (no published port).
+  # Example backend: nginx:alpine, which the proxy's --backend backend:80 points
+  # at. To put the proxy in front of your own application, run it as this
+  # service instead. It is reachable only through the proxy (no published port).
   backend:
     image: nginx:alpine
 

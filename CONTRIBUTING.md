@@ -62,16 +62,13 @@ Read the full [Installation Guide](INSTALL.md) for distro-specific steps.
 
 The CLA grants the project the right to distribute your contribution under both the MIT open-source license and any future commercial licenses. You retain ownership of your contribution.
 
-Two ways to sign:
-
-1. **GitHub App (recommended):** When you open a PR, the CLA Assistant bot will prompt you to sign automatically.
-2. **Manual:** Add `CLA_SIGNED.txt` to your PR root. This writes it with your
-   git name, your GitHub user name and today's date (check the name before
-   you commit it):
-   ```bash
-   printf 'I, %s, agree to the terms of the PQ-TLS Server Contributor License Agreement.\nGitHub Username: %s\nDate: %s\n' \
-       "$(git config user.name)" "$(gh api user -q .login)" "$(date +%F)" > CLA_SIGNED.txt
-   ```
+How to sign: add `CLA_SIGNED.txt` to your PR root. This writes it with your
+git name, your GitHub user name and today's date (check the name before
+you commit it):
+```bash
+printf 'I, %s, agree to the terms of the PQ-TLS Server Contributor License Agreement.\nGitHub Username: %s\nDate: %s\n' \
+    "$(git config user.name)" "$(gh api user -q .login)" "$(date +%F)" > CLA_SIGNED.txt
+```
 
 See [CLA.md](CLA.md) for the full text. Trivial changes (typos, docs under 10 lines) don't require signing.
 
@@ -181,7 +178,7 @@ We use [Conventional Commits](https://www.conventionalcommits.org/):
 <footer (optional)>
 ```
 
-A complete message from this repository's history (commit 2742529):
+A complete message from this repository's history:
 
 ```
 fix(helm): list the ingress hosts as [mgmt] origin
@@ -235,7 +232,7 @@ security(mgmt): add CSRF protection to config API
 1. **Fork & Branch** — Create a feature branch from `master`
 2. **Build** — `cmake -S . -B build && cmake --build build -j`
 3. **Test** — `ctest --test-dir build` and the end-to-end suites (see [Testing](#testing); CI runs all of them)
-4. **Sign CLA** — The CLA Assistant will prompt you if you haven't signed
+4. **Sign the CLA** — add `CLA_SIGNED.txt` as described in [CLA Requirement](#cla-requirement) if you haven't signed
 5. **Open PR** — Against `master`. Use the PR template below
 6. **Review** — At least one maintainer review required
 7. **Merge** — Squash-merge with a conventional commit message
