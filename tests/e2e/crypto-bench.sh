@@ -167,7 +167,11 @@ if openssl version | grep -qE "OpenSSL 3\.([5-9]|[1-9][0-9])"; then
     check "key exchange implementation named (OpenSSL native)" 'grep -q "^kex OpenSSL native" "$WORK/alg.txt"'
 fi
 
-curl -s "$PQ_API/api/algorithms" >"$WORK/alg-pq.json"
+# configured groups that are not offered are listed only with a session
+PQ_TOKEN=$(curl -s -X POST "$PQ_API/api/auth/login" -H "Content-Type: application/json" \
+    --data "{\"username\":\"admin\",\"password\":\"$PASSWORD\"}" |
+    python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("token",""))' 2>/dev/null)
+curl -s -H "Authorization: Bearer $PQ_TOKEN" "$PQ_API/api/algorithms" >"$WORK/alg-pq.json"
 py "$WORK/alg-pq.json" >"$WORK/alg-pq.txt" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
