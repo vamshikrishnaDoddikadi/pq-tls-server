@@ -115,7 +115,7 @@ Registry providers are used by `/api/algorithms`, the `agility` subcommand and
 comes from an OpenSSL provider and is selected with `[tls] groups`.
 
 1. Implement the provider interface in `src/common/` (see `kem_mlkem.c` as a template)
-2. Register the provider in `src/common/crypto_builtins.c` (or ship it as a plugin file for `bench_runner -p /absolute/path/plugin.so`, plugin API version 2)
+2. Register the provider in `src/common/crypto_builtins.c` (or ship it as a plugin file that `bench_runner -p` loads by its absolute path, plugin API version 2; `tests/plugins/test_plugin.c` is a minimal one, built as `build/test-plugins/good.so`: `build/bin/bench_runner -p "$PWD/build/test-plugins/good.so" -a TOY-KEM-1`)
 3. Add benchmark support in `src/benchmark/`
 4. Add the algorithm to the supported algorithms table in [README.md](README.md)
 
@@ -138,8 +138,9 @@ src/
 └── server/        — Entry point (main.c)
 ```
 
-New C sources and unit tests go into the `set(..._SOURCES)` lists in
-`CMakeLists.txt` (`TEST_SOURCES` / `TEST_MODULE_SOURCES` for `pq-tls-tests`,
+New C sources and unit tests go into the source lists in `CMakeLists.txt`
+(`COMMON_SOURCES`, `CORE_SOURCES`, `PROXY_SOURCES`, `MGMT_SOURCES` and the
+others per directory; `TEST_SOURCES` / `TEST_MODULE_SOURCES` for `pq-tls-tests`,
 `LIBRARY_MODULE_SOURCES` for modules the server does not link). The Makefile
 reads its lists from there (`make`, `make test`, `make test-registry`,
 `make bench`).
