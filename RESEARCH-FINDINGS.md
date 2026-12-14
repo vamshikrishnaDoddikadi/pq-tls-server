@@ -29,9 +29,16 @@ C (`.c` + `.h`) plus the generated `src/mgmt/static_assets.c` (29K lines);
 - **Negotiation audit log:** kept in memory (the most recent 1024
   handshakes, including clients refused by `--require-pq`, recorded with
   `accepted: false` and group `none`); it is lost at restart and is not
-  exported to a file or SIEM. The per-handshake log lines
-  (`Handshake OK ... group=... pq=yes|no`, `Rejected ...`) are the durable
-  record.
+  exported to a file or SIEM. The per-handshake log lines are the durable
+  record. For example (2.3.0 Release build, OpenSSL 3.6.3; shown without
+  the timestamp and level; the second client offered only X25519, the
+  third did the same under `--require-pq`):
+
+  ```text
+  Handshake OK 127.0.0.1:36022  proto=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384 group=X25519MLKEM768 pq=yes  2.6ms
+  Handshake OK 127.0.0.1:36034  proto=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384 group=x25519 pq=no  1.6ms
+  Rejected 127.0.0.1:38886: no post-quantum key exchange offered (--require-pq)
+  ```
 
 ---
 

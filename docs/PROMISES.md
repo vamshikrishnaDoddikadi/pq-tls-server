@@ -8,8 +8,9 @@ documentation says?
 ## How to read it
 
 - **Verified by** names the check. End-to-end checks are quoted exactly as
-  `tests/e2e/<suite>.sh` prints them (`PASS  <name>`); a value in brackets at
-  the end of a name is part of the printed line. Unit tests are named by file
+  the suites in `tests/e2e/` print them after `PASS  ` (for example
+  `e2e.sh` prints `PASS  PQ client negotiates X25519MLKEM768`); a value in
+  brackets at the end of a name is part of the printed line. Unit tests are named by file
   and function (`tests/test_*.c`, run by `ctest`); the crypto suites print a
   description instead of the function name, which is then quoted.
 - **Result**:
@@ -150,7 +151,7 @@ checked by hand and 24 have no test. Run the checks yourself:
 | 6.1 | The dashboard port binds 127.0.0.1 by default; `--mgmt-bind` / `[mgmt] bind` change it; a port that cannot be bound stops startup | README Quick Start, Management Dashboard; INSTALL Troubleshooting | `mgmt-server.sh` "-H without [mgmt] bind listens on 127.0.0.1 only", "startup log names the real address", "--mgmt-bind rejects a non-address", "--mgmt-bind 127.0.0.1 serves /health", "management port in use: server exits with an error", "...and says why" | pass |
 | 6.2 | `[mgmt] allow` restricts every path of the port, `/health` and `/metrics` included | README Management Dashboard | `mgmt-server.sh` "allow list: listed client served", "allow list: other client refused (/health, /metrics, API)" | pass |
 | 6.3 | `[mgmt] enabled = false` leaves only `/health` and `/metrics` | README Management Dashboard | `mgmt-server.sh` "disabled: /health still served", "disabled: /metrics still served", "disabled: no dashboard", "disabled: no API or setup", "disabled: no setup token printed" | pass |
-| 6.4 | A leftover `localhost_only` line still decides the address and startup warns, naming the `bind = ...` replacement | README Management Dashboard; INSTALL Upgrading | `mgmt-server.sh` "a leftover localhost_only line is reported at startup with how to replace it"; `tests/test_mgmt_auth.c` test_mgmt_config | pass |
+| 6.4 | A leftover `localhost_only` line still decides the address and startup warns, naming the replacement line (`bind = 127.0.0.1`, or `bind =` the current address) | README Management Dashboard; INSTALL Upgrading | `mgmt-server.sh` "a leftover localhost_only line is reported at startup with how to replace it"; `tests/test_mgmt_auth.c` test_mgmt_config | pass |
 | 6.5 | First-run setup needs the one-time token from the server log (WARN, in the `-l` file, JSON logs and daemon mode, at any level) | README Management Dashboard; INSTALL First-Run Setup | `mgmt-server.sh` "setup token is in the -l/[logging] file even at level=error", "nothing is written to stderr instead", "daemon mode: setup token reaches the log file", "setup without the token is refused", "setup with the logged token succeeds"; `frontend.sh` "first run: setup needed, setup token in the log"; `tests/test_mgmt_auth.c` test_setup_token_single_use | pass |
 | 6.6 | Bearer tokens only; no cookie is set or accepted | README API routes; INSTALL API Routes | `mgmt-server.sh` "a session cookie does not authenticate", "cross-origin text/plain POST with the cookie is refused", "setup sets no cookie", "login sets no cookie", "'authorization: bearer' (lower case) authenticates"; `frontend.sh` "ui: API requests carry no cookie, even when the origin has one" | pass |
 | 6.7 | Login and setup from a browser Origin that matches neither Host, X-Forwarded-Host nor `[mgmt] origin` get `403`; Bearer requests are not refused for their Origin | README API routes; INSTALL Management Dashboard, Troubleshooting | `mgmt-server.sh` "login from another origin is refused (403), naming Origin, Host and the fix", "setup from another origin (or Origin: null) is refused (403)", "login with Origin = Host is accepted", "behind a proxy that rewrites Host: an X-Forwarded-Host that matches Origin is accepted", "...and so is an [mgmt] origin entry (nginx default: no X-Forwarded-Host)", "a Bearer request is not refused for its Origin (no foreign page can send the header)", "scripts without Origin still work with the token", "CORS preflight grants nothing" | pass |
@@ -216,10 +217,10 @@ checked by hand and 24 have no test. Run the checks yourself:
 |---|---------|--------|-------------|--------|
 | 9.1 | `/metrics` in Prometheus exposition format | README Features, Prometheus | `security.sh` "exposition format valid, new refusal metrics present" | pass |
 | 9.2 | Every metric named in README and INSTALL exists | README Prometheus; INSTALL Available metrics | All 24 names found in `/metrics` of the final binary | manual |
-| 9.3 | `pqtls_upstream_up{backend=...}` is 1 in rotation, 0 when marked down | README Prometheus | `proxy.sh` "pqtls_upstream_up: 0 for the dead backend, 1 for the live one" | pass |
+| 9.3 | `pqtls_upstream_up{backend="127.0.0.1:8080"}` is 1 in rotation, 0 when marked down | README Prometheus | `proxy.sh` "pqtls_upstream_up: 0 for the dead backend, 1 for the live one" | pass |
 | 9.4 | Log lines with ISO 8601 timestamps and UTC offset; `-j` gives one JSON object per line | README Logging; INSTALL Logs | `mgmt-server.sh` "every log line is JSON with an ISO 8601 timestamp and offset" | pass (JSON); text format manual |
 | 9.5 | Every handshake is logged with the group and `pq=yes\|no` | README Quick Start, Logging; INSTALL Logs | `packaging.sh` "server log reports group=X25519MLKEM768 pq=yes" | pass |
-| 9.6 | `access_log = true` writes a `CLOSE` line per connection | README Logging; INSTALL Every key | `CLOSE ... upstream=... requests=1 in=79 out=411` lines in the log of the final binary | manual |
+| 9.6 | `access_log = true` writes a `CLOSE` line per connection | README Logging; INSTALL Every key | `CLOSE` lines in the log of the final binary, with the client address, the `upstream=` backend and `requests=1 in=79 out=411` | manual |
 | 9.7 | Backend connect details at debug level | README Logging | none | not automated |
 
 ## 10. Crypto-agility and benchmarks

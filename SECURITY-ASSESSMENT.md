@@ -181,7 +181,8 @@ Known limitations reported by the fixers (not filed as findings, or residual):
   reverse proxy or ingress all users share that address, so one client can
   lock everyone out. Behind a reverse proxy that rewrites Host and sends no
   X-Forwarded-Host (nginx `proxy_pass` and Apache defaults), login needs
-  `[mgmt] origin = https://<public name>`. Logins and API requests without a
+  an `[mgmt] origin` entry with the public name, for example
+  `origin = https://admin.example.com`. Logins and API requests without a
   valid session are answered only for a Host that is an IP address,
   `localhost` or the host of an `[mgmt] origin` entry (`421` otherwise,
   against DNS rebinding).
