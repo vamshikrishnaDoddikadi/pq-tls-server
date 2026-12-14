@@ -150,22 +150,25 @@ void mgmt_api_auth_login(mgmt_api_ctx_t *ctx) {
     size_t stored_ulen = strlen(ctx->config->mgmt_admin_user);
     int user_valid = (ulen == stored_ulen) &&
                      (CRYPTO_memcmp(username, ctx->config->mgmt_admin_user, ulen) == 0);
-    if (!user_valid || !pw_valid) {
+    /* With 2FA the code is checked only after a right password (so a wrong
+     * password cannot burn a code), but every failed combination gets the
+     * same answer: the response must not tell whether the password was
+     * right. */
+    int totp_on = mgmt_auth_is_totp_enabled(ctx->config);
+    int ok = user_valid && pw_valid;
+    if (!ok) {
         mgmt_auth_audit_log(ctx->client_ip, username, "LOGIN_FAIL");
-        send_error(ctx->client_fd, "401 Unauthorized", "Invalid credentials");
-        return;
+    } else if (totp_on) {
+        char totp_code[16] = {0};
+        ok = json_extract_string(ctx->body, "totp_code", totp_code, sizeof(totp_code)) == 0
+             && mgmt_auth_totp_verify_nr(totp_code, ctx->config->mgmt_totp_secret);
+        if (!ok) mgmt_auth_audit_log(ctx->client_ip, username, "TOTP_FAIL");
     }
-
-    /* TOTP 2FA — if configured, require a valid TOTP code with replay protection */
-    if (mgmt_auth_is_totp_enabled(ctx->config)) {
-        char totp_code[8] = {0};
-        if (json_extract_string(ctx->body, "totp_code", totp_code, sizeof(totp_code)) != 0
-            || !mgmt_auth_totp_verify_nr(totp_code, ctx->config->mgmt_totp_secret)) {
-            mgmt_auth_audit_log(ctx->client_ip, username, "TOTP_FAIL");
-            send_error(ctx->client_fd, "401 Unauthorized",
-                       "Invalid TOTP code — 2FA is required");
-            return;
-        }
+    if (!ok) {
+        send_json(ctx->client_fd, "401 Unauthorized", totp_on
+                  ? "{\"error\":\"Invalid credentials\",\"totp_required\":true}"
+                  : "{\"error\":\"Invalid credentials\"}");
+        return;
     }
 
     /* Successful login — record in rate limiter and audit */
@@ -197,8 +200,9 @@ void mgmt_api_auth_status(mgmt_api_ctx_t *ctx) {
         int needs_setup = mgmt_auth_needs_setup(ctx->config);
         char buf[128];
         snprintf(buf, sizeof(buf),
-                 "{\"authenticated\":false,\"needs_setup\":%s}",
-                 needs_setup ? "true" : "false");
+                 "{\"authenticated\":false,\"needs_setup\":%s,\"totp_required\":%s}",
+                 needs_setup ? "true" : "false",
+                 mgmt_auth_is_totp_enabled(ctx->config) ? "true" : "false");
         send_json(ctx->client_fd, "200 OK", buf);
     }
 }
