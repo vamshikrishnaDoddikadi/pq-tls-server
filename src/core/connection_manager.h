@@ -68,6 +68,7 @@ typedef struct {
     time_t            ticket_keys_born;
     char              ticket_auth[PQ_MAX_PATH + 8]; /* client-auth policy they belong to */
     atomic_int        pq_available;      /* effective groups include a PQ group */
+    atomic_int        pq_required;       /* require_pq of the context in use */
     atomic_long       ocsp_next_update;  /* stapled response: 0 none, -1 no nextUpdate,
                                             else its nextUpdate as a Unix time */
 
@@ -131,6 +132,8 @@ typedef struct {
     /* Logging */
     FILE             *log_fp;
     pthread_mutex_t   log_mutex;
+    atomic_int        log_level;              /* config->log_level, refreshed on
+                                                 every config unlock */
     int               json_logging;           /* structured JSON logs */
 
     /* Crypto-agility registry */

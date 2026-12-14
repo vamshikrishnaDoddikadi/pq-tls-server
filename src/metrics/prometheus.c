@@ -164,7 +164,7 @@ int pq_prometheus_format(const pq_conn_manager_t *mgr, char *buf, size_t len) {
         atomic_load(&mgr->bad_requests),
         atomic_load(&mgr->backend_tls_failures),
         atomic_load(&mgr->pq_available) ? 1 : 0,
-        mgr->config->require_pq ? 1 : 0,
+        atomic_load(&mgr->pq_required),
         pq_conn_manager_ocsp_stapling(mgr),
         ocsp_next_s,
         pq_conn_manager_max_connections(mgr),

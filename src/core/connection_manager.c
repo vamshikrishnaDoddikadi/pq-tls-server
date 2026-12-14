@@ -99,7 +99,7 @@ static void log_timestamp(char *ts, size_t len) {
 static void mgr_log_msg(pq_conn_manager_t *mgr, int lvl, int always, const char *msg) {
     if (lvl < 0) lvl = 0;
     if (lvl > 3) lvl = 3;
-    if (!always && lvl < mgr->config->log_level) return;
+    if (!always && lvl < atomic_load_explicit(&mgr->log_level, memory_order_relaxed)) return;
 
     char ts[40];
     log_timestamp(ts, sizeof(ts));
@@ -123,7 +123,7 @@ static void mgr_log_msg(pq_conn_manager_t *mgr, int lvl, int always, const char 
 
 __attribute__((format(printf, 3, 4)))
 static void mgr_log(pq_conn_manager_t *mgr, int lvl, const char *fmt, ...) {
-    if (lvl < mgr->config->log_level) return;
+    if (lvl < atomic_load_explicit(&mgr->log_level, memory_order_relaxed)) return;
 
     char msg[1024];
     va_list ap;
@@ -174,7 +174,12 @@ void pq_server_log(int lvl, const char *fmt, ...) {
 
 void pq_conn_manager_config_rdlock(pq_conn_manager_t *mgr) { pthread_rwlock_rdlock(&mgr->config_lock); }
 void pq_conn_manager_config_wrlock(pq_conn_manager_t *mgr) { pthread_rwlock_wrlock(&mgr->config_lock); }
-void pq_conn_manager_config_unlock(pq_conn_manager_t *mgr) { pthread_rwlock_unlock(&mgr->config_lock); }
+void pq_conn_manager_config_unlock(pq_conn_manager_t *mgr) {
+    /* The logger reads its level without the lock: refresh its copy while
+     * the lock still keeps writers out. */
+    atomic_store_explicit(&mgr->log_level, mgr->config->log_level, memory_order_relaxed);
+    pthread_rwlock_unlock(&mgr->config_lock);
+}
 
 /* ======================================================================== */
 /* Providers                                                                */
@@ -459,6 +464,7 @@ static SSL_CTX *build_ssl_ctx(pq_conn_manager_t *mgr, const pq_server_config_t *
 
     snprintf(effective, eff_len, "%s", groups);
     atomic_store(&mgr->pq_available, have_pq);
+    atomic_store(&mgr->pq_required, cfg->require_pq != 0);
     atomic_store(&mgr->ocsp_next_update, (long)pq_ocsp_staple_next_update(ctx));
     ERR_clear_error();
     return ctx;
@@ -1265,6 +1271,7 @@ pq_conn_manager_t* pq_conn_manager_create(const pq_server_config_t *cfg) {
     mgr->config = cfg;
     mgr->listen_fd = -1;
     mgr->json_logging = cfg->json_logging;
+    atomic_store(&mgr->log_level, cfg->log_level);
     mgr->start_time = time(NULL);
     pthread_mutex_init(&mgr->log_mutex, NULL);
     pthread_mutex_init(&mgr->slot_lock, NULL);
@@ -1585,7 +1592,7 @@ int pq_conn_manager_metrics_json(pq_conn_manager_t *mgr, char *buf, size_t len) 
         atomic_load(&mgr->classical_negotiations),
         atomic_load(&mgr->rejected_non_pq),
         atomic_load(&mgr->pq_available) ? "true" : "false",
-        mgr->config->require_pq ? "true" : "false",
+        atomic_load(&mgr->pq_required) ? "true" : "false",
         groups,
         pq_conn_manager_ocsp_stapling(mgr) ? "true" : "false",
         ocsp_next > 0 ? ocsp_next : 0L,

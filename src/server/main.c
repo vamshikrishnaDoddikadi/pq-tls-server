@@ -55,6 +55,9 @@ static pq_conn_manager_t *g_manager = NULL;
 static int    g_argc;
 static char **g_argv;
 static char   g_cwd[PATH_MAX];
+/* The configuration file as loaded at startup (absolute in daemon mode);
+ * a copy, since the live configuration is changed by other threads. */
+static char   g_config_path[PQ_MAX_PATH];
 
 /* Defaults, then the configuration file (if any), then the command-line
  * overrides; validated. Returns 0, pq_server_config_parse_args()'s codes
@@ -76,7 +79,7 @@ static int load_config(pq_server_config_t *cfg, const char *path) {
 /* SIGHUP: read the configuration file again and apply its [tls] settings
  * (certificates are re-read in any case). */
 static void reload_config(pq_conn_manager_t *mgr) {
-    const char *path = mgr->config->config_file_path;
+    const char *path = g_config_path;
     if (!path[0]) {
         pq_conn_manager_reload(mgr);
         return;
@@ -639,6 +642,7 @@ int main(int argc, char **argv) {
         if (ret == -1) fprintf(stderr, "Try '%s --help' for usage.\n", argv[0]);
         return 1;
     }
+    snprintf(g_config_path, sizeof(g_config_path), "%s", config.config_file_path);
 
     /* Print banner (before daemonizing) */
     if (!config.daemonize) {
