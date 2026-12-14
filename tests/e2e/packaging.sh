@@ -14,7 +14,8 @@
 #             (E2E_REQUIRE_PQ=1: no PQ-capable openssl CLI = FAIL)
 #   install-cmake  `cmake --install` of the build: RUNPATH, bundled liboqs
 #   systemd   the unit passes systemd-analyze verify
-#   scripts   benchmark-suite.sh (per-group TLS phase) and mesh-load-test.sh
+#   scripts   the Makefile (make, make test, make bench), benchmark-suite.sh
+#             (per-group TLS phase) and mesh-load-test.sh
 #   helm      chart lint / template: defaults, README values, cert, ingress
 #   docker    the runtime image: README docker run, PQ, HEALTHCHECK
 #   compose   docker-compose.yml: backend reachable, dashboard port
@@ -262,12 +263,20 @@ fi
 
 # --- scripts -------------------------------------------------------------------
 if want scripts; then
-    echo "== scripts/benchmark-suite.sh, scripts/mesh-load-test.sh"
+    echo "== Makefile, scripts/benchmark-suite.sh, scripts/mesh-load-test.sh"
     oqs_inc=$(sed -n 's/^OQS_INCLUDE_DIR:PATH=//p' "$(dirname "$BIN")/../CMakeCache.txt" 2>/dev/null)
     oqs_lib=$(sed -n 's/^OQS_LIBRARY:FILEPATH=//p' "$(dirname "$BIN")/../CMakeCache.txt" 2>/dev/null)
     if [ "$SERVER_UP" = 1 ] && have make && [ -n "$oqs_inc" ]; then
         mkdir -p src && (cd "$ROOT" && tar --exclude=./build --exclude=./vendor --exclude=./.git -cf - .) | tar -xf - -C src
-        (cd src && make bench OQS_INC="$oqs_inc" OQS_LIB="$(dirname "$oqs_lib")" >make-bench.log 2>&1)
+        (cd src && make -j4 all bench OQS_INC="$oqs_inc" OQS_LIB="$(dirname "$oqs_lib")" >make.log 2>&1)
+        rc=$?
+        check "Makefile: make (server + unit tests) and make bench link (rc=$rc)" \
+            '[ "$rc" = 0 ] && [ -x src/build/bin/pq-tls-server ] && [ -x src/build/bin/pq-tls-tests ]'
+        (cd src && timeout 600 make test test-registry OQS_INC="$oqs_inc" OQS_LIB="$(dirname "$oqs_lib")" \
+            >make-test.log 2>&1)
+        rc=$?
+        check "Makefile: make test and make test-registry pass, the plugin loader tests run (rc=$rc)" \
+            '[ "$rc" = 0 ] && grep -q "plugin_loader\.\.\. *PASS" src/make-test.log'
         (cd src && BENCH_PORT=$((P + 8)) BENCH_BACKEND_PORT=$((BPORT + 1)) SERVER_BIN="$BIN" \
             LD_LIBRARY_PATH="$(dirname "$oqs_lib"):${LD_LIBRARY_PATH:-}" timeout 300 \
             scripts/benchmark-suite.sh --quick --iterations 5 --tls-seconds 1 \

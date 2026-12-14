@@ -93,7 +93,7 @@ endif()
 set(CMAKE_INSTALL_RPATH "$ORIGIN/../lib")
 
 # =========================================================================
-# Source Files
+# Source Files (the Makefile reads the set(..._SOURCES) lists from here)
 # =========================================================================
 
 set(COMMON_SOURCES
@@ -116,14 +116,16 @@ set(COMMON_SOURCES
 set(CORE_SOURCES
     src/core/server_config.c
     src/core/connection_manager.c
-    src/core/epoll_reactor.c
-    src/core/graceful_drain.c
-    src/core/master_worker.c
     src/core/tls_policy.c
     src/core/ocsp_staple.c
 )
 
-set(HTTP_SOURCES
+# Library modules the server does not use (event loop, drain, HTTP/1 parser,
+# connection pool, HTTP/2 framing, HPACK; master_worker.c is #included by its
+# test). They are built only into the unit tests, not into pq-tls-server.
+set(LIBRARY_MODULE_SOURCES
+    src/core/epoll_reactor.c
+    src/core/graceful_drain.c
     src/http/http_parser.c
     src/http/conn_pool.c
     src/http/h2_frame.c
@@ -188,7 +190,6 @@ target_link_libraries(pq_common PUBLIC
 add_executable(pq-tls-server
     ${SERVER_SOURCES}
     ${CORE_SOURCES}
-    ${HTTP_SOURCES}
     ${PROXY_SOURCES}
     ${MGMT_SOURCES}
     ${METRICS_SOURCES}
@@ -250,7 +251,7 @@ set_target_properties(pq-tls-server PROPERTIES
 
 enable_testing()
 
-add_executable(pq-tls-tests
+set(TEST_SOURCES
     tests/test_main.c
     tests/test_http_parser.c
     tests/test_conn_pool.c
@@ -271,13 +272,10 @@ add_executable(pq-tls-tests
     tests/test_mgmt_auth.c        # #includes src/mgmt/mgmt_auth.c and json_helpers.c
     tests/test_config_writer.c
     tests/test_cert_manager.c
-    # Dependencies for the modules under test
-    src/http/http_parser.c
-    src/http/conn_pool.c
-    src/http/h2_frame.c
-    src/http/hpack.c
-    src/core/epoll_reactor.c
-    src/core/graceful_drain.c
+)
+
+# Server modules under test (plus LIBRARY_MODULE_SOURCES and pq_common)
+set(TEST_MODULE_SOURCES
     src/core/tls_policy.c
     src/core/server_config.c
     src/core/ocsp_staple.c
@@ -287,6 +285,12 @@ add_executable(pq-tls-tests
     src/security/rate_limiter.c
     src/security/acl.c
     src/security/cidr.c
+)
+
+add_executable(pq-tls-tests
+    ${TEST_SOURCES}
+    ${LIBRARY_MODULE_SOURCES}
+    ${TEST_MODULE_SOURCES}
 )
 
 target_include_directories(pq-tls-tests PRIVATE
@@ -404,8 +408,8 @@ message(STATUS "  OpenSSL:    ${OPENSSL_VERSION}")
 message(STATUS "  liboqs:     ${OQS_LIBRARY}")
 message(STATUS "  Build type: ${CMAKE_BUILD_TYPE}")
 message(STATUS "  Install:    ${CMAKE_INSTALL_PREFIX}")
-message(STATUS "  Modules:    core http proxy mgmt metrics security benchmark")
+message(STATUS "  Modules:    core proxy mgmt metrics security benchmark")
 message(STATUS "  New:        crypto-agility registry plugin-loader hybrid-combiner")
 message(STATUS "              bench-agility bench-runner")
-message(STATUS "  Tests:      ctest (unit + registry), tests/e2e/e2e.sh (end-to-end)")
+message(STATUS "  Tests:      ctest (unit + registry), tests/e2e/*.sh (end-to-end)")
 message(STATUS "")
