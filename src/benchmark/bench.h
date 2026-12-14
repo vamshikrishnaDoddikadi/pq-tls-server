@@ -14,10 +14,15 @@
  *   - full TLS 1.3 handshakes per group (client + server in one process,
  *     in-memory transport, ECDSA P-256 certificate, no session tickets)
  *
- * Implementation: "openssl" = OpenSSL's EVP API (on OpenSSL >= 3.5 this is
- * the native ML-KEM / ML-DSA the server negotiates with), "liboqs" = the
- * registry providers (liboqs for ML-KEM / ML-DSA, the path oqs-provider
- * gives TLS on OpenSSL < 3.5).  "auto" picks what TLS uses on this host.
+ * Implementation (the --impl values): "openssl" = OpenSSL's EVP API with
+ * the providers the server loads: native ML-KEM / ML-DSA on OpenSSL >= 3.5,
+ * oqs-provider on OpenSSL < 3.5 (loaded like the server does, via
+ * OPENSSL_MODULES or next to the binary); rows say "openssl",
+ * "oqs-provider" or, for handshakes, "openssl+oqs-provider".  "liboqs" =
+ * the registry providers (rows "registry:liboqs" / "registry:openssl"),
+ * which liboqs build that is and whether TLS uses it depends on the host.
+ * "auto" times through EVP whatever EVP offers and falls back to the
+ * registry for the rest.
  *
  * Output formats: human-readable table, JSON object, CSV.  Only the results
  * go to stdout; banner and progress go to stderr.

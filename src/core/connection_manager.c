@@ -180,7 +180,7 @@ void pq_conn_manager_config_unlock(pq_conn_manager_t *mgr) { pthread_rwlock_unlo
 /* Providers                                                                */
 /* ======================================================================== */
 
-static void setup_oqs_provider_path(void) {
+void pq_setup_oqs_provider_path(void) {
     const char *existing = getenv("OPENSSL_MODULES");
     if (existing) {
         char check[PATH_MAX];
@@ -271,7 +271,7 @@ static int load_providers(pq_conn_manager_t *mgr) {
     }
 
     if (need_oqs) {
-        setup_oqs_provider_path();
+        pq_setup_oqs_provider_path();
         mgr->oqs_provider = OSSL_PROVIDER_load(NULL, "oqsprovider");
         ERR_clear_error();
         if (mgr->oqs_provider) {

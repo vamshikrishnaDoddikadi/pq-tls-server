@@ -283,6 +283,8 @@ print("plausible", all(0.1 < r["median_us"] < 100000 and r["min_us"] <= r["media
 print("impl", sorted({r["implementation"] for r in d["results"]}))
 print("kex", d["tls_key_exchange"])
 print("handshake", [r["algorithm"] for r in d["results"] if r["op"] == "handshake"])
+print("pqimpl", sorted({r["implementation"] for r in d["results"]
+                        if r["algorithm"] in ("ML-KEM-768", "X25519MLKEM768")}))
 PY
 for alg in X25519 P-256 ML-KEM-512 ML-KEM-768 ML-KEM-1024 X25519MLKEM768 SecP256r1MLKEM768 ML-DSA-44 ML-DSA-65 Ed25519; do
     check "benchmark covers $alg" 'grep -q "^alg $alg True" "$WORK/b.txt"'
@@ -292,6 +294,13 @@ check "results labelled with the implementation measured" 'grep -q "^impl \[.*op
 if grep -q "^kex OpenSSL native" "$WORK/b.txt"; then
     check "OpenSSL >= 3.5: ML-KEM measured with OpenSSL (what TLS uses)" \
         'python3 -I -c "import json,sys; r=[x for x in json.load(open(sys.argv[1]))[\"results\"] if x[\"algorithm\"]==\"ML-KEM-768\"]; sys.exit(not r or any(x[\"implementation\"]!=\"openssl\" for x in r))" "$WORK/b.json"'
+fi
+# CB-09/PKG-R5: whenever the server can negotiate PQ groups, the benchmark
+# (same binary, same provider discovery, oqs-provider on OpenSSL < 3.5)
+# times them through EVP and runs the PQ handshakes.
+if python3 -I -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1]))["tls"]["pq_available"])' "$WORK/alg.json"; then
+    check "PQ groups available to TLS: ML-KEM-768 / X25519MLKEM768 timed through OpenSSL EVP, provider named" \
+        'grep -qE "^pqimpl \[(.openssl.|.oqs-provider.)\]$" "$WORK/b.txt"'
     check "TLS 1.3 handshakes timed per group incl. X25519MLKEM768" 'grep -q "^handshake .*X25519MLKEM768" "$WORK/b.txt"'
 fi
 

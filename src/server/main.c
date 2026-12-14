@@ -29,6 +29,8 @@
 
 #include <oqs/oqs.h>
 #include <openssl/crypto.h>
+#include <openssl/err.h>
+#include <openssl/provider.h>
 
 extern char **environ;
 
@@ -478,12 +480,29 @@ static int run_benchmark(int argc, char **argv) {
         if (o.warmup > 100) o.warmup = 100;
     }
 
+    /* Load what the server's TLS loads (load_providers() in
+     * connection_manager.c): before OpenSSL 3.5 the PQ groups come from
+     * oqs-provider, found the same way. */
+    OSSL_PROVIDER *dflt = NULL, *oqs = NULL;
+    if (OpenSSL_version_num() < 0x30500000L) {
+        dflt = OSSL_PROVIDER_load(NULL, "default");
+        pq_setup_oqs_provider_path();
+        oqs = OSSL_PROVIDER_load(NULL, "oqsprovider");
+        ERR_clear_error();
+    }
+
     /* Banner and progress on stderr: stdout carries only the results */
     fprintf(stderr, "PQ-TLS Server v%s benchmark: %s, liboqs %s\n"
                     "Iterations: %d  Warm-up: %d  Handshakes per group: %d\n",
             PQ_TLS_SERVER_VERSION, OpenSSL_version(OPENSSL_VERSION), OQS_version(),
             o.iterations, o.warmup, o.handshakes);
-    return pq_bench_run(&o);
+    if (OpenSSL_version_num() < 0x30500000L)
+        fprintf(stderr, "oqs-provider: %s (OPENSSL_MODULES=%s)\n", oqs ? "loaded" : "not available",
+                getenv("OPENSSL_MODULES") ? getenv("OPENSSL_MODULES") : "not set");
+    int rc = pq_bench_run(&o);
+    if (oqs) OSSL_PROVIDER_unload(oqs);
+    if (dflt) OSSL_PROVIDER_unload(dflt);
+    return rc;
 }
 
 /* ======================================================================== */

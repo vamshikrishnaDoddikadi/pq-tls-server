@@ -4,7 +4,8 @@
  * @author Vamshi Krishna Doddikadi
  *
  * See bench.h for what is measured.  Two implementations:
- *   - "openssl": EVP directly, with key objects held the way the TLS stack
+ *   - "openssl" / "oqs-provider": EVP directly (the row names the provider
+ *     that implemented it), with key objects held the way the TLS stack
  *     holds them (no raw-key re-import inside the timed operations);
  *   - "registry:*": the crypto-agility registry providers (liboqs for the
  *     PQ algorithms), timed by bench_agility.c.
@@ -20,6 +21,7 @@
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/provider.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
@@ -100,38 +102,46 @@ typedef struct {
     const char *alg;        /* EVP algorithm name */
     kx_kind_t   kind;
     const char *curve;      /* KX_EC only */
+    const char *oqs;        /* oqs-provider's name, if it differs */
 } kx_t;
 
 static const kx_t KX_SUITE[] = {
-    { "X25519",             "X25519",             KX_ECX, NULL    },
-    { "P-256",              "EC",                 KX_EC,  "P-256" },
-    { "ML-KEM-512",         "ML-KEM-512",         KX_KEM, NULL    },
-    { "ML-KEM-768",         "ML-KEM-768",         KX_KEM, NULL    },
-    { "ML-KEM-1024",        "ML-KEM-1024",        KX_KEM, NULL    },
-    { "X25519MLKEM768",     "X25519MLKEM768",     KX_KEM, NULL    },
-    { "SecP256r1MLKEM768",  "SecP256r1MLKEM768",  KX_KEM, NULL    },
-    { "SecP384r1MLKEM1024", "SecP384r1MLKEM1024", KX_KEM, NULL    },
+    { "X25519",             "X25519",             KX_ECX, NULL,    NULL          },
+    { "P-256",              "EC",                 KX_EC,  "P-256", NULL          },
+    { "ML-KEM-512",         "ML-KEM-512",         KX_KEM, NULL,    "mlkem512"    },
+    { "ML-KEM-768",         "ML-KEM-768",         KX_KEM, NULL,    "mlkem768"    },
+    { "ML-KEM-1024",        "ML-KEM-1024",        KX_KEM, NULL,    "mlkem1024"   },
+    { "X25519MLKEM768",     "X25519MLKEM768",     KX_KEM, NULL,    NULL          },
+    { "SecP256r1MLKEM768",  "SecP256r1MLKEM768",  KX_KEM, NULL,    NULL          },
+    { "SecP384r1MLKEM1024", "SecP384r1MLKEM1024", KX_KEM, NULL,    NULL          },
 };
 
-static EVP_PKEY *kx_gen(const kx_t *k) {
-    return k->kind == KX_EC ? EVP_PKEY_Q_keygen(NULL, NULL, "EC", k->curve)
-                            : EVP_PKEY_Q_keygen(NULL, NULL, k->alg);
+/* Key generation by algorithm name (OpenSSL 3.0's EVP_PKEY_Q_keygen knows
+ * only built-in types, not provider ones such as oqs-provider's) */
+static EVP_PKEY *gen_named(const char *alg) {
+    EVP_PKEY *k = NULL;
+    EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_name(NULL, alg, NULL);
+    if (!c || EVP_PKEY_keygen_init(c) != 1 || EVP_PKEY_generate(c, &k) != 1) k = NULL;
+    EVP_PKEY_CTX_free(c);
+    return k;
 }
 
-/* Decode a peer's key share, as the TLS stack does on receipt */
+static EVP_PKEY *kx_gen(const kx_t *k) {
+    return k->kind == KX_EC ? EVP_PKEY_Q_keygen(NULL, NULL, "EC", k->curve) : gen_named(k->alg);
+}
+
+/* Decode a peer's key share as libssl does on receipt: a key with the
+ * group's parameters, then the encoded share.  (Raw public key import does
+ * not accept oqs-provider's hybrid encoding.) */
 static EVP_PKEY *kx_decode(const kx_t *k, const uint8_t *pub, size_t len) {
-    if (k->kind != KX_EC)
-        return EVP_PKEY_new_raw_public_key_ex(NULL, k->alg, NULL, pub, len);
     EVP_PKEY *key = NULL;
-    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name(NULL, "EC", NULL);
-    OSSL_PARAM p[] = {
-        OSSL_PARAM_construct_utf8_string(OSSL_PKEY_PARAM_GROUP_NAME, (char *)k->curve, 0),
-        OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_PUB_KEY, (void *)pub, len),
-        OSSL_PARAM_construct_end(),
-    };
-    if (!ctx || EVP_PKEY_fromdata_init(ctx) <= 0 ||
-        EVP_PKEY_fromdata(ctx, &key, EVP_PKEY_PUBLIC_KEY, p) <= 0)
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name(NULL, k->alg, NULL);
+    if (!ctx || EVP_PKEY_paramgen_init(ctx) <= 0 ||
+        (k->curve && EVP_PKEY_CTX_set_group_name(ctx, k->curve) <= 0) ||
+        EVP_PKEY_paramgen(ctx, &key) <= 0 || EVP_PKEY_set1_encoded_public_key(key, pub, len) != 1) {
+        EVP_PKEY_free(key);
         key = NULL;
+    }
     EVP_PKEY_CTX_free(ctx);
     return key;
 }
@@ -144,11 +154,25 @@ static int derive(EVP_PKEY *self, EVP_PKEY *peer, uint8_t *ss, size_t *ss_len) {
     return ok;
 }
 
-static int kx_supported(const kx_t *k) {
+/* Row label for a key EVP made: the provider that implements it */
+static const char *impl_of(const EVP_PKEY *p) {
+    const OSSL_PROVIDER *pr = EVP_PKEY_get0_provider(p);
+    return pr && strcmp(OSSL_PROVIDER_get0_name(pr), "oqsprovider") == 0 ? "oqs-provider"
+                                                                         : "openssl";
+}
+
+/* Implementation EVP offers for @p k, or NULL.  oqs-provider names ML-KEM
+ * differently: k->alg is switched to the name that works. */
+static const char *kx_impl(kx_t *k) {
     EVP_PKEY *p = kx_gen(k);
+    if (!p && k->oqs) {
+        k->alg = k->oqs;
+        p = kx_gen(k);
+    }
     ERR_clear_error();
+    const char *impl = p ? impl_of(p) : NULL;
     EVP_PKEY_free(p);
-    return p != NULL;
+    return impl;
 }
 
 /* One iteration: client keygen | server encaps (decode + encapsulate or
@@ -212,10 +236,10 @@ done:
     return step;
 }
 
-static void bench_kx_openssl(suite_t *s, const kx_t *k, double *buf[3]) {
+static void bench_kx_openssl(suite_t *s, const kx_t *k, const char *impl, double *buf[3]) {
     const pq_bench_options_t *o = s->o;
     static const char *ops[] = { "keygen", "encaps", "decaps", "check" };
-    fprintf(stderr, "  %s [openssl]...\n", k->name);
+    fprintf(stderr, "  %s [%s]...\n", k->name, impl);
     for (int i = 0; i < o->warmup + o->iterations; i++) {
         double t[3];
         int st = kx_once(k, t);
@@ -223,7 +247,7 @@ static void bench_kx_openssl(suite_t *s, const kx_t *k, double *buf[3]) {
         if (i >= o->warmup)
             for (int j = 0; j < 3; j++) buf[j][i - o->warmup] = t[j];
     }
-    for (int j = 0; j < 3; j++) add_samples(s, k->name, ops[j], "openssl", buf[j], o->iterations);
+    for (int j = 0; j < 3; j++) add_samples(s, k->name, ops[j], impl, buf[j], o->iterations);
 }
 
 /* ======================================================================== */
@@ -233,27 +257,40 @@ static void bench_kx_openssl(suite_t *s, const kx_t *k, double *buf[3]) {
 typedef struct {
     const char *name, *alg, *curve, *md;
     const char *registry;        /* registry provider name, or NULL */
+    const char *oqs;             /* oqs-provider's name, if it differs */
 } sg_t;
 
 static const sg_t SIG_SUITE[] = {
-    { "ML-DSA-44",  "ML-DSA-44", NULL,    NULL,     "ML-DSA-44" },
-    { "ML-DSA-65",  "ML-DSA-65", NULL,    NULL,     "ML-DSA-65" },
-    { "ML-DSA-87",  "ML-DSA-87", NULL,    NULL,     "ML-DSA-87" },
-    { "Ed25519",    "ED25519",   NULL,    NULL,     "Ed25519"   },
-    { "ECDSA-P256", "EC",        "P-256", "SHA256", NULL        },
+    { "ML-DSA-44",  "ML-DSA-44", NULL,    NULL,     "ML-DSA-44", "mldsa44" },
+    { "ML-DSA-65",  "ML-DSA-65", NULL,    NULL,     "ML-DSA-65", "mldsa65" },
+    { "ML-DSA-87",  "ML-DSA-87", NULL,    NULL,     "ML-DSA-87", "mldsa87" },
+    { "Ed25519",    "ED25519",   NULL,    NULL,     "Ed25519",   NULL      },
+    { "ECDSA-P256", "EC",        "P-256", "SHA256", NULL,        NULL      },
 };
 
 static EVP_PKEY *sg_gen(const sg_t *g) {
-    return g->curve ? EVP_PKEY_Q_keygen(NULL, NULL, "EC", g->curve)
-                    : EVP_PKEY_Q_keygen(NULL, NULL, g->alg);
+    return g->curve ? EVP_PKEY_Q_keygen(NULL, NULL, "EC", g->curve) : gen_named(g->alg);
 }
 
-static void bench_sig_openssl(suite_t *s, const sg_t *g, double *buf[3]) {
+/* as kx_impl() */
+static const char *sg_impl(sg_t *g) {
+    EVP_PKEY *p = sg_gen(g);
+    if (!p && g->oqs) {
+        g->alg = g->oqs;
+        p = sg_gen(g);
+    }
+    ERR_clear_error();
+    const char *impl = p ? impl_of(p) : NULL;
+    EVP_PKEY_free(p);
+    return impl;
+}
+
+static void bench_sig_openssl(suite_t *s, const sg_t *g, const char *impl, double *buf[3]) {
     const pq_bench_options_t *o = s->o;
     /* TLS 1.3 CertificateVerify input: 64 spaces, context string, 0, hash */
     uint8_t msg[130], sig[8192];
     memset(msg, 0x20, sizeof(msg));
-    fprintf(stderr, "  %s [openssl]...\n", g->name);
+    fprintf(stderr, "  %s [%s]...\n", g->name, impl);
     for (int i = 0; i < o->warmup + o->iterations; i++) {
         EVP_MD_CTX *md = NULL;
         size_t sl = sizeof(sig);
@@ -282,9 +319,9 @@ static void bench_sig_openssl(suite_t *s, const sg_t *g, double *buf[3]) {
             buf[2][i - o->warmup] = d1 - d0;
         }
     }
-    add_samples(s, g->name, "keygen", "openssl", buf[0], o->iterations);
-    add_samples(s, g->name, "sign", "openssl", buf[1], o->iterations);
-    add_samples(s, g->name, "verify", "openssl", buf[2], o->iterations);
+    add_samples(s, g->name, "keygen", impl, buf[0], o->iterations);
+    add_samples(s, g->name, "sign", impl, buf[1], o->iterations);
+    add_samples(s, g->name, "verify", impl, buf[2], o->iterations);
 }
 
 /* ======================================================================== */
@@ -438,10 +475,16 @@ static void bench_handshakes(suite_t *s, double *buf) {
             ERR_clear_error();
             char what[64];
             snprintf(what, sizeof(what), "TLS handshake %s", grp);
-            skip(s, what, "group not supported by this OpenSSL");
+            skip(s, what, "group not offered by the loaded OpenSSL providers");
             continue;
         }
-        fprintf(stderr, "  TLS 1.3 handshake %s [openssl]...\n", grp);
+        const char *impl = "openssl";
+        for (size_t i = 0; i < sizeof(KX_SUITE) / sizeof(KX_SUITE[0]); i++) {
+            kx_t k = KX_SUITE[i];
+            const char *ki = strcmp(k.name, grp) == 0 ? kx_impl(&k) : NULL;
+            if (ki && strcmp(ki, "oqs-provider") == 0) impl = "openssl+oqs-provider";
+        }
+        fprintf(stderr, "  TLS 1.3 handshake %s [%s]...\n", grp, impl);
         int ok = 1;
         for (int i = 0; i < warm + o->handshakes; i++) {
             double us = 0;
@@ -452,7 +495,7 @@ static void bench_handshakes(suite_t *s, double *buf) {
             }
             if (i >= warm) buf[i - warm] = us;
         }
-        if (ok) add_samples(s, grp, "handshake", "openssl", buf, o->handshakes);
+        if (ok) add_samples(s, grp, "handshake", impl, buf, o->handshakes);
     }
 
 done:
@@ -466,9 +509,11 @@ done:
 /* Output formatters                                                        */
 /* ======================================================================== */
 
+/* Same wording as /api/algorithms */
 static const char *tls_kex(void) {
     return OpenSSL_version_num() >= 0x30500000L ? "OpenSSL native ML-KEM"
-                                                : "oqs-provider (liboqs) when loaded";
+         : OSSL_PROVIDER_available(NULL, "oqsprovider") ? "oqs-provider (liboqs) via OpenSSL"
+         : "OpenSSL default provider (no post-quantum groups)";
 }
 
 static void print_table(const suite_t *s) {
@@ -572,18 +617,18 @@ int pq_bench_run(const pq_bench_options_t *opts) {
 
     fprintf(stderr, "Key exchange (per TLS group):\n");
     for (size_t i = 0; i < sizeof(KX_SUITE) / sizeof(KX_SUITE[0]); i++) {
-        const kx_t *k = &KX_SUITE[i];
-        int native = kx_supported(k);
+        kx_t kx = KX_SUITE[i], *k = &kx;
+        const char *impl = kx_impl(k);
         if (opts->impl == PQ_BENCH_IMPL_AUTO) {
-            /* what TLS uses here: OpenSSL if it implements the group,
-             * otherwise the liboqs code oqs-provider would run */
-            if (native) bench_kx_openssl(s, k, buf);
+            /* what TLS uses here: EVP (OpenSSL or oqs-provider) if it
+             * implements the group, otherwise the registry's liboqs code */
+            if (impl) bench_kx_openssl(s, k, impl, buf);
             else bench_kx_registry(s, k);
             continue;
         }
         if (want_ossl) {
-            if (native) bench_kx_openssl(s, k, buf);
-            else skip(s, k->name, "not implemented by this OpenSSL");
+            if (impl) bench_kx_openssl(s, k, impl, buf);
+            else skip(s, k->name, "not implemented by the loaded OpenSSL providers");
         }
         if (opts->impl == PQ_BENCH_IMPL_LIBOQS || opts->impl == PQ_BENCH_IMPL_ALL)
             bench_kx_registry(s, k);
@@ -591,19 +636,16 @@ int pq_bench_run(const pq_bench_options_t *opts) {
 
     fprintf(stderr, "Signatures:\n");
     for (size_t i = 0; i < sizeof(SIG_SUITE) / sizeof(SIG_SUITE[0]); i++) {
-        const sg_t *g = &SIG_SUITE[i];
-        EVP_PKEY *probe = sg_gen(g);
-        int native = probe != NULL;
-        EVP_PKEY_free(probe);
-        ERR_clear_error();
+        sg_t sg = SIG_SUITE[i], *g = &sg;
+        const char *impl = sg_impl(g);
         if (opts->impl == PQ_BENCH_IMPL_AUTO) {
-            if (native) bench_sig_openssl(s, g, buf);
+            if (impl) bench_sig_openssl(s, g, impl, buf);
             else bench_sig_registry(s, g);
             continue;
         }
         if (want_ossl) {
-            if (native) bench_sig_openssl(s, g, buf);
-            else skip(s, g->name, "not implemented by this OpenSSL");
+            if (impl) bench_sig_openssl(s, g, impl, buf);
+            else skip(s, g->name, "not implemented by the loaded OpenSSL providers");
         }
         if ((opts->impl == PQ_BENCH_IMPL_LIBOQS || opts->impl == PQ_BENCH_IMPL_ALL) && g->registry)
             bench_sig_registry(s, g);
