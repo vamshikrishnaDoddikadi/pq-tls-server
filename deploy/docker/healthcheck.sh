@@ -4,7 +4,9 @@
 # command line. Without one, the TLS port must accept a connection (logged by
 # the server as a failed handshake: set [health] port to avoid that).
 cd /proc/1/cwd 2>/dev/null || true
-conf=/etc/pq-tls-server/pq-tls-server.conf hport="" lport=""
+# without --config: the entrypoint's copy (PID 1 is an init, docker run --init)
+conf=${PQ_STATE_DIR:-/var/lib/pq-tls-server}/pq-tls-server.conf hport="" lport=""
+[ -e "$conf" ] || conf=/etc/pq-tls-server/pq-tls-server.conf
 mapfile -d '' args </proc/1/cmdline
 for ((i = 1; i < ${#args[@]}; i++)); do
     a=${args[i]} v=${args[i + 1]:-}
