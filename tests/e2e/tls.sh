@@ -2,7 +2,9 @@
 # =========================================================================
 # End-to-end checks for the TLS core: handshake deadline, --require-pq
 # accounting, key-share preference, SIGHUP reload of the config file, OCSP
-# edge cases, session resumption across reloads, daemon mode and the CLI.
+# edge cases, session resumption across reloads (and its end when the
+# trusted client CAs change), backend handshake deadline, pid files, daemon
+# mode and the CLI.
 #
 # Usage: tests/e2e/tls.sh [path/to/pq-tls-server]
 # Ports: E2E_PORT (default 25020) .. E2E_PORT+21, E2E_BACKEND_PORT (25060);
@@ -539,6 +541,44 @@ else
     bad "server with client_auth did not start"; cat mtls.log
 fi
 stop "$MS"
+
+# --- backend TLS handshake deadline -----------------------------------------
+echo "== backend TLS handshake deadline"
+cat >trickle_backend.py <<'PY'
+# trickle_backend.py PORT: accept, read the ClientHello, then announce a
+# 16 KiB handshake record and send it one byte every 0.3 s.
+import socket, sys, threading, time
+def serve(c):
+    try:
+        c.recv(4096)
+        c.sendall(bytes([0x16, 0x03, 0x03, 0x40, 0x00]))
+        for _ in range(200):
+            time.sleep(0.3); c.sendall(b"\x02")
+    except OSError:
+        pass
+    c.close()
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(8)
+while True:
+    threading.Thread(target=serve, args=(s.accept()[0],), daemon=True).start()
+PY
+python3 trickle_backend.py $((PORT + 16)) &
+PIDS+=($!)
+P=$((PORT + 17))
+conf "$P" >btls.conf
+sed -i -e "s|^backend = .*|backend = tls://127.0.0.1:$((PORT + 16))|" \
+    -e 's/^timeout = 5000/timeout = 5000\nconnect_timeout = 1000\ntls_verify = false/' btls.conf
+start btls; BS=$SRV
+if wait_port "$P" && wait_port $((PORT + 16)); then
+    t0=$(date +%s%N)
+    code=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 8 "https://127.0.0.1:$P/")
+    ms=$((($(date +%s%N) - t0) / 1000000))
+    check "trickling tls:// backend: 502 at connect_timeout 1 s (HTTP $code after ${ms} ms)" \
+        '[ "$code" = 502 ] && [ "$ms" -lt 4000 ] && wait_log btls.log "TLS handshake not completed within 1000 ms"'
+else
+    bad "server with a tls:// backend did not start"; cat btls.log
+fi
+stop "$BS"
 
 # --- command line -----------------------------------------------------------
 echo "== command line"

@@ -317,7 +317,7 @@ static int is_ip_literal(const char *s) {
 }
 
 SSL *pq_proxy_backend_tls(SSL_CTX *ctx, int fd, const char *host, const char *sni,
-                          int alpn_http1, char *err, size_t err_len) {
+                          int alpn_http1, int timeout_ms, char *err, size_t err_len) {
     const char *name = (sni && sni[0]) ? sni : host;
     SSL *ssl = SSL_new(ctx);
     if (!ssl || SSL_set_fd(ssl, fd) != 1) {
@@ -351,9 +351,30 @@ SSL *pq_proxy_backend_tls(SSL_CTX *ctx, int fd, const char *host, const char *sn
         return NULL;
     }
 
-    /* The socket is blocking with SO_RCVTIMEO/SO_SNDTIMEO set by the caller,
-     * which bounds the handshake. */
-    if (SSL_connect(ssl) != 1) {
+    /* Against an absolute deadline: SO_RCVTIMEO bounds only each read. */
+    int flags = fcntl(fd, F_GETFL, 0), r, timed_out = 0;
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    struct timespec t0, now;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    while ((r = SSL_connect(ssl)) != 1) {
+        int e = SSL_get_error(ssl, r);
+        if (flags < 0 || (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE)) break;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long left = timeout_ms - ((now.tv_sec - t0.tv_sec) * 1000L +
+                                  (now.tv_nsec - t0.tv_nsec) / 1000000L);
+        struct pollfd pfd = { .fd = fd, .events = e == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT };
+        int pr = left > 0 ? poll(&pfd, 1, (int)left) : 0;
+        if (pr == 0) { timed_out = 1; break; }
+        if (pr < 0 && errno != EINTR) break;
+    }
+    if (flags >= 0) fcntl(fd, F_SETFL, flags);
+    if (r != 1 && timed_out) {
+        snprintf(err, err_len, "TLS handshake not completed within %d ms", timeout_ms);
+        SSL_free(ssl);
+        ERR_clear_error();
+        return NULL;
+    }
+    if (r != 1) {
         long vr = SSL_get_verify_result(ssl);
         unsigned long e = ERR_peek_last_error();
         if (vr != X509_V_OK) {

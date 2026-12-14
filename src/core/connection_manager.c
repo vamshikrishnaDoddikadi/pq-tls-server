@@ -1114,10 +1114,10 @@ static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
         pthread_rwlock_unlock(&mgr->ssl_ctx_lock);
 
         char err[256] = "backend TLS is not initialized";
-        set_io_timeout(conn.backend_fd, connect_timeout);   /* bounds the handshake */
+        set_io_timeout(conn.backend_fd, connect_timeout);
         if (bctx) {
             backend_ssl = pq_proxy_backend_tls(bctx, conn.backend_fd, up.host, up.sni,
-                                               http_mode, err, sizeof(err));
+                                               http_mode, connect_timeout, err, sizeof(err));
             SSL_CTX_free(bctx);                 /* the SSL holds its own reference */
         }
         if (!backend_ssl) {
