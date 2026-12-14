@@ -912,7 +912,15 @@ static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
     if (conn.backend_fd < 0) {
         LOG_ERROR(mgr, "Upstream connect failed %s:%u -> %s:%u",
                   conn.client_addr, conn.client_port, up.host, up.port);
-        atomic_store(&mgr->upstream_healthy[ui], 0);
+        /* Out of rotation until the health check sees it again; log the
+         * change (the health check only logs the ones it makes). */
+        pq_conn_manager_config_rdlock(mgr);
+        if (ui < mgr->config->upstream_count &&
+            strcmp(mgr->config->upstreams[ui].host, up.host) == 0 &&
+            mgr->config->upstreams[ui].port == up.port &&
+            atomic_exchange(&mgr->upstream_healthy[ui], 0))
+            LOG_WARN(mgr, "Backend %s:%u is DOWN", up.host, up.port);
+        pq_conn_manager_config_unlock(mgr);
         if (http_mode) pq_proxy_send_status(ssl, 502, 1000);
         goto cleanup;
     }
