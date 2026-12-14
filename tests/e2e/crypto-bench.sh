@@ -340,9 +340,28 @@ check "CSV: header on line 1, rectangular" \
 "$BIN" benchmark --iterations 10 --handshakes 0 --impl all --format csv >"$WORK/ball.csv" 2>/dev/null; rc=$?
 check "--impl all reports liboqs (registry) and OpenSSL rows" \
     '[ $rc -eq 0 ] && grep -q ",registry:liboqs$" "$WORK/ball.csv" && grep -q ",openssl$" "$WORK/ball.csv"'
-"$BIN" benchmark --iterations 10 --handshakes 0 >"$WORK/b.tab" 2>/dev/null
-check "warm-up: first row's median below 3x its minimum (10 iterations)" \
-    'awk "/ keygen /{ exit !(\$4 < 3*\$8) }" "$WORK/b.tab"'
+# CB-06: warm-up iterations must be discarded.  A shim makes the first
+# three EVP_PKEY_generate() calls the benchmark makes take 30 ms (the X25519
+# probe and its first iteration: a cold start that cannot be missed).  With
+# --iterations 10 the default warm-up (5) must drop them; --warmup 0 shows
+# that the check can see them.
+if command -v cc >/dev/null 2>&1; then
+    printf '%s\n' '#define _GNU_SOURCE' '#include <dlfcn.h>' '#include <unistd.h>' \
+        'int EVP_PKEY_generate(void *c, void **k) {' \
+        '    static int calls; int (*real)(void *, void **) = (int (*)(void *, void **))dlsym(RTLD_NEXT, "EVP_PKEY_generate");' \
+        '    if (calls++ < 3) usleep(30000);' '    return real(c, k); }' >"$WORK/slowgen.c"
+    cc -shared -fPIC -o "$WORK/slowgen.so" "$WORK/slowgen.c" -ldl
+    slow_max() {   # ARGS... -> max_us of the X25519 keygen row
+        LD_PRELOAD="$WORK/slowgen.so" ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}verify_asan_link_order=0" \
+            "$BIN" benchmark --impl openssl --iterations 10 --handshakes 0 --format json "$@" 2>/dev/null |
+            python3 -I -c 'import json,sys; print([r["max_us"] for r in json.load(sys.stdin)["results"] if r["operation"]=="X25519 keygen"][0])' 2>/dev/null
+    }
+    m_warm=$(slow_max); m_cold=$(slow_max --warmup 0)
+    check "warm-up discards a cold start (max ${m_warm:-?} us; without warm-up ${m_cold:-?} us)" \
+        'python3 -I -c "import sys; w,c=float(sys.argv[1]),float(sys.argv[2]); sys.exit(not (w < 10000 and c >= 25000))" "${m_warm:-1e9}" "${m_cold:-0}"'
+else
+    skip "warm-up check (no C compiler for the shim)"
+fi
 
 echo "== argument validation"
 for a in 0 -5 abc 10abc 4294967297 1e3 ""; do
