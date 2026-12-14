@@ -99,13 +99,8 @@ static int parse_upstream(const char *str, pq_upstream_t *u) {
     memset(u, 0, sizeof(*u));
     u->weight = 1;
 
-    if (strncmp(str, "unix:", 5) == 0) {
-        if (str[5] == '\0' || strlen(str) >= sizeof(u->host)) return -1;
-        safe_copy(u->host, str, sizeof(u->host));
-        return 0;
-    }
-
     const char *p = str;
+    int is_unix = strncmp(p, "unix:", 5) == 0;
     if (strncmp(p, "tls://", 6) == 0) {
         u->use_tls = 1;
         p += 6;
@@ -117,6 +112,7 @@ static int parse_upstream(const char *str, pq_upstream_t *u) {
     if (strlen(p) >= sizeof(buf)) return -1;
     safe_copy(buf, p, sizeof(buf));
 
+    /* ";weight=N" for every form, ";sni=NAME" for tls:// only */
     char *semi = strchr(buf, ';');
     if (semi) {
         *semi = '\0';
@@ -133,6 +129,12 @@ static int parse_upstream(const char *str, pq_upstream_t *u) {
                 return -1;
             }
         }
+    }
+
+    if (is_unix) {                               /* "unix:/path/to/sock" */
+        if (buf[5] == '\0' || strlen(buf) >= sizeof(u->host)) return -1;
+        safe_copy(u->host, buf, sizeof(u->host));
+        return 0;
     }
 
     const char *host = buf;
@@ -327,7 +329,9 @@ static key_result_t apply_key(pq_server_config_t *cfg, const char *section,
             return KEY_OK;
         }
         if (strcmp(key, "entry") == 0) {
-            if (cfg->acl_count >= PQ_MAX_ACL || strlen(val) >= 64) return KEY_INVALID;
+            pq_cidr_t c;
+            if (cfg->acl_count >= PQ_MAX_ACL || strlen(val) >= 64 || pq_cidr_parse(val, &c) != 0)
+                return KEY_INVALID;
             safe_copy(cfg->acl_entries[cfg->acl_count], val, 64);
             cfg->acl_count++;
             return KEY_OK;
@@ -346,6 +350,26 @@ static key_result_t apply_key(pq_server_config_t *cfg, const char *section,
 #undef INT_KEY
 #undef BOOL_KEY
 #undef STR_KEY
+
+static int known_section(const char *section) {
+    static const char *const names[] = {
+        "listen", "tls", "upstream", "server", "logging", "health", "rate_limit", "acl", "mgmt",
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (strcmp(section, names[i]) == 0) return 1;
+    return 0;
+}
+
+/* "key = value   # note": a '#' preceded by whitespace starts a comment. */
+static void strip_inline_comment(char *line) {
+    for (char *p = line + 1; *p; p++) {
+        if (*p == '#' && isspace((unsigned char)p[-1])) {
+            *p = '\0';
+            trim(line);
+            return;
+        }
+    }
+}
 
 int pq_server_config_load(pq_server_config_t *cfg, const char *path) {
     FILE *fp = fopen(path, "r");
@@ -368,9 +392,10 @@ int pq_server_config_load(pq_server_config_t *cfg, const char *path) {
         trim(line);
         if (line[0] == '\0' || line[0] == '#' || line[0] == ';') continue;
 
+        strip_inline_comment(line);
         if (line[0] == '[') {
             char *end = strchr(line, ']');
-            if (!end) {
+            if (!end || end[1] != '\0') {
                 fprintf(err_out(), "config: %s:%d: malformed section header\n", path, lineno);
                 errors++;
                 continue;
@@ -378,6 +403,12 @@ int pq_server_config_load(pq_server_config_t *cfg, const char *path) {
             *end = '\0';
             safe_copy(section, line + 1, sizeof(section));
             trim(section);
+            if (!known_section(section)) {
+                /* e.g. "[TLS]": its keys (require_pq ...) would be ignored */
+                fprintf(err_out(), "config: %s:%d: unknown section [%s] (section names are "
+                        "lower-case)\n", path, lineno, section);
+                errors++;
+            }
             continue;
         }
 
@@ -393,14 +424,18 @@ int pq_server_config_load(pq_server_config_t *cfg, const char *path) {
         trim(key);
         trim(val);
 
+        if (!known_section(section)) continue;    /* already reported */
         key_result_t r = apply_key(cfg, section, key, val);
         if (r == KEY_INVALID) {
             fprintf(err_out(), "config: %s:%d: invalid value '%s' for [%s] %s\n",
                     path, lineno, val, section, key);
             errors++;
         } else if (r == KEY_UNKNOWN) {
-            fprintf(err_out(), "config: %s:%d: warning: unknown key [%s] %s (ignored)\n",
-                    path, lineno, section, key);
+            /* A mistyped key ("require-pq") must not silently leave a
+             * security setting at its default. */
+            fprintf(err_out(), "config: %s:%d: unknown key '%s' in [%s]\n",
+                    path, lineno, key, section);
+            errors++;
         }
     }
 

@@ -139,17 +139,49 @@ TEST(test_ini_and_validate) {
     snprintf(g_cfg.ocsp_response_file, sizeof(g_cfg.ocsp_response_file), "%s/missing", dir);
     ASSERT(pq_server_config_validate(&g_cfg) == -1);
 
-    /* Invalid values fail the whole load. */
+    /* Invalid values, and unknown sections or keys (a mistyped security
+     * setting must not silently keep its default), fail the whole load. */
     const char *bad[] = {
         "[listen]\ntrusted_proxy = 10.0.0.0/40\n",
         "[upstream]\ntls_verify = maybe\n",
         "[upstream]\nbackend = 10.0.0.1:80;sni=a.example\n",
+        "[upstream]\nbackend = unix:/run/a.sock;sni=a.example\n",
+        "[TLS]\nrequire_pq = true\n",
+        "[tls]\nrequire-pq = true\n",
+        "[tlss]\n",
+        "[tls] x\n",
+        "[acl]\nentry = 10.0.0.0/33\n",
+        "[acl]\nentry = bogus\n",
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         write_file(conf, bad[i]);
         pq_server_config_defaults(&g_cfg);
         ASSERT(pq_server_config_load(&g_cfg, conf) == -1);
     }
+
+    /* Inline comments, a weighted unix: backend, a valid ACL entry. */
+    write_file(conf, "[tls]\ngroups = X25519MLKEM768:X25519   # hybrid first\n"
+                     "[upstream]\nbackend = unix:/run/app.sock;weight=2  # local app\n"
+                     "[acl]\nentry = 10.0.0.1 # office\n");
+    pq_server_config_defaults(&g_cfg);
+    ASSERT(pq_server_config_load(&g_cfg, conf) == 0);
+    ASSERT(strcmp(g_cfg.tls_groups, "X25519MLKEM768:X25519") == 0);
+    ASSERT(strcmp(g_cfg.upstreams[0].host, "unix:/run/app.sock") == 0);
+    ASSERT(g_cfg.upstreams[0].weight == 2);
+    ASSERT(g_cfg.acl_count == 1 && strcmp(g_cfg.acl_entries[0], "10.0.0.1") == 0);
+
+    /* Errors name file:line. */
+    char *msg = NULL;
+    size_t msg_len = 0;
+    FILE *es = open_memstream(&msg, &msg_len);
+    ASSERT(es);
+    write_file(conf, "[acl]\nmode = allowlist\nentry = 10.0.0.1/33\n");
+    pq_server_config_set_error_stream(es);
+    ASSERT(pq_server_config_load(&g_cfg, conf) == -1);
+    pq_server_config_set_error_stream(NULL);
+    fclose(es);
+    ASSERT(strstr(msg, "s.conf:3: invalid value '10.0.0.1/33' for [acl] entry"));
+    free(msg);
 
     unlink(conf);
     unlink(pem);

@@ -457,6 +457,41 @@ kill "$dpid" 2>/dev/null
 for _ in $(seq 1 50); do [ -e daemon.pid ] || break; sleep 0.1; done
 check "pid file removed when the daemon stops" '[ ! -e daemon.pid ] && [ -z "$(port_pid "$P")" ]'
 
+# --- configuration file ----------------------------------------------------
+echo "== configuration file"
+# cfgfail NAME TEXT: the server must refuse TEXT (appended to a valid config)
+cfgfail() { { conf $((PORT + 14)); printf '%b' "$2"; } >"$1.conf"; timeout 10 "$BIN" -f "$1.conf" >"$1.log" 2>&1; }
+cfgfail upper '[TLS]\nrequire_pq = true\n'
+check "[TLS] (wrong case) refused with file:line" '[ $? != 0 ] && grep -q "upper.conf:[0-9]*: unknown section \[TLS\]" upper.log'
+cfgfail dash '[tls]\nrequire-pq = true\n'
+check "mistyped key require-pq refused with file:line" '[ $? != 0 ] && grep -q "dash.conf:[0-9]*: unknown key .require-pq. in \[tls\]" dash.log'
+cfgfail acl '[acl]\nmode = blocklist\nentry = 10.0.0.0/33\n'
+check "malformed [acl] entry refused with file:line" '[ $? != 0 ] && grep -q "acl.conf:[0-9]*: invalid value .10.0.0.0/33. for \[acl\] entry" acl.log'
+
+cat >unix_backend.py <<'PY'
+import socketserver, sys
+class H(socketserver.StreamRequestHandler):
+    def handle(self):
+        while self.rfile.readline() not in (b"\r\n", b"\n", b""):
+            pass
+        self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nunix backend\n")
+socketserver.UnixStreamServer(sys.argv[1], H).serve_forever()
+PY
+python3 unix_backend.py "$WORK/app.sock" &
+PIDS+=($!)
+P=$((PORT + 14))
+conf "$P" "groups = X25519:P-256   # classical only, for this test" >inline.conf
+sed -i "s|^backend = .*|backend = unix:$WORK/app.sock;weight=2|" inline.conf
+start inline; IS=$SRV
+if wait_port "$P"; then
+    check "inline '# comment' is not part of the value" 'grep -q "TLS key exchange groups: X25519:P-256$" inline.log'
+    out=$(curl -sk --max-time 5 "https://127.0.0.1:$P/u")
+    check "unix:/path;weight=N backend works" 'grep -q "unix backend" <<<"$out"'
+else
+    bad "server with an inline comment and a weighted unix: backend did not start"; cat inline.log
+fi
+stop "$IS"
+
 echo
 echo "e2e-tls: $PASS passed, $FAIL failed, $SKIP skipped"
 [ "$FAIL" -eq 0 ] || exit 1
