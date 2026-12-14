@@ -34,6 +34,8 @@
 #include <openssl/err.h>
 #include <openssl/crypto.h>
 #include <openssl/provider.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
 
 #include <stdio.h>
 #include <stdarg.h>
@@ -548,12 +550,38 @@ fail:
  * authentication it was established with) and after PQ_TICKET_KEY_MAX_AGE. */
 #define PQ_TICKET_KEY_MAX_AGE (12 * 3600)
 
+/* The client certificate policy a context is built with: client_auth and
+ * the trusted CA file, by path and by a SHA-256 of its contents (revoking
+ * a client CA means editing that file in place). Taken before the context
+ * is built, so a file replaced in between renews the keys at the next
+ * reload; an unreadable file never matches. */
+static void ticket_auth_of(const pq_server_config_t *cfg, char *out, size_t len) {
+    if (!cfg->require_client_auth) { snprintf(out, len, "0"); return; }
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned int mdlen = 0;
+    FILE *fp = fopen(cfg->ca_file, "rb");
+    EVP_MD_CTX *c = EVP_MD_CTX_new();
+    int ok = fp && c && EVP_DigestInit_ex(c, EVP_sha256(), NULL) == 1;
+    unsigned char buf[4096];
+    size_t n;
+    while (ok && (n = fread(buf, 1, sizeof(buf), fp)) > 0) ok = EVP_DigestUpdate(c, buf, n) == 1;
+    ok = ok && !ferror(fp) && EVP_DigestFinal_ex(c, md, &mdlen) == 1;
+    if (!ok) {
+        mdlen = 32;
+        if (RAND_bytes(md, (int)mdlen) != 1) memset(md, 0, mdlen);
+    }
+    EVP_MD_CTX_free(c);
+    if (fp) fclose(fp);
+    ERR_clear_error();
+    char hex[2 * EVP_MAX_MD_SIZE + 1];
+    for (unsigned int i = 0; i < mdlen; i++) snprintf(hex + 2 * i, 3, "%02x", md[i]);
+    hex[2 * mdlen] = '\0';
+    snprintf(out, len, "1:%s:%s", hex, cfg->ca_file);
+}
+
 static void keep_ticket_keys(pq_conn_manager_t *mgr, SSL_CTX *ctx,
-                             const pq_server_config_t *cfg) {
+                             const pq_server_config_t *cfg, const char *auth) {
     if (cfg->session_cache_size <= 0) return;           /* tickets disabled */
-    char auth[sizeof(mgr->ticket_auth)];
-    snprintf(auth, sizeof(auth), "%d:%s", cfg->require_client_auth,
-             cfg->require_client_auth ? cfg->ca_file : "");
     time_t now = time(NULL);
     if (mgr->ticket_keys_set && strcmp(auth, mgr->ticket_auth) == 0 &&
         now - mgr->ticket_keys_born < PQ_TICKET_KEY_MAX_AGE &&
@@ -1326,9 +1354,11 @@ pq_conn_manager_t* pq_conn_manager_create(const pq_server_config_t *cfg) {
 
     if (load_providers(mgr) != 0) goto fail;
 
+    char auth[sizeof(mgr->ticket_auth)];
+    ticket_auth_of(cfg, auth, sizeof(auth));
     mgr->ssl_ctx = build_ssl_ctx(mgr, cfg, mgr->effective_groups, sizeof(mgr->effective_groups));
     if (!mgr->ssl_ctx) goto fail;
-    keep_ticket_keys(mgr, mgr->ssl_ctx, cfg);
+    keep_ticket_keys(mgr, mgr->ssl_ctx, cfg, auth);
     mgr->backend_ctx = build_backend_ctx(mgr, cfg);
     if (!mgr->backend_ctx) goto fail;
     LOG_INFO(mgr, "TLS key exchange groups: %s%s", mgr->effective_groups,
@@ -1612,7 +1642,8 @@ int pq_conn_manager_metrics_json(pq_conn_manager_t *mgr, char *buf, size_t len) 
  * only if @p log_failure is set. */
 static int rebuild_contexts(pq_conn_manager_t *mgr, const pq_server_config_t *cfg,
                             int log_failure) {
-    char groups[PQ_MAX_GROUPS];
+    char groups[PQ_MAX_GROUPS], auth[sizeof(mgr->ticket_auth)];
+    ticket_auth_of(cfg, auth, sizeof(auth));
     /* Backend context first: build_ssl_ctx publishes PQ/OCSP state on
      * success, which must only happen if the reload goes through. */
     SSL_CTX *new_backend_ctx = build_backend_ctx(mgr, cfg);
@@ -1622,7 +1653,7 @@ static int rebuild_contexts(pq_conn_manager_t *mgr, const pq_server_config_t *cf
         if (log_failure) LOG_ERROR(mgr, "TLS reload FAILED — keeping the previous configuration");
         return -1;
     }
-    keep_ticket_keys(mgr, new_ctx, cfg);
+    keep_ticket_keys(mgr, new_ctx, cfg, auth);
 
     pthread_rwlock_wrlock(&mgr->ssl_ctx_lock);
     SSL_CTX *old_ctx = mgr->ssl_ctx;

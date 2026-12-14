@@ -66,7 +66,7 @@ typedef struct {
     unsigned char     ticket_keys[80];   /* session ticket keys kept across reloads */
     int               ticket_keys_set;   /* (all three: reload_lock)          */
     time_t            ticket_keys_born;
-    char              ticket_auth[PQ_MAX_PATH + 8]; /* client-auth policy they belong to */
+    char              ticket_auth[PQ_MAX_PATH + 2 * EVP_MAX_MD_SIZE + 8]; /* their client-auth policy */
     atomic_int        pq_available;      /* effective groups include a PQ group */
     atomic_int        pq_required;       /* require_pq of the context in use */
     atomic_long       ocsp_next_update;  /* stapled response: 0 none, -1 no nextUpdate,

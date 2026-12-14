@@ -447,6 +447,56 @@ else
 fi
 stop "$RS"
 
+# --- client certificates: no resumption past a policy change ----------------
+echo "== client certificates and session resumption"
+# Client CAs A and B; alice has a certificate from A.
+for c in A B; do
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=client CA $c" \
+        -keyout "client$c.key" -out "client$c.pem" -addext basicConstraints=critical,CA:TRUE \
+        -addext keyUsage=critical,keyCertSign,digitalSignature 2>/dev/null
+done
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=alice" \
+    -keyout alice.key -out alice.csr 2>/dev/null
+printf "extendedKeyUsage=clientAuth\n" >alice.ext
+openssl x509 -req -in alice.csr -CA clientA.pem -CAkey clientA.key -CAcreateserial -days 2 \
+    -out alice.pem -extfile alice.ext 2>/dev/null
+cp clientA.pem clients.pem
+P=$((PORT + 15))
+conf "$P" "ca = $WORK/clients.pem
+client_auth = false" >mtls.conf
+start mtls; MS=$SRV; LOG=mtls.log
+# mreq OUT ARGS...: one request; s_client output in OUT
+mreq() {
+    local out=$1; shift
+    printf '%b' "$req" | timeout 8 openssl s_client -connect "127.0.0.1:$P" -servername localhost \
+        -CAfile ca.pem -ign_eof "$@" >"$out" 2>&1
+}
+resumed() { grep -q "^Reused, TLSv1.3" "$1" && grep -q "200 OK" "$1"; }
+if wait_port "$P"; then
+    mreq anon.out -sess_out anon.sess
+    sed -i 's/^client_auth = false/client_auth = true/' mtls.conf
+    hupw "$MS" mtls.log 1
+    mreq anon2.out -sess_in anon.sess
+    check "client_auth turned on + SIGHUP: a session from before is not resumed" \
+        'grep -q "200 OK" anon.out && ! grep -q "^Reused" anon2.out && ! grep -q "200 OK" anon2.out'
+
+    mreq alice.out -cert alice.pem -key alice.key -sess_out alice.sess
+    hupw "$MS" mtls.log 2
+    mreq alice2.out -sess_in alice.sess
+    check "client certificate session resumed across a reload that changes nothing" \
+        'grep -q "200 OK" alice.out && resumed alice2.out'
+
+    cp clientB.pem clients.pem          # CA A no longer trusted, same path
+    hupw "$MS" mtls.log 3
+    mreq alice3.out -sess_in alice.sess
+    mreq alice4.out -cert alice.pem -key alice.key
+    check "CA file contents replaced + SIGHUP: alice's session is not resumed, nor her new handshake" \
+        '! grep -q "^Reused" alice3.out && ! grep -q "200 OK" alice3.out && ! grep -q "200 OK" alice4.out'
+else
+    bad "server with client_auth did not start"; cat mtls.log
+fi
+stop "$MS"
+
 # --- command line -----------------------------------------------------------
 echo "== command line"
 out=$("$BIN" --version 2>&1); rc=$?
