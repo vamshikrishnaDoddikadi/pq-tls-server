@@ -13,7 +13,7 @@ var UpstreamsPage = {
         API.getConfig().then(function(cfg) {
             UpstreamsPage.backends = (cfg.upstreams && cfg.upstreams.backends) || [];
             UpstreamsPage.renderContent(cfg);
-        }).catch(function() { Toast.error('Failed to load upstream config'); });
+        }).catch(function(e) { Toast.error('Failed to load upstream config: ' + e.message); });
     },
 
     renderContent: function(cfg) {
@@ -21,7 +21,7 @@ var UpstreamsPage = {
         var html = '';
 
         html += '<div class="card mb-4"><div class="card-header">' +
-            '<h3>Backends <span class="badge badge-orange">Requires Restart</span></h3>' +
+            '<h3>Backends <span class="badge badge-green">Applied Live</span></h3>' +
             '<button class="btn btn-sm btn-primary" onclick="UpstreamsPage.addBackend()">Add Backend</button>' +
             '</div><div id="upstreamTable"></div></div>';
 
@@ -148,9 +148,9 @@ var UpstreamsPage = {
                 Toast.warning('Saved. Restart required.');
                 PQ.showRestartBanner();
             } else {
-                Toast.success('Upstream settings saved');
+                Toast.success('Upstream settings applied');
             }
-        }).catch(function() { Toast.error('Failed to save'); });
+        }).catch(function(e) { Toast.error('Failed to save: ' + e.message); });
     },
 
     destroy: function() {}

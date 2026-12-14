@@ -11,17 +11,33 @@ var API = (function() {
         return h;
     }
 
+    /* Resolves with the parsed JSON body of a 2xx response. Anything else
+     * rejects with an Error whose message is the server's "error" text (and
+     * .status / .data set), so callers can never mistake a refused or
+     * rolled-back change for success. A 401 on an authenticated route means
+     * the session is gone: back to the login screen. A 401 from login or
+     * setup is just a wrong answer and is left to the form to show. */
+    function sessionExpired() {
+        token = '';
+        localStorage.removeItem('mgmt_token');
+        PQ.showLogin();
+    }
+
     function request(method, path, body) {
-        var opts = { method: method, headers: headers() };
+        var opts = { method: method, headers: headers(), credentials: 'omit' };
         if (body) opts.body = JSON.stringify(body);
         return fetch(path, opts).then(function(r) {
-            if (r.status === 401) {
-                token = '';
-                localStorage.removeItem('mgmt_token');
-                PQ.showLogin();
-                return Promise.reject(new Error('Unauthorized'));
-            }
-            return r.json().catch(function() { return { error: 'Invalid response' }; });
+            return r.json().catch(function() { return {}; }).then(function(data) {
+                if (r.ok) return data;
+                var err = new Error((data && data.error) || ('HTTP ' + r.status));
+                err.status = r.status;
+                err.data = data;
+                if (r.status === 401 && path.indexOf('/api/auth/') !== 0) {
+                    sessionExpired();
+                    err.message = 'Session expired, please sign in again';
+                }
+                throw err;
+            });
         });
     }
 
@@ -39,8 +55,10 @@ var API = (function() {
         getToken: function() { return token; },
 
         /* Auth */
-        login: function(user, pass) {
-            return request('POST', '/api/auth/login', { username: user, password: pass });
+        login: function(user, pass, totpCode) {
+            var body = { username: user, password: pass };
+            if (totpCode) body.totp_code = totpCode;
+            return request('POST', '/api/auth/login', body);
         },
         logout: function() {
             return request('POST', '/api/auth/logout');
@@ -55,7 +73,62 @@ var API = (function() {
 
         /* Monitoring (no auth) */
         stats: function() {
-            return fetch('/api/stats').then(function(r) { return r.json(); });
+            return request('GET', '/api/stats');
+        },
+
+        /* Read a Server-Sent Events stream with fetch(), so the session
+         * token travels in the Authorization header: EventSource could only
+         * send it in the URL or in a cookie. onEvent gets each parsed
+         * "data:" JSON object, onEnd the reason the stream stopped; like
+         * EventSource it reconnects (after 3 s) until close() is called.
+         * Returns { close: fn }. */
+        stream: function(path, onEvent, onEnd) {
+            var ctrl = null, timer = null, closed = false;
+
+            function read(resp) {
+                if (!resp.ok || !resp.body) {
+                    var e = new Error('HTTP ' + resp.status);
+                    e.status = resp.status;
+                    throw e;
+                }
+                var reader = resp.body.getReader();
+                var decoder = new TextDecoder();
+                var buf = '';
+                function pump() {
+                    return reader.read().then(function(chunk) {
+                        if (chunk.done) throw new Error('stream closed');
+                        buf += decoder.decode(chunk.value, { stream: true });
+                        var events = buf.split('\n\n');
+                        buf = events.pop();
+                        events.forEach(function(ev) {
+                            if (ev.indexOf('data: ') !== 0) return;
+                            var d;
+                            try { d = JSON.parse(ev.substring(6)); } catch (ex) { return; }
+                            onEvent(d);
+                        });
+                        return pump();
+                    });
+                }
+                return pump();
+            }
+
+            function connect() {
+                ctrl = new AbortController();
+                fetch(path, { headers: headers(), credentials: 'omit', signal: ctrl.signal })
+                .then(read).catch(function(err) {
+                    if (closed || (err && err.name === 'AbortError')) return;
+                    if (onEnd) onEnd(err);
+                    if (err && err.status === 401) { sessionExpired(); return; }
+                    timer = setTimeout(connect, 3000);
+                });
+            }
+
+            connect();
+            return { close: function() {
+                closed = true;
+                clearTimeout(timer);
+                ctrl.abort();
+            } };
         },
 
         /* Config */
@@ -117,9 +190,9 @@ var API = (function() {
             return request('GET', '/api/logs/recent?lines=' + (lines || 100));
         },
 
-        /* Algorithms (public — no auth) */
+        /* Algorithms */
         getAlgorithms: function() {
-            return fetch('/api/algorithms').then(function(r) { return r.json(); });
+            return request('GET', '/api/algorithms');
         }
     };
 })();

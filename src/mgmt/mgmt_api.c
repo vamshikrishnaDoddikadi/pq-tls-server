@@ -224,9 +224,11 @@ void mgmt_api_auth_status(mgmt_api_ctx_t *ctx) {
     } else {
         int needs_setup = mgmt_auth_needs_setup(ctx->config);
         char buf[128];
+        /* totp_required tells the login form to ask for the 2FA code */
         snprintf(buf, sizeof(buf),
-                 "{\"authenticated\":false,\"needs_setup\":%s}",
-                 needs_setup ? "true" : "false");
+                 "{\"authenticated\":false,\"needs_setup\":%s,\"totp_required\":%s}",
+                 needs_setup ? "true" : "false",
+                 mgmt_auth_is_totp_enabled(ctx->config) ? "true" : "false");
         send_json(ctx->client_fd, "200 OK", buf);
     }
 }

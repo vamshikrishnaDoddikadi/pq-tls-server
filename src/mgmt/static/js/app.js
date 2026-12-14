@@ -1,11 +1,11 @@
 /**
  * PQ-TLS Management — SPA Router & App Controller
  */
+/* Escape text for HTML element content AND quoted attribute values. */
 window.escHtml = function(s) {
     if (s === null || s === undefined) return '';
-    var d = document.createElement('div');
-    d.textContent = String(s);
-    return d.innerHTML;
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 };
 
 var PQ = (function() {
@@ -98,6 +98,8 @@ var PQ = (function() {
         },
 
         showLogin: function() {
+            if (currentPage && currentPage.destroy) currentPage.destroy();
+            currentPage = null;
             LoginPage.show();
         },
 
@@ -116,8 +118,8 @@ var PQ = (function() {
                         setTimeout(function() {
                             window.location.reload();
                         }, 3000);
-                    }).catch(function() {
-                        Toast.error('Restart request failed');
+                    }).catch(function(e) {
+                        Toast.error('Restart request failed: ' + e.message);
                     });
                 }
             );
@@ -125,32 +127,18 @@ var PQ = (function() {
     };
 })();
 
-/* Boot */
-(function() {
-    /* Check if we have a stored token */
-    if (API.getToken()) {
-        API.authStatus().then(function(data) {
-            if (data.authenticated) {
-                PQ.init();
-            } else if (data.needs_setup) {
-                SetupPage.show();
-            } else {
-                API.clearToken();
-                LoginPage.show();
-            }
-        }).catch(function() {
-            LoginPage.show();
-        });
+/* Boot. The second .then() argument only handles a failed status request:
+ * an error while a page initialises must not bounce a valid session back to
+ * the login screen. */
+API.authStatus().then(function(data) {
+    if (data.authenticated) {
+        PQ.init();
+    } else if (data.needs_setup) {
+        SetupPage.show();
     } else {
-        /* Check if setup needed */
-        API.authStatus().then(function(data) {
-            if (data.needs_setup) {
-                SetupPage.show();
-            } else {
-                LoginPage.show();
-            }
-        }).catch(function() {
-            LoginPage.show();
-        });
+        API.clearToken();
+        LoginPage.show(data);
     }
-})();
+}, function() {
+    LoginPage.show();
+});

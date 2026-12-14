@@ -3,7 +3,7 @@
  */
 var SetupPage = {
     step: 1,
-    maxSteps: 4,
+    maxSteps: 3,
     data: {},
 
     show: function() {
@@ -32,8 +32,8 @@ var SetupPage = {
                 '<h3 style="font-size:1.3em;margin-bottom:16px">Welcome</h3>' +
                 '<p>This wizard will help you configure your PQ-TLS server ' +
                 'management dashboard.</p>' +
-                '<p>You\'ll create an admin account and optionally configure ' +
-                'basic server settings.</p></div>' +
+                '<p>You\'ll create the admin account. Certificates, upstreams and ' +
+                'all other settings are changed from the dashboard afterwards.</p></div>' +
                 '<div class="form-group">' +
                 '<label>Setup token</label>' +
                 '<input type="text" id="setupToken" autocomplete="off" spellcheck="false" ' +
@@ -58,29 +58,12 @@ var SetupPage = {
                 '</div>';
             break;
         case 3:
-            body = '<h3 style="font-size:1.1em;margin-bottom:16px">Basic Configuration</h3>' +
-                '<div class="form-group">' +
-                '<label>TLS Certificate Path</label>' +
-                '<input type="text" id="setupCert" value="' + escHtml(this.data.cert || 'certs/server-cert.pem') + '">' +
-                '</div>' +
-                '<div class="form-group">' +
-                '<label>TLS Key Path</label>' +
-                '<input type="text" id="setupKey" value="' + escHtml(this.data.key || 'certs/server-key.pem') + '">' +
-                '</div>' +
-                '<div class="form-group">' +
-                '<label>Upstream Backend (host:port)</label>' +
-                '<input type="text" id="setupBackend" value="' + escHtml(this.data.backend || '127.0.0.1:8080') + '">' +
-                '</div>' +
-                '<p class="text-muted mt-2">These can be changed later from the dashboard.</p>';
-            break;
-        case 4:
             body = '<h3 style="font-size:1.1em;margin-bottom:16px">Review</h3>' +
                 '<dl class="wizard-review">' +
                 '<dt>Admin Username</dt><dd>' + escHtml(this.data.username || '') + '</dd>' +
-                '<dt>Certificate</dt><dd>' + escHtml(this.data.cert || 'default') + '</dd>' +
-                '<dt>Key</dt><dd>' + escHtml(this.data.key || 'default') + '</dd>' +
-                '<dt>Backend</dt><dd>' + escHtml(this.data.backend || 'default') + '</dd>' +
-                '</dl>';
+                '</dl>' +
+                '<p class="text-muted mt-2">The server keeps its current TLS and upstream ' +
+                'configuration; review it on the TLS and Upstreams pages.</p>';
             break;
         }
 
@@ -110,9 +93,10 @@ var SetupPage = {
 
     next: function() {
         if (this.step === 1) {
-            var tok = (Form.getValue('setupToken') || '').trim();
-            if (!/^[0-9a-f]{32}$/.test(tok)) {
-                Toast.error('Enter the 32-character setup token from the server log');
+            /* The server checks the token; here only catch an empty field. */
+            var tok = (Form.getValue('setupToken') || '').replace(/\s+/g, '');
+            if (!tok) {
+                Toast.error('Enter the setup token from the server log');
                 return;
             }
             this.data.setupToken = tok;
@@ -138,12 +122,6 @@ var SetupPage = {
             this.data.username = user;
             this.data.password = pass;
         }
-        if (this.step === 3) {
-            this.data.cert = Form.getValue('setupCert');
-            this.data.key = Form.getValue('setupKey');
-            this.data.backend = Form.getValue('setupBackend');
-        }
-
         this.step++;
         this.renderStep();
     },
@@ -157,17 +135,24 @@ var SetupPage = {
 
     finish: function() {
         API.setup(this.data.username, this.data.password, this.data.setupToken).then(function(data) {
-            if (data.token) {
-                API.setToken(data.token);
-                SetupPage.data = {};
+            if (!data.token) { Toast.error('Setup failed'); return; }
+            API.setToken(data.token);
+            SetupPage.data = {};
+            SetupPage.hide();
+            Toast.success('Setup complete! Welcome to PQ-TLS Management.');
+            PQ.init();
+        }, function(e) {
+            if (!e.status) { Toast.error('Connection error during setup'); return; }
+            Toast.error(e.message);
+            if (e.status === 403 && /token/i.test(e.message)) {
+                /* wrong or expired one-time token: ask for it again */
+                SetupPage.step = 1;
+                SetupPage.renderStep();
+            } else if (e.status === 403) {
+                /* someone else completed setup meanwhile */
                 SetupPage.hide();
-                Toast.success('Setup complete! Welcome to PQ-TLS Management.');
-                PQ.init();
-            } else {
-                Toast.error(data.error || 'Setup failed');
+                LoginPage.show();
             }
-        }).catch(function() {
-            Toast.error('Connection error during setup');
         });
     }
 };
