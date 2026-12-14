@@ -243,6 +243,7 @@ add_executable(pq-tls-tests
     tests/test_crypto_hpke.c      # links pq_common (see below)
     tests/test_crypto_providers.c # links pq_common (see below)
     tests/test_server_config.c
+    tests/test_mgmt_auth.c        # #includes src/mgmt/mgmt_auth.c and json_helpers.c
     # Dependencies for the modules under test
     src/http/http_parser.c
     src/http/conn_pool.c
