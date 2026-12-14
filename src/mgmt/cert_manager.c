@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <dirent.h>
 #include <unistd.h>
 #include <time.h>
@@ -74,8 +75,15 @@ static void get_key_type(EVP_PKEY *pkey, char *buf, size_t buf_size) {
         /* Provider-only key types (ML-DSA, SLH-DSA, oqs-provider names)
          * have no legacy id: EVP_PKEY_id() returns -1 for them. */
         const char *name = EVP_PKEY_get0_type_name(pkey);
-        if (name) snprintf(buf, buf_size, "%s", name);
-        else      snprintf(buf, buf_size, "Unknown(%d)", id);
+        /* oqs-provider names ML-DSA "mldsa65", OpenSSL >= 3.5 "ML-DSA-65":
+         * show the FIPS 204 name whichever provider made the key. */
+        if (name && strncasecmp(name, "mldsa", 5) == 0 && name[5] >= '0' && name[5] <= '9' &&
+            strspn(name + 5, "0123456789") == strlen(name + 5))
+            snprintf(buf, buf_size, "ML-DSA-%s", name + 5);
+        else if (name)
+            snprintf(buf, buf_size, "%s", name);
+        else
+            snprintf(buf, buf_size, "Unknown(%d)", id);
         break;
     }
     }
