@@ -29,7 +29,7 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  type: {{ .Values.service.type }}
+  type: {{ .Values.service.mgmtType }}
   ports:
     - port: {{ .Values.service.mgmtPort }}
       targetPort: mgmt

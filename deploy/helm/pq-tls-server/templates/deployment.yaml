@@ -33,24 +33,43 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "pq-tls-server.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automount }}
       # Must exceed server.drainTimeoutMs so SIGTERM can drain connections.
-      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      terminationGracePeriodSeconds: {{ int .Values.terminationGracePeriodSeconds }}
       {{- with .Values.podSecurityContext }}
       securityContext:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      # The server saves dashboard changes (first-run setup included) to its
+      # config file: give it a writable copy (see persistence in values.yaml).
+      initContainers:
+        - name: config
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/bin/sh", "-c", "[ -e /var/lib/pq-tls-server/pq-tls-server.conf ] || cp /etc/pq-tls-server/pq-tls-server.conf /var/lib/pq-tls-server/"]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/pq-tls-server/pq-tls-server.conf
+              subPath: pq-tls-server.conf
+            - name: state
+              mountPath: /var/lib/pq-tls-server
       containers:
         - name: {{ .Chart.Name }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["--config", "/var/lib/pq-tls-server/pq-tls-server.conf"]
           ports:
             - name: tls
-              containerPort: {{ .Values.server.port }}
+              containerPort: {{ int .Values.server.port }}
               protocol: TCP
             - name: mgmt
-              containerPort: {{ .Values.server.mgmtPort }}
+              containerPort: {{ int .Values.server.mgmtPort }}
               protocol: TCP
           livenessProbe:
             {{- toYaml .Values.livenessProbe | nindent 12 }}
@@ -63,9 +82,8 @@ spec:
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
-            - name: config
-              mountPath: /etc/pq-tls-server/pq-tls-server.conf
-              subPath: pq-tls-server.conf
+            - name: state
+              mountPath: /var/lib/pq-tls-server
             - name: tls
               mountPath: /etc/pq-tls-server/certs
               readOnly: true
@@ -76,6 +94,13 @@ spec:
         - name: config
           configMap:
             name: {{ include "pq-tls-server.fullname" . }}-config
+        - name: state
+          {{- with .Values.persistence.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ . }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
         - name: tls
           secret:
             secretName: {{ .Values.existingTlsSecret | default (printf "%s-tls" (include "pq-tls-server.fullname" .)) }}

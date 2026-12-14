@@ -26,7 +26,8 @@ fullnameOverride: ""
 # ServiceAccount configuration
 serviceAccount:
   create: true
-  automount: true
+  # The server does not use the Kubernetes API.
+  automount: false
   annotations: {}
   name: ""
 
@@ -58,7 +59,12 @@ securityContext:
 
 # Service configuration
 service:
+  # Type of the TLS proxy Service
   type: ClusterIP
+  # Type of the management Service (plain-HTTP dashboard, login, setup, API,
+  # /metrics). Separate from `type`, so publishing the proxy (LoadBalancer,
+  # NodePort) does not publish the dashboard; see also mgmtAllow.
+  mgmtType: ClusterIP
   # TLS proxy port
   tlsPort: 8443
   # Management dashboard + metrics port
@@ -134,6 +140,19 @@ tolerations: []
 # Affinity rules
 affinity: {}
 
+# Writable copy of the configuration at /var/lib/pq-tls-server (the root
+# file system is read-only): an init container copies the rendered config
+# there when the volume holds none yet, and the server runs with it, so the
+# dashboard's first-run setup (admin account) and settings can be saved.
+# The default emptyDir lasts as long as the pod: a new pod (helm upgrade,
+# rollout, rescheduling) starts from the chart's config and asks for the
+# setup token again. With existingClaim (a PersistentVolumeClaim you create;
+# ReadWriteOnce means one replica) the account survives new pods, but the
+# chart's config is then copied only on the first start: later changes to
+# these values apply after you delete pq-tls-server.conf on the volume.
+persistence:
+  existingClaim: ""
+
 # Volumes
 volumes: []
 
@@ -185,6 +204,13 @@ server:
 # Their X-Forwarded-For chain is kept and X-Real-IP resolved from it; from
 # any other address these headers are replaced.
 trustedProxies: []
+# - "10.0.0.0/8"
+
+# Clients allowed on the management port (IP or CIDR, [mgmt] allow; empty =
+# any client that can reach the mgmt Service). It applies to the probes and
+# the ServiceMonitor too: include the node addresses (kubelet) and the
+# Prometheus pods.
+mgmtAllow: []
 # - "10.0.0.0/8"
 
 # Must exceed server.drainTimeoutMs (seconds)

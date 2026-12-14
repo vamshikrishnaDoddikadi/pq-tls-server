@@ -446,6 +446,26 @@ if want helm; then
         check "README production values + ingress.tls render (rate limit, ACL, ingress tls)" \
             'grep -q "per_ip = 50" <<<"$out" && grep -q "entry = 10.0.0.0/8" <<<"$out" &&
              awk "/^kind: Ingress/{i=1} i && /^  tls:/{f=1} END{exit !f}" <<<"$out"'
+        # A values file makes numbers float64: 1000000 must not become 1e+06
+        printf 'server:\n  maxConnections: 1000000\n  drainTimeoutMs: 1200000\nrateLimit:\n  perIp: 1000000\n  burst: 2000000\nbackends:\n  - address: "b:80"\n    weight: 1000000\n' >big.yaml
+        out=$(render -f "$VDIR/big.yaml")
+        check "numbers from a values file render as integers (max_connections = 1000000, no 1e+06)" \
+            'grep -q "max_connections = 1000000" <<<"$out" && grep -q "drain_timeout = 1200000" <<<"$out" &&
+             grep -q "per_ip = 1000000" <<<"$out" && grep -q "weight=1000000" <<<"$out" && ! grep -q "e+0" <<<"$out"'
+        out=$(render --set "backends[0].address=b:80" --set serviceAccount.create=false)
+        check "serviceAccount.create=false: no ServiceAccount rendered (the pod uses default)" \
+            '! grep -q "^kind: ServiceAccount" <<<"$out" && grep -q "serviceAccountName: default" <<<"$out"'
+        out=$(render --set "backends[0].address=b:80" --set service.type=LoadBalancer --set "mgmtAllow[0]=10.0.0.0/8")
+        check "service.type=LoadBalancer publishes the TLS Service only; the mgmt Service stays ClusterIP" \
+            '[ "$(grep -c "^  type: LoadBalancer" <<<"$out")" = 1 ] && [ "$(grep -c "^  type: ClusterIP" <<<"$out")" = 1 ]'
+        check "mgmtAllow renders [mgmt] allow entries" 'grep -q "^    allow = 10.0.0.0/8$" <<<"$out"'
+        out=$(render --set "backends[0].address=b:80")
+        check "writable config: an init container copies it to an emptyDir, the server runs --config there" \
+            'grep -q "^      initContainers:" <<<"$out" && grep -q "emptyDir: {}" <<<"$out" &&
+             grep -qF "args: [\"--config\", \"/var/lib/pq-tls-server/pq-tls-server.conf\"]" <<<"$out"'
+        out=$(render --set "backends[0].address=b:80" --set persistence.existingClaim=pq-state)
+        check "persistence.existingClaim: that PersistentVolumeClaim instead of the emptyDir" \
+            'grep -q "claimName: pq-state" <<<"$out" && ! grep -q "emptyDir" <<<"$out"'
         out=$("${H[@]}" lint "$CHART" --set "backends[0].address=my-backend:8080" 2>&1)
         check "helm lint (with a backend): 0 failed" 'grep -q "0 chart(s) failed" <<<"$out"'
     fi
@@ -606,15 +626,32 @@ if want helm-pod; then
         awk '/^kind: Secret/{s=1} s && /^  tls.crt:/{print $2; exit}' <<<"$out" | base64 -d >podcerts/tls.crt
         awk '/^kind: Secret/{s=1} s && /^  tls.key:/{print $2; exit}' <<<"$out" | base64 -d >podcerts/tls.key
         chmod 644 podcerts/tls.key   # a Secret volume's default mode
+        # The init container's command and the server's args, as rendered
+        jsonargs() { python3 -c 'import json,sys; sys.stdout.write("".join(a + "\0" for a in json.load(sys.stdin)))'; }
+        mapfile -d '' initcmd < <(sed -n 's/^ *command: //p' <<<"$out" | head -1 | jsonargs)
+        mapfile -d '' srvargs < <(sed -n 's/^ *args: //p' <<<"$out" | head -1 | jsonargs)
+        VOLUMES+=("$N-podstate")   # the emptyDir
+        docker volume create "$N-podstate" >/dev/null
+        sec=(--memory=512m --read-only --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges
+             -v "$N-podstate:/var/lib/pq-tls-server")
+        docker run --rm "${sec[@]}" -v "$WORK/pod.conf:/etc/pq-tls-server/pq-tls-server.conf:ro" \
+            --entrypoint "${initcmd[0]:-false}" "$IMAGE" "${initcmd[@]:1}" >podinit.log 2>&1
+        rc=$?
+        check "init container copies the chart's config to the writable volume (rc=$rc)" \
+            '[ "$rc" = 0 ] && [ "${srvargs[*]}" = "--config /var/lib/pq-tls-server/pq-tls-server.conf" ]'
         CONTAINERS+=($N-pod)
-        docker run -d --name $N-pod --network "$NET" --memory=512m --read-only \
-            --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges \
+        docker run -d --name $N-pod "${sec[@]}" --network "$NET" \
             -p "127.0.0.1:$((P + 5)):8443" -p "127.0.0.1:$((P + 6)):9090" \
-            -v "$WORK/pod.conf:/etc/pq-tls-server/pq-tls-server.conf:ro" \
-            -v "$WORK/podcerts:/etc/pq-tls-server/certs:ro" "$IMAGE" >/dev/null
-        wait_port $((P + 5)); wait_port $((P + 6)); sleep 1
+            -v "$WORK/podcerts:/etc/pq-tls-server/certs:ro" "$IMAGE" "${srvargs[@]}" >/dev/null
+        wait_port $((P + 5)); wait_health $((P + 6))
         check "readiness/liveness probe: GET /health = 200" \
             '[ "$(http_code http://127.0.0.1:$((P + 6))/health)" = 200 ]'
+        code=$(dash_setup $((P + 6)) "$(docker logs $N-pod 2>&1)")
+        check "pod: dashboard first-run setup works under the read-only root (HTTP $code)" '[ "$code" = 200 ]'
+        docker restart -t 15 $N-pod >/dev/null 2>&1
+        wait_health $((P + 6))
+        code=$(dash_login $((P + 6)))
+        check "pod: the admin account survives a container restart (login HTTP $code)" '[ "$code" = 200 ]'
         if client_pq; then
             check "pod: X25519MLKEM768 negotiated" '[ "$(group_of $((P + 5)) X25519MLKEM768)" = X25519MLKEM768 ]'
         else
