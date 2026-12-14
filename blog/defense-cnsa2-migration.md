@@ -141,4 +141,4 @@ CNSA 2.0 is not optional for national security systems, and its deadlines are se
 
 ---
 
-*PQ-TLS Server — MIT-licensed, open-source post-quantum TLS proxy. GitHub: vamshikrishnaDoddikadi/pq-tls-server*
+*PQ-TLS Server — MIT-licensed, open-source post-quantum TLS proxy. GitHub: [vamshikrishnaDoddikadi/pq-tls-server](https://github.com/vamshikrishnaDoddikadi/pq-tls-server)*

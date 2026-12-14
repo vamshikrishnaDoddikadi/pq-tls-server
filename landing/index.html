@@ -191,19 +191,6 @@
       border-color: var(--accent);
       position: relative;
     }
-    .pricing-card.featured::before {
-      content: 'Popular';
-      position: absolute;
-      top: -12px;
-      left: 50%;
-      transform: translateX(-50%);
-      background: var(--accent);
-      color: var(--bg);
-      padding: 4px 16px;
-      border-radius: 20px;
-      font-size: 0.75rem;
-      font-weight: 600;
-    }
     .pricing-card .tier { color: var(--text-dim); font-size: 0.85rem; text-transform: uppercase; letter-spacing: 1px; }
     .pricing-card .price { font-size: 2.5rem; font-weight: 800; margin: 12px 0 4px; }
     .pricing-card .price span { font-size: 1rem; font-weight: 400; color: var(--text-dim); }
@@ -301,11 +288,12 @@
         <span class="comment"># Build the image and make a test certificate</span><br>
         git clone https://github.com/vamshikrishnaDoddikadi/pq-tls-server.git &amp;&amp; cd pq-tls-server<br>
         docker build -t pq-tls-server . &amp;&amp; scripts/gen-certs.sh<br><br>
-        <span class="comment"># Run it in front of your app</span><br>
-        docker run -d --user "$(id -u):$(id -g)" \ <br>
-        &nbsp;&nbsp;-p 8443:8443 -p 127.0.0.1:9090:9090 \ <br>
-        &nbsp;&nbsp;-v ./certs:/etc/pq-tls-server/certs:ro \ <br>
-        &nbsp;&nbsp;pq-tls-server --backend your-app:8080<br><br>
+        <span class="comment"># Run it in front of your app on port 8080 of this host</span><br>
+        docker run -d --user "$(id -u):$(id -g)" \<br>
+        &nbsp;&nbsp;--add-host=host.docker.internal:host-gateway \<br>
+        &nbsp;&nbsp;-p 8443:8443 -p 127.0.0.1:9090:9090 \<br>
+        &nbsp;&nbsp;-v ./certs:/etc/pq-tls-server/certs:ro \<br>
+        &nbsp;&nbsp;pq-tls-server --backend host.docker.internal:8080<br><br>
         <span class="comment"># Test with curl</span><br>
         curl --cacert certs/ca.crt https://localhost:8443/ <br><br>
         <span class="comment"># Open dashboard at http://localhost:9090</span>

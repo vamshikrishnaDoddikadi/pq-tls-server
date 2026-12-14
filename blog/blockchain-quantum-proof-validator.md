@@ -42,17 +42,18 @@ This is the same approach Google, Cloudflare, and AWS use in their production de
 
 ```bash
 # Run PQ-TLS Server in front of your validator's HTTP API (listening on
-# the host's port 8080). Build the image first: docker build -t pq-tls-server .
+# the host's port 8080). Build the image and a test certificate first:
+# docker build -t pq-tls-server . && scripts/gen-certs.sh
 docker run -d \
   --name pq-tls-validator \
   --user "$(id -u):$(id -g)" \
   --add-host=host.docker.internal:host-gateway \
   -p 8443:8443 \
   -p 127.0.0.1:9090:9090 \
-  -v /etc/validator/certs:/etc/pq-tls-server/certs:ro \
+  -v ./certs:/etc/pq-tls-server/certs:ro \
   pq-tls-server \
-  --cert /etc/pq-tls-server/certs/tls.crt \
-  --key /etc/pq-tls-server/certs/tls.key \
+  --cert /etc/pq-tls-server/certs/server.crt \
+  --key /etc/pq-tls-server/certs/server.key \
   --backend host.docker.internal:8080
 ```
 
@@ -112,4 +113,4 @@ docker run --user "$(id -u):$(id -g)" --add-host=host.docker.internal:host-gatew
 
 ---
 
-*Ready to add post-quantum TLS to your infrastructure? pq-tls-server on GitHub — open-source, MIT.*
+*Ready to add post-quantum TLS to your infrastructure? [pq-tls-server on GitHub](https://github.com/vamshikrishnaDoddikadi/pq-tls-server) — open-source, MIT.*
