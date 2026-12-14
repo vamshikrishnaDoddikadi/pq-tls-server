@@ -7,19 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.3.0] - Unreleased
 
-Not released yet. This entry covers the 2.3.0 changes and the fixes from the
-audit of the 2.3.0 pull request (December 2026). Upgrade notes:
-INSTALL.md → "Upgrading from v2.2.x to v2.3.0".
+Not released yet. This entry covers the 2.3.0 changes, the fixes from the
+audit of the 2.3.0 pull request and the fixes from the independent review of
+those fixes (both December 2026; see SECURITY-ASSESSMENT.md). Upgrade notes:
+INSTALL.md → "Upgrading from v2.2.x to v2.3.0". docs/PROMISES.md lists each
+documented promise and the test that checks it.
 
 ### Breaking changes
 - The management (dashboard/metrics) port binds **127.0.0.1** by default:
   `[mgmt] bind` / `--mgmt-bind` to change it, `[mgmt] localhost_only` is a
   deprecated alias. A management port that cannot be bound stops startup.
 - The management API authenticates only with `Authorization: Bearer <token>`;
-  the `mgmt_token` cookie is no longer set or accepted. Non-GET requests from
-  another browser origin get `403`; unknown `/api/` paths get a JSON `404`.
-- Unknown config sections and keys are errors (`file:line`), like invalid
-  values; a `#` after whitespace starts an inline comment.
+  the `mgmt_token` cookie is no longer set or accepted. Login and setup from a
+  browser Origin that matches neither Host, X-Forwarded-Host nor an
+  `[mgmt] origin` entry (new, repeatable) get `403`; logins and requests
+  without a session for a Host that is not an IP address, localhost or an
+  `[mgmt] origin` host get `421` (DNS rebinding), so a dashboard reached by a
+  host name needs `[mgmt] origin`; unknown `/api/` paths get a JSON `404`.
+- Unknown config sections and keys, and keys above the first section, are
+  errors (`file:line`), like invalid values; a `#` after whitespace starts an
+  inline comment.
 - `-b`/`--backend` and `-T`/`--trusted-proxy` on the command line replace the
   config file's lists instead of adding to them.
 - Default TLS groups `X25519MLKEM768:SecP256r1MLKEM768/X25519:P-256`: the
@@ -30,11 +37,14 @@ INSTALL.md → "Upgrading from v2.2.x to v2.3.0".
 - Daemon mode exits 1 when startup fails and resolves relative paths against
   the start directory; it writes `/run/pq-tls-server.pid` unless a pid file
   is configured. A configured pid file is also written in the foreground and
-  locked.
+  locked; in the foreground a failure only warns.
 - `tls://` backends now really use TLS with certificate verification (they
   were plaintext).
-- Client-supplied forwarding headers are removed (`_` spellings even from
-  trusted proxies); in http mode, input that is not HTTP/1.x gets `400`.
+- Client-supplied forwarding headers are removed (spellings with another
+  separator, such as `X_Forwarded_For` or `X.Forwarded.For`, even from
+  trusted proxies); in http mode, input that is not HTTP/1.x gets `400` and
+  `CONNECT` gets `405` (never forwarded); a request body must average at
+  least 500 bytes/s after `handshake_timeout`.
 - `workers` sets the number of acceptor threads (0 = one per CPU core, at
   most 4); concurrency is bounded by `max_connections`.
 - Default config path `/etc/pq-tls-server/pq-tls-server.conf`.
@@ -49,11 +59,22 @@ INSTALL.md → "Upgrading from v2.2.x to v2.3.0".
   X25519/P-256/P-384/Ed25519 secret keys include the public key (64/97/145/64
   bytes); `pq_crypto_policy_t.prefer_hybrid` removed;
   `pq_rate_limiter_capacity_denials()` replaced by
-  `pq_rate_limiter_evictions()`.
+  `pq_rate_limiter_evictions()`; `pq_registry_load_plugins()` (directory
+  scan) removed, `bench_runner -p` takes plugin files.
 - Docker image: own config without a backend (`--backend` required), UID
-  10001, `HEALTHCHECK` on `GET /health` port 9090; `docker-compose.yml` runs
-  as `PQ_UID`/`PQ_GID`. Helm: `backends` required, image tag = appVersion,
-  an ingress needs `ingress.tls`.
+  10001, an entrypoint (no CMD) that runs the server with a writable config
+  copy in the volume `/var/lib/pq-tls-server`, `HEALTHCHECK` on `GET /health`
+  of the configured `[health] port`; `docker-compose.yml` runs as
+  `PQ_UID`/`PQ_GID` with the volume `state`. Helm chart 0.3.0: `backends`
+  required, image tag = appVersion, an ingress needs `ingress.tls`,
+  `service.type` no longer applies to the management Service
+  (`service.mgmtType`, default `ClusterIP`).
+- Management API: a backend list changed while `-b` is given is live but not
+  saved (`saved:false`, warning); without a configuration file nothing is
+  saved (`saved:false`, warning; `409` for restart-only changes); values the
+  INI file cannot hold and unknown logging levels get `400`; anonymous
+  `GET /api/algorithms` no longer lists the configured groups, and
+  `policy.min_nist_level` is gone.
 
 ### Security
 - **Post-quantum key exchange was silently disabled.** The crypto registry
@@ -86,13 +107,21 @@ INSTALL.md → "Upgrading from v2.2.x to v2.3.0".
   `X_Forwarded_Proto` behind a trusted load balancer could set `X-Real-IP`
   (now dropped); transfer codings with parameters (now `400`); the `200` to a
   request pipelined before a CONNECT opened the tunnel (responses are now
-  matched to requests).
+  matched to requests), and CONNECT is now answered `405` by the proxy and
+  never forwarded (a backend that answered 200 to CONNECT and kept parsing
+  HTTP, such as a Go catch-all handler, got every later byte unrewritten);
+  managed headers spelled with `.` or another non-alphanumeric separator
+  (`X.Forwarded.For`, read as `X_FORWARDED_FOR` by CGI-style gateways) passed
+  through (now dropped, and such `Content-Length` / `Transfer-Encoding`
+  look-alikes get `400`).
 - **`tls://` backends were plaintext** (the flag was parsed but ignored);
   they now use TLS with certificate verification (see Added).
 - Slowloris: `handshake_timeout` bounded each read only, so a ClientHello
   sent one byte at a time held a connection slot indefinitely; it is now a
   deadline for the whole handshake. TLS records and empty lines trickled after
-  the handshake are cut by the idle and request-head timeouts.
+  the handshake are cut by the idle and request-head timeouts, and a request
+  body trickled after its head must average 500 bytes/s after
+  `handshake_timeout` (one byte per idle timeout held a connection before).
 - Management server: it handled one client at a time, so one silent or
   trickling client blocked `/health`, `/metrics` and the API indefinitely
   (the first fix, per-recv timeouts, did not hold). It now reads requests in
@@ -106,15 +135,22 @@ INSTALL.md → "Upgrading from v2.2.x to v2.3.0".
   rate limiter did not cover it: it now binds 127.0.0.1, and `[mgmt] allow`
   restricts clients on every path of that port.
 - Login limiter failed open when its table was full, also past 64 rotating
-  addresses, and its 900 s escalation never triggered (now 256 addresses, a
-  shared bucket when full, 300 s then 900 s lockouts).
+  addresses, and its 900 s escalation never triggered (now 256 sources, IPv6
+  per /64; a source without failures is never refused and a full table
+  replaces the least recently failed source; 300 s then 900 s lockouts). The
+  first fix shared one bucket when the table was full, so failed logins from
+  about 260 addresses locked the admin out of every address not yet tracked.
 - TOTP replay window was shorter than the code validity (now the last
   accepted time step is kept, RFC 6238 5.2); with 2FA on, the login answer
   revealed a right password; codes must be exactly six digits.
 - Audit lines could be forged with a newline in the user name and went only
   to stderr (now escaped and written to the server log).
 - Same-site CSRF through the ambient session cookie (cookie removed, Bearer
-  only, cross-origin writes refused). `[mgmt] enabled = false` was ignored.
+  only; login and setup refuse foreign origins). `[mgmt] enabled = false` was
+  ignored. The first Origin check refused every write behind a reverse proxy
+  that rewrites Host (login included); it now accepts X-Forwarded-Host and
+  `[mgmt] origin`. No Host validation: DNS rebinding reached the anonymous
+  endpoints and could lock out 127.0.0.1 logins (now `421`).
 - ACL-denied and rate-limited connections are refused by the acceptor before
   they take a `max_connections` slot or a thread; before, a flood from one
   blocked or limited address used up slots and threads meant for other
@@ -138,9 +174,26 @@ INSTALL.md → "Upgrading from v2.2.x to v2.3.0".
   not escaped in the Apply dialog (script injection); Google Fonts were loaded
   from a CDN (the CSP now allows no other origin).
 - JSON tokenizer read one byte past a string ending in a backslash.
-- Plugin loader (`bench_runner -p`): absolute paths only, owner/permission
-  checks on the file and its directories before `dlopen`, ABI version checked
-  before the entry point, complete providers only.
+- Plugin loader (`bench_runner -p`): absolute paths only; `-p` names plugin
+  files (repeatable; the directory scan `pq_registry_load_plugins()` is
+  removed); every directory entry on the path, symbolic links included, is
+  trust-checked before `dlopen` (a symlink in an untrusted directory was
+  followed before); ABI version checked before the entry point, complete
+  providers only.
+- Ed25519 registry provider signed with the stored public half without
+  checking it against the seed (two signatures under different public keys
+  reveal the private scalar); it now refuses a mismatch.
+- TLS session tickets survived a change of the trusted client-CA file, so a
+  client whose CA was removed from the bundle still resumed; the ticket keys
+  are now renewed when the CA file contents change.
+- Management API on 4 worker threads (second-round finding): concurrent saves
+  failed, were written after a "not saved" answer, or installed an ACL that
+  nobody sent (shared temp file names, a static ACL buffer, a shared undo
+  snapshot). Changes now run one at a time, temp files are made with
+  `mkstemp`, and the ACL is parsed per request.
+- Certificate upload accepted a private key inside `cert_pem` (stored 0644
+  and copied into the live certificate file); it is refused. A store name
+  ending in `-key` overwrote another entry's private key; refused.
 - KDF-Concat combiner gave the same key for an empty context and the
   context `pq-tls-hybrid-v1` (label v3, length-prefixed context).
 - Library modules: HPACK out-of-bounds read and decoder desync; HTTP/1.1
@@ -161,7 +214,8 @@ INSTALL.md → "Upgrading from v2.2.x to v2.3.0".
   still owed after `[upstream] timeout`.
 - `[tls] require_pq`, `[tls] handshake_timeout`, `[upstream] mode = http|tcp`,
   `--mode`, `X-Forwarded-Proto` / `X-Real-IP` headers, ALPN `http/1.1`.
-- `[mgmt] bind`, `--mgmt-bind`, `[mgmt] allow`; `-P`/`--pid-file`;
+- `[mgmt] bind`, `--mgmt-bind`, `[mgmt] allow`, `[mgmt] origin` (repeatable,
+  for the Origin and Host checks of the management port); `-P`/`--pid-file`;
   `-V`/`--version`.
 - OCSP stapling from a pre-fetched response (`[tls] ocsp_response`,
   `--ocsp-response`), validated against the certificate and its issuer,
@@ -183,8 +237,11 @@ INSTALL.md → "Upgrading from v2.2.x to v2.3.0".
   `pqtls_uptime_seconds`, `pqtls_build_info`,
   `pqtls_upstream_up{backend="host:port"}`; `/api/stats` field `acl_denied`.
 - Negotiation audit log fed by the handshake path (last 1024 handshakes, in
-  memory) and `GET /api/algorithms/negotiations` (authenticated);
-  `/api/algorithms` gains `tls`, `policy` and `negotiation_log` sections.
+  memory; clients refused by `--require-pq` recorded with `accepted:false`)
+  and `GET /api/algorithms/negotiations` (authenticated); `/api/algorithms`
+  gains `tls`, `policy`, `negotiation_log` and `self_test_failures`
+  sections (start-up self-test failures of registry providers are logged at
+  ERROR, not fatal).
 - `/api/mgmt/status`: real version, `pq_available`, `pq_source`,
   `oqs_provider_loaded`, `openssl_version` (`oqs_available` kept as a
   deprecated alias); `/api/auth/status` and failed 2FA logins report
@@ -195,9 +252,10 @@ INSTALL.md → "Upgrading from v2.2.x to v2.3.0".
   status.
 - `benchmark` rewrite: `--impl auto|openssl|liboqs|all`, `--warmup`,
   `--handshakes`, TLS 1.3 handshake timing per group, implementation labels,
-  median/p95; `agility -r/-c` and signature benchmarks; `bench_runner` built
-  by CMake; registry entries SecP256r1MLKEM768 and SecP384r1MLKEM1024 and a
-  P-384 provider.
+  median/p95; on OpenSSL 3.0–3.4 it loads oqs-provider and times the PQ
+  groups and handshakes TLS uses (rows name the provider); `agility -r/-c`
+  and signature benchmarks; `bench_runner` built by CMake; registry entries
+  SecP256r1MLKEM768 and SecP384r1MLKEM1024 and a P-384 provider.
 - RFC 9180-compliant HPKE (test vectors), X-Wing-style hybrid combiner;
   cross-implementation tests against OpenSSL (HPKE, ML-KEM, ML-DSA, the TLS
   hybrids).
@@ -207,13 +265,25 @@ INSTALL.md → "Upgrading from v2.2.x to v2.3.0".
   management auth/JSON, config writer, certificate manager and crypto (plus
   HPACK, graceful drain and master/worker, which test library modules the
   server does not use). CI matrix on OpenSSL 3.0 + oqs-provider and OpenSSL
-  3.5 native, cppcheck, CodeQL, Dependabot; CI requires a PQ handshake and
-  tests the image, compose and Helm chart (it runs `e2e.sh` and
-  `packaging.sh`, not the other suites).
+  3.5 native, cppcheck, CodeQL, Dependabot; CI runs every `tests/e2e/*.sh`
+  suite on every leg with `E2E_REQUIRE_PQ=1` and `E2E_REQUIRE_BROWSER=1`,
+  tests the image, compose and Helm chart, and runs `scripts/install.sh` on
+  release tags and manual runs.
 - `scripts/build-deps.sh` + `scripts/deps.env`: pinned, checksum-verified
   dependencies; `scripts/gen-certs.sh --group GROUP`; `.env.example`; Helm:
   self-signed default certificate, `ingress.tls`, seccomp `RuntimeDefault`,
   config checksum annotation.
+- Docker: entrypoint with a writable config copy in the volume
+  `/var/lib/pq-tls-server` (dashboard setup persists; certificates made in
+  the dashboard go to `/var/lib/pq-tls-server/certs`); HEALTHCHECK reads the
+  configured `[health] port`. compose: named volume `state`. Helm chart
+  0.3.0: init container + emptyDir / `persistence.existingClaim`,
+  `service.mgmtType` (default `ClusterIP`), `mgmtAllow`, the ingress hosts as
+  `[mgmt] origin`, integer rendering, `serviceAccount.automount` false.
+- `.gitattributes` (LF scripts, byte-exact dashboard assets); `make`,
+  `make test` and `make test-registry` build again (the Makefile reads its
+  source lists from CMakeLists.txt, and `make test-registry` builds the
+  plugin-loader test plugins).
 
 ### Changed
 - liboqs 0.11.0 → 0.15.0 (minimal ML-KEM/ML-DSA build), oqs-provider
@@ -226,12 +296,18 @@ INSTALL.md → "Upgrading from v2.2.x to v2.3.0".
 - One logger for every runtime message (setup token, `AUDIT` lines, backend
   connect errors at debug level instead of syslog); ISO 8601 timestamps.
 - Dashboard saves write only the settings changed in the dashboard and keep
-  the rest of the file (comments included); command-line options are no
-  longer written into the config file. A failed save answers `500` with
-  `saved:false`; first-run setup creates no account when it cannot save.
+  the rest of the file (comments included, also the inline comment of a
+  changed line); command-line options are no longer written into the config
+  file. A failed save answers `500` with `saved:false` and the reason;
+  first-run setup creates no account when it cannot save. Without a
+  configuration file the account and changes are kept in memory with a
+  warning (the `/etc/pq-tls-server/pq-tls-server.conf` fallback for saves is
+  gone). Management API changes run one at a time; GETs in parallel.
 - `[mgmt] enabled` defaults to true and is honoured.
 - Reloads are serialized; TLS session ticket keys survive reloads (renewed
-  when `client_auth` or the CA file changes and after 12 h).
+  when `client_auth`, the CA file path or its contents change, and after
+  12 h). `PUT /api/config/tls` and `SIGHUP` are ordered against each other.
+  `SIGHUP` warns that `[mgmt]` and `daemonize` changes need a restart.
 - An OCSP response for another certificate is no longer fatal (warned, not
   stapled); an already expired response is not reported as good;
   `pqtls_ocsp_next_update_timestamp_seconds` is +Inf without nextUpdate.
@@ -247,6 +323,13 @@ INSTALL.md → "Upgrading from v2.2.x to v2.3.0".
   holds copied strings.
 - Scripts are executable; demo certificates are valid to 2036; the Windows
   launchers no longer contain the author's path; CI pins actions by SHA.
+- The library modules `epoll_reactor`, `graceful_drain`, `master_worker`,
+  `http_parser`, `conn_pool`, `h2_frame` and `hpack` are no longer linked
+  into `pq-tls-server` (only into the unit tests); `cmake --install` bundles
+  only `liboqs.so*`; CI and the Docker image build from the committed
+  `static_assets.c` (CI checks it with `embed_assets.sh --check`).
+- The dashboard CSP allows no inline script (`script-src 'self'`); the
+  session token is kept in `sessionStorage` instead of `localStorage`.
 
 ### Fixed
 - Large responses truncated when the backend closed; lost responses after a
@@ -294,6 +377,60 @@ INSTALL.md → "Upgrading from v2.2.x to v2.3.0".
   restarting fast-crashing workers (listed here before) are in library
   modules the server does not use; the server's drain is the one in
   `connection_manager.c` (fixed above).
+- Found by the independent review of the fixes above (December 2026):
+  - TLS: `SIGHUP` with an unusable config file (or `[tls]` settings that
+    cannot be loaded) no longer skips the certificate files: they are
+    re-read with the running settings; `groups = DEFAULT` and `-name`
+    entries work with `require_pq`; `pqtls_pq_rejected_total` no longer
+    counts PQ-capable clients without a common group; the TLS handshake with
+    a `tls://` backend is bounded by `connect_timeout` as a whole (it was per
+    read); in daemon mode the default certificate store resolves against the
+    start directory (it resolved against `/`); log level, `require_pq` and
+    the config path are no longer read without the config lock.
+  - Proxy: the idle timeout cut slow but steady readers and backends (in tcp
+    mode the data was truncated silently); a bad request in the same read as
+    a valid head, or pipelined behind valid requests, gets its `400` after
+    the earlier responses instead of an empty reply; an empty line after a
+    request triggered a false `408` while the backend was still answering; a
+    drain-timeout close was logged as a backend `502`; tracking one-byte
+    chunked responses costs a quarter of the CPU it did.
+  - Management API: a value set back after a `SIGHUP` was answered
+    `saved:true` but not saved; `PUT /api/config/tls` could lose to a
+    concurrent `SIGHUP`; `-b` backend lists were written over the file's own
+    list; setup without a config file failed with `500`; values with ` #` or
+    trailing spaces were applied but saved differently, and a changed line
+    lost its inline comment (now `400` and kept); an unknown logging level
+    was ignored (now `400`); `config_writable` reported file writability, not
+    whether the directory allows a save; symlinked `[tls] cert`/`key`
+    (certbot `live/`) were replaced by regular files on apply or rollback
+    (the symlinks are kept now); save errors now carry the loader's reason;
+    anonymous `/api/algorithms` showed the configured groups.
+  - Management server: a closed log stream kept its slot until log lines
+    arrived (8 Logs visits on a quiet server broke the live views); a full
+    connection table evicted requests still arriving; bare-LF requests
+    waited 10 s for a `408`, whitespace before `:` was accepted, `HEAD
+    /health` was `404`; a leftover `localhost_only` line is reported at
+    startup.
+  - Dashboard: undefined CSS variables (upstream health, expiry and log
+    colours, toggles); `/favicon.ico` `404`; the Certificates page offers
+    the server's key types (ML-DSA-65) and disables Apply without a key; the
+    UI warns when settings cannot be saved (`config_writable`, `saved:false`)
+    instead of showing success.
+  - Crypto and benchmarks: the negotiation audit log showed PQ groups in
+    `client_groups` as hex (`0x11ec`) and never recorded clients refused by
+    `--require-pq`; `benchmark` on OpenSSL 3.0–3.4 never timed the PQ groups
+    TLS uses; start-up self-test failures were silent.
+  - Packaging: a pid file that could not be written stopped a foreground
+    server (and the sample config suggested one the systemd unit cannot
+    write); `make` / `make test` no longer linked; the Docker HEALTHCHECK was
+    unhealthy for a mounted config without `[health] port = 9090`; no
+    shipped container deployment could save the dashboard setup; Helm
+    rendered numbers >= 1e6 in scientific notation (crash loop),
+    `serviceAccount.create=false` rendered a ServiceAccount named `default`,
+    and `service.type` also published the management Service; the liboqs
+    install copied the whole library directory tree; no `.gitattributes`
+    (CRLF checkouts broke the scripts and the asset check); the OpenSSL 3.0
+    `-Werror` CI leg did not compile (unused `g_aeads`).
 
 ### Removed
 - `src/tls/oqs_tls_integration.*` (never built; used APIs removed from liboqs).
@@ -302,13 +439,30 @@ INSTALL.md → "Upgrading from v2.2.x to v2.3.0".
 - The `mgmt_token` session cookie, the `PQ_KEY_PASSPHRASE` variable, the
   compile-time `/etc/pq-tls-server` certificate-store restriction, the
   Chart.js download and the Google Fonts links.
+- The CONNECT tunnel of http mode (CONNECT gets `405`); the dashboard's inline
+  event handlers; `pq_registry_load_plugins()`; `/api/algorithms`
+  `policy.min_nist_level` and the unused mapping of `require_pq` onto the
+  registry policy; the Docker image's `CMD`; `xxd` and the asset regeneration
+  in CI and the Dockerfile.
 
 ### Known issues
-- The end-to-end suites other than `e2e.sh` and `packaging.sh` are not run by
-  CI yet; the `/` group tuples and the proxy fixes were tested on OpenSSL 3.6
-  only (the OpenSSL 3.0 + oqs-provider leg was emulated for `e2e.sh` and
-  `packaging.sh`).
-- Open items from the audit are listed in SECURITY-ASSESSMENT.md.
+- The CI workflow that runs every end-to-end suite has not run on GitHub yet.
+  The `/` group tuples need OpenSSL 3.5+; OpenSSL 3.2–3.4 was not built.
+- A container emulation of the CI legs on this tree (Ubuntu 24.04 with
+  OpenSSL 3.0.13 + oqs-provider, Debian 13 with OpenSSL 3.5.10) passed every
+  suite except three checks, so the workflow would not pass yet: `tls.sh` "a
+  renewed certificate is loaded on SIGHUP although the file cannot be used"
+  on OpenSSL 3.0 (the check's own client offers no post-quantum group there
+  and could not connect to the `require_pq` server it tests, so it read no
+  certificate); `packaging.sh` "Makefile: make test and make test-registry
+  pass, the plugin loader tests run (rc=0)" on every leg (a direct `make test
+  test-registry` in the Ubuntu container passed); and once `mgmt-server.sh`
+  "...while the throttled address stays throttled" (Debug, OpenSSL 3.0). The
+  causes were not settled when this was written.
+- A request body slower than 500 bytes/s on average (after
+  `handshake_timeout`) is cut; the rate is not configurable.
+- Open items from the audit and the review are listed in
+  SECURITY-ASSESSMENT.md.
 
 ## [2.2.1] - 2026-06-18
 
