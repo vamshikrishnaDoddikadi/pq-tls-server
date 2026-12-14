@@ -6,10 +6,9 @@ PQ-TLS Server provides cryptographic security for TLS connections using post-qua
 
 **Do not file a public GitHub issue for security vulnerabilities.**
 
-Please report vulnerabilities via one of these channels:
-
-1. **GitHub Private Vulnerability Reporting** — Use the "Report a vulnerability" button on the repository's Security tab
-2. **Email** — vamshikrishna.doddikadi@example.com (replace with your actual email)
+Please report vulnerabilities through **GitHub Private Vulnerability
+Reporting**: use the "Report a vulnerability" button on the repository's
+Security tab. (There is no security e-mail address or PGP key yet.)
 
 You should receive a response within 48 hours. If you don't, follow up.
 
@@ -28,7 +27,7 @@ In-scope:
 - Management dashboard and REST API
 - Build system and CI/CD pipeline
 - Crypto-agility provider registry
-- All supported post-quantum algorithm integrations (ML-KEM, ML-DSA, HQC)
+- All supported post-quantum algorithm integrations (ML-KEM, ML-DSA; HQC only in `bench_runner` with an HQC-enabled liboqs)
 
 Out-of-scope:
 - Third-party dependencies (OpenSSL, liboqs, oqs-provider) — report those to their respective projects
@@ -53,14 +52,11 @@ Please report them immediately.
 
 ## Recognition
 
-We maintain a security hall of fame (HALL_OF_FAME.md) for researchers who responsibly disclose vulnerabilities. You can choose to be credited or remain anonymous.
+Reporters are credited in the CHANGELOG entry of the release that fixes the
+issue, unless they prefer to remain anonymous.
 
-## GPG Key (Optional)
+## Past assessments
 
-For encrypted communication, use the following GPG key (add your actual key here when ready):
-
-```
------BEGIN PGP PUBLIC KEY BLOCK-----
-[YOUR KEY HERE]
------END PGP PUBLIC KEY BLOCK-----
-```
+[SECURITY-ASSESSMENT.md](SECURITY-ASSESSMENT.md) lists the findings of the
+June 2026 and December 2026 audits, how each was fixed and tested, and what
+is still open.
