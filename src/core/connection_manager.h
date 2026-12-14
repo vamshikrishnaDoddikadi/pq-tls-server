@@ -62,7 +62,10 @@ typedef struct {
     void             *oqs_provider;      /* OSSL_PROVIDER* (NULL if not needed/available) */
     void             *default_provider;  /* OSSL_PROVIDER* */
     char              effective_groups[PQ_MAX_GROUPS]; /* groups actually offered (ssl_ctx_lock) */
-    pthread_mutex_t   reload_lock;       /* serializes reloads (build + swap)  */
+    pthread_mutex_t   reload_lock;       /* serializes reloads (build + swap); recursive:
+                                            a SIGHUP holds it from reading the file to
+                                            applying it, the management API from a [tls]
+                                            change to its reload and save */
     unsigned char     ticket_keys[80];   /* session ticket keys kept across reloads */
     int               ticket_keys_set;   /* (all three: reload_lock)          */
     time_t            ticket_keys_born;
@@ -78,6 +81,8 @@ typedef struct {
      * config_lock exclusively, readers take a snapshot under the read lock. */
     const pq_server_config_t *config;
     pthread_rwlock_t  config_lock;
+    unsigned          config_reloads;    /* SIGHUPs that applied the file's [tls]
+                                            (config_lock) */
 
     /* Acceptor threads */
     pthread_t        *workers;
@@ -159,6 +164,9 @@ int pq_conn_manager_reload(pq_conn_manager_t *mgr);
  */
 int pq_conn_manager_reload_config(pq_conn_manager_t *mgr, const pq_server_config_t *fresh,
                                   const char *errors);
+
+/** Copy the [tls] settings (those a reload applies) from @p src to @p dst. */
+void pq_conn_manager_copy_tls_settings(pq_server_config_t *dst, const pq_server_config_t *src);
 
 /**
  * Create and initialize the connection manager.

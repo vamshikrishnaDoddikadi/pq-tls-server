@@ -1270,7 +1270,11 @@ pq_conn_manager_t* pq_conn_manager_create(const pq_server_config_t *cfg) {
     pthread_mutex_init(&mgr->slot_lock, NULL);
     pthread_rwlock_init(&mgr->ssl_ctx_lock, NULL);
     pthread_rwlock_init(&mgr->config_lock, NULL);
-    pthread_mutex_init(&mgr->reload_lock, NULL);
+    pthread_mutexattr_t rl_attr;
+    pthread_mutexattr_init(&rl_attr);
+    pthread_mutexattr_settype(&rl_attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&mgr->reload_lock, &rl_attr);
+    pthread_mutexattr_destroy(&rl_attr);
     pthread_attr_init(&mgr->conn_attr);
     pthread_attr_setdetachstate(&mgr->conn_attr, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&mgr->conn_attr, PQ_CONN_STACK_SIZE);
@@ -1655,7 +1659,7 @@ int pq_conn_manager_reload(pq_conn_manager_t *mgr) {
 }
 
 /* The [tls] settings, which a reload applies. */
-static void copy_tls_settings(pq_server_config_t *dst, const pq_server_config_t *src) {
+void pq_conn_manager_copy_tls_settings(pq_server_config_t *dst, const pq_server_config_t *src) {
     memcpy(dst->cert_file, src->cert_file, sizeof(dst->cert_file));
     memcpy(dst->key_file, src->key_file, sizeof(dst->key_file));
     memcpy(dst->ca_file, src->ca_file, sizeof(dst->ca_file));
@@ -1724,13 +1728,14 @@ int pq_conn_manager_reload_config(pq_conn_manager_t *mgr, const pq_server_config
     if (other)
         LOG_WARN(mgr, "Reload: settings in %s of %s changed; they take effect after a "
                  "restart (a reload applies [tls])", other, path);
-    copy_tls_settings(next, fresh);
+    pq_conn_manager_copy_tls_settings(next, fresh);
     int rc = rebuild_contexts(mgr, next);
     if (rc == 0) {
         /* The policy checks that connections apply themselves (require_pq,
          * handshake_timeout) follow the new context. */
         pq_conn_manager_config_wrlock(mgr);
-        copy_tls_settings((pq_server_config_t *)mgr->config, next);
+        pq_conn_manager_copy_tls_settings((pq_server_config_t *)mgr->config, next);
+        mgr->config_reloads++;
         pq_conn_manager_config_unlock(mgr);
     }
     pthread_mutex_unlock(&mgr->reload_lock);

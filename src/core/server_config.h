@@ -87,6 +87,7 @@ typedef struct {
     /* --- Upstream backends --- */
     pq_upstream_t upstreams[PQ_MAX_UPSTREAMS];
     int           upstream_count;
+    int           backends_from_cli;            /* --backend replaced the file's list */
     int           upstream_timeout_ms;          /* idle timeout while relaying */
     int           upstream_connect_timeout_ms;
     pq_proxy_mode_t proxy_mode;                 /* http (default) or tcp       */
