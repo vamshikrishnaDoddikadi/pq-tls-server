@@ -2,10 +2,12 @@
 # =========================================================================
 # End-to-end checks for the TLS core: handshake deadline, --require-pq
 # accounting, key-share preference, SIGHUP reload of the config file, OCSP
-# edge cases, session resumption across reloads, daemon mode and the CLI.
+# edge cases, session resumption across reloads (and its end when the
+# trusted client CAs change), backend handshake deadline, pid files, daemon
+# mode and the CLI.
 #
 # Usage: tests/e2e/tls.sh [path/to/pq-tls-server]
-# Ports: E2E_PORT (default 25020) .. E2E_PORT+14, E2E_BACKEND_PORT (25060);
+# Ports: E2E_PORT (default 25020) .. E2E_PORT+21, E2E_BACKEND_PORT (25060);
 # all servers bind 127.0.0.1.
 # Requires: openssl CLI, curl, python3. Checks that need a PQ-capable
 # openssl CLI (OpenSSL >= 3.5 or oqs-provider via OPENSSL_MODULES) are
@@ -235,6 +237,27 @@ else
     bad "server for the require_pq test did not start"; cat rpq.log
 fi
 stop "$RPQ"
+
+# A client that offers post-quantum groups, only none of the server's, is
+# refused but not counted as one without post-quantum key exchange.
+P=$((PORT + 18)) HP=$((PORT + 19))
+{ conf "$P" "groups = SecP256r1MLKEM768:X25519
+require_pq = true"; health "$HP"; } >rpq2.conf
+start rpq2; RPQ=$SRV
+if [ "$HAVE_PQ" = 1 ] && wait_port "$P" && grep -q "TLS key exchange groups: SecP256r1MLKEM768 " rpq2.log; then
+    sclient "$P" -groups X25519MLKEM768 >/dev/null
+    sleep 0.3
+    rej=$(metric "$HP" pqtls_pq_rejected_total)
+    check "require_pq: PQ client without a PQ group in common refused, not counted as non-PQ ($rej)" \
+        '[ "$rej" = 0 ] && grep -q "none of the post-quantum groups it offers is enabled here" rpq2.log &&
+         ! grep -q "no post-quantum key exchange offered" rpq2.log'
+    sclient "$P" -groups X25519 >/dev/null
+    sleep 0.3
+    check "require_pq: classical client still counted" '[ "$(metric "$HP" pqtls_pq_rejected_total)" = 1 ]'
+else
+    skip "require_pq with no PQ group in common (needs SecP256r1MLKEM768 in the server, PQ in the openssl CLI)"
+fi
+stop "$RPQ"
 fi
 
 # --- key exchange groups ---------------------------------------------------
@@ -307,6 +330,28 @@ else
     skip "groups = DEFAULT (needs OpenSSL >= 3.5 and a PQ-capable openssl CLI)"
 fi
 
+if [ "$HAVE_PQ" = 1 ] && openssl_ge_35; then
+    gstart gdefpq "groups = DEFAULT
+require_pq = true"
+    check "groups = DEFAULT + require_pq: DEFAULT's PQ group offered, classical refused" \
+        'grep -q "TLS key exchange groups: X25519MLKEM768  (post-quantum required)" gdefpq.log &&
+         [ "$(sgroup $((PORT + 6)) -groups X25519MLKEM768)" = X25519MLKEM768 ] &&
+         [ -z "$(sgroup $((PORT + 6)) -groups X25519)" ]'
+    stop "$SRV"
+    conf $((PORT + 6)) "groups = DEFAULT:-X25519MLKEM768
+require_pq = true" >gdefrm.conf
+    timeout 10 "$BIN" --config gdefrm.conf >gdefrm.log 2>&1
+    check "groups = DEFAULT:-X25519MLKEM768 + require_pq: refused, no PQ group left" \
+        'grep -q "no post-quantum key exchange is available.*contains no post-quantum group" gdefrm.log'
+    gstart gdefrm2 "groups = DEFAULT:-X25519MLKEM768"
+    check "groups = DEFAULT:-X25519MLKEM768: the removal applies, reported as not post-quantum" \
+        'grep -q "POST-QUANTUM KEY EXCHANGE IS NOT AVAILABLE" gdefrm2.log &&
+         [ -z "$(sgroup $((PORT + 6)) -groups X25519MLKEM768)" ] && [ "$(sgroup $((PORT + 6)) -groups X25519)" = X25519 ]'
+    stop "$SRV"
+else
+    skip "DEFAULT and -name entries under require_pq (need OpenSSL >= 3.5 and a PQ-capable openssl CLI)"
+fi
+
 conf $((PORT + 6)) "groups = X25519:P-256
 require_pq = true" >gnopq.conf
 timeout 10 "$BIN" --config gnopq.conf >gnopq.log 2>&1
@@ -361,16 +406,20 @@ stop "$OS"
 echo "== SIGHUP reload"
 P=$((PORT + 10)) HP=$((PORT + 11))
 { conf "$P"; health "$HP"; } >reload.conf
-start reload; RS=$SRV
-# hup N: SIGHUP, then wait until N reloads have finished (applied or refused)
-hup() {
-    kill -HUP "$RS"
+start reload; RS=$SRV; LOG=reload.log
+# hupw PID LOG N: SIGHUP, then wait until N reloads have finished (every
+# reload ends with one of these lines); LOG_FROM = first line of this one
+hupw() {
+    LOG_FROM=$(($(wc -l <"$2") + 1))
+    kill -HUP "$1"
     for _ in $(seq 1 50); do
-        [ "$(grep -c "TLS configuration reloaded\|Reload: cannot use\|TLS reload FAILED" reload.log)" -ge "$1" ] &&
-            return 0
+        [ "$(grep -c "TLS configuration reloaded\|TLS reload FAILED" "$2")" -ge "$3" ] && return 0
         sleep 0.1
     done
 }
+hup() { hupw "$RS" reload.log "$1"; }
+# since PATTERN: PATTERN logged by the last hupw
+since() { tail -n "+$LOG_FROM" "$LOG" | grep -q "$1"; }
 req='GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n'
 if wait_port "$P"; then
     printf '%b' "$req" | timeout 8 openssl s_client -connect "127.0.0.1:$P" -groups X25519 \
@@ -390,11 +439,20 @@ if wait_port "$P"; then
         '[ -z "$(sgroup "$P" -groups X25519)" ] && [ "$(metric "$HP" pqtls_pq_required)" = $required ]'
     check "the reload says what it applied" 'grep -q "TLS configuration reloaded (.*$applied" reload.log'
 
+    # An unusable file (here an invalid value) while the certificate is
+    # renewed: the renewal is still applied, the file's [tls] changes are not.
+    old=$(serial "$P")
+    cp renewed-chain.pem chain.pem && cp renewed.key server.key
     sed -i 's/^\[tls\]/[tls]\nmin_version = 1.1/' reload.conf
     hup 3
     check "invalid value: reported with file:line, running configuration kept" \
         'grep -q "Reload: cannot use" reload.log && grep -q "reload.conf:[0-9]*: invalid value .1.1. for \[tls\] min_version" reload.log &&
          [ -z "$(sgroup "$P" -groups X25519)" ] && [ "$(metric "$HP" pqtls_pq_required)" = $required ]'
+    new=$(serial "$P")
+    check "a renewed certificate is loaded on SIGHUP although the file cannot be used" \
+        '[ -n "$new" ] && [ "$new" != "$old" ] && [ "$new" = "$(openssl x509 -in renewed.pem -noout -serial | cut -d= -f2)" ] &&
+         since "\[tls\] changes in .*reload.conf not applied; re-reading the certificate"'
+    cp leaf-chain.pem chain.pem && cp leaf.key server.key
     if [ "$HAVE_PQ" = 1 ] && [ "$SERVER_PQ" = 1 ]; then
         check "PQ client still served" '[ "$(sgroup "$P" -groups X25519MLKEM768)" = X25519MLKEM768 ]'
     else
@@ -406,10 +464,121 @@ if wait_port "$P"; then
     check "'$tighten' removed again: classical client served" '[ "$(sgroup "$P" -groups X25519)" = X25519 ]'
     check "a changed [listen] port is reported as needing a restart" \
         'grep -q "settings in \[listen\] .* changed; they take effect after a restart" reload.log'
+
+    # A file that parses but whose [tls] settings cannot be built (a key that
+    # does not match the certificate): nothing of it applies, not even
+    # require_pq / the groups the connections check themselves.
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out other.key 2>/dev/null
+    sed -i -e "s/^port = $((P + 50))/port = $P/" -e "s/^\[tls\]/[tls]\n$tighten/" \
+        -e "s|^key = .*|key = $WORK/other.key|" reload.conf
+    hup 5
+    out=$(printf '%b' "$req" | timeout 8 openssl s_client -connect "127.0.0.1:$P" -groups X25519 -ign_eof 2>&1)
+    check "'$tighten' with an unusable key + SIGHUP: refused as a whole, classical client still served" \
+        'since "the \[tls\] settings of .*reload.conf cannot be used" && since "TLS configuration reloaded" &&
+         grep -q "200 OK" <<<"$out" && [ "$(metric "$HP" pqtls_pq_required)" = 0 ]'
+    sed -i -e "/^$tighten\$/d" -e "s|^key = .*|key = $WORK/server.key|" reload.conf
+
+    # [mgmt] and [server] daemonize are read at startup only: say so.
+    echo "enabled = false" >>reload.conf
+    hup 6
+    check "a changed [mgmt] setting is reported as needing a restart" \
+        'since "settings in \[mgmt\] .* changed; they take effect after a restart"'
+    sed -i -e '/^enabled = false$/d' -e 's/^\[server\]/[server]\ndaemonize = true/' reload.conf
+    hup 7
+    check "a changed [server] daemonize is reported as needing a restart" \
+        'since "settings in \[server\] .* changed; they take effect after a restart"'
 else
     bad "server for the reload test did not start"; cat reload.log
 fi
 stop "$RS"
+
+# --- client certificates: no resumption past a policy change ----------------
+echo "== client certificates and session resumption"
+# Client CAs A and B; alice has a certificate from A.
+for c in A B; do
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=client CA $c" \
+        -keyout "client$c.key" -out "client$c.pem" -addext basicConstraints=critical,CA:TRUE \
+        -addext keyUsage=critical,keyCertSign,digitalSignature 2>/dev/null
+done
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=alice" \
+    -keyout alice.key -out alice.csr 2>/dev/null
+printf "extendedKeyUsage=clientAuth\n" >alice.ext
+openssl x509 -req -in alice.csr -CA clientA.pem -CAkey clientA.key -CAcreateserial -days 2 \
+    -out alice.pem -extfile alice.ext 2>/dev/null
+cp clientA.pem clients.pem
+P=$((PORT + 15))
+conf "$P" "ca = $WORK/clients.pem
+client_auth = false" >mtls.conf
+start mtls; MS=$SRV; LOG=mtls.log
+# mreq OUT ARGS...: one request; s_client output in OUT
+mreq() {
+    local out=$1; shift
+    printf '%b' "$req" | timeout 8 openssl s_client -connect "127.0.0.1:$P" -servername localhost \
+        -CAfile ca.pem -ign_eof "$@" >"$out" 2>&1
+}
+resumed() { grep -q "^Reused, TLSv1.3" "$1" && grep -q "200 OK" "$1"; }
+if wait_port "$P"; then
+    mreq anon.out -sess_out anon.sess
+    sed -i 's/^client_auth = false/client_auth = true/' mtls.conf
+    hupw "$MS" mtls.log 1
+    mreq anon2.out -sess_in anon.sess
+    check "client_auth turned on + SIGHUP: a session from before is not resumed" \
+        'grep -q "200 OK" anon.out && ! grep -q "^Reused" anon2.out && ! grep -q "200 OK" anon2.out'
+
+    mreq alice.out -cert alice.pem -key alice.key -sess_out alice.sess
+    hupw "$MS" mtls.log 2
+    mreq alice2.out -sess_in alice.sess
+    check "client certificate session resumed across a reload that changes nothing" \
+        'grep -q "200 OK" alice.out && resumed alice2.out'
+
+    cp clientB.pem clients.pem          # CA A no longer trusted, same path
+    hupw "$MS" mtls.log 3
+    mreq alice3.out -sess_in alice.sess
+    mreq alice4.out -cert alice.pem -key alice.key
+    check "CA file contents replaced + SIGHUP: alice's session is not resumed, nor her new handshake" \
+        '! grep -q "^Reused" alice3.out && ! grep -q "200 OK" alice3.out && ! grep -q "200 OK" alice4.out'
+else
+    bad "server with client_auth did not start"; cat mtls.log
+fi
+stop "$MS"
+
+# --- backend TLS handshake deadline -----------------------------------------
+echo "== backend TLS handshake deadline"
+cat >trickle_backend.py <<'PY'
+# trickle_backend.py PORT: accept, read the ClientHello, then announce a
+# 16 KiB handshake record and send it one byte every 0.3 s.
+import socket, sys, threading, time
+def serve(c):
+    try:
+        c.recv(4096)
+        c.sendall(bytes([0x16, 0x03, 0x03, 0x40, 0x00]))
+        for _ in range(200):
+            time.sleep(0.3); c.sendall(b"\x02")
+    except OSError:
+        pass
+    c.close()
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(8)
+while True:
+    threading.Thread(target=serve, args=(s.accept()[0],), daemon=True).start()
+PY
+python3 trickle_backend.py $((PORT + 16)) &
+PIDS+=($!)
+P=$((PORT + 17))
+conf "$P" >btls.conf
+sed -i -e "s|^backend = .*|backend = tls://127.0.0.1:$((PORT + 16))|" \
+    -e 's/^timeout = 5000/timeout = 5000\nconnect_timeout = 1000\ntls_verify = false/' btls.conf
+start btls; BS=$SRV
+if wait_port "$P" && wait_port $((PORT + 16)); then
+    t0=$(date +%s%N)
+    code=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 8 "https://127.0.0.1:$P/")
+    ms=$((($(date +%s%N) - t0) / 1000000))
+    check "trickling tls:// backend: 502 at connect_timeout 1 s (HTTP $code after ${ms} ms)" \
+        '[ "$code" = 502 ] && [ "$ms" -lt 4000 ] && wait_log btls.log "TLS handshake not completed within 1000 ms"'
+else
+    bad "server with a tls:// backend did not start"; cat btls.log
+fi
+stop "$BS"
 
 # --- command line -----------------------------------------------------------
 echo "== command line"
@@ -467,6 +636,17 @@ kill "$dpid" 2>/dev/null
 for _ in $(seq 1 50); do [ -e daemon.pid ] || break; sleep 0.1; done
 check "pid file removed when the daemon stops" '[ ! -e daemon.pid ] && [ -z "$(port_pid "$P")" ]'
 
+# In the foreground (systemd Type=simple) a pid file that cannot be written
+# only warns, as before pid files were written outside daemon mode.
+P=$((PORT + 20))
+conf "$P" "" "[server]
+pid_file = $WORK/no-such-dir/pq.pid" >pidfg.conf
+start pidfg; PF=$SRV
+check "foreground with an unwritable pid_file: starts, with a warning" \
+    'wait_port "$P" && grep -q "Cannot open pid file .*no-such-dir/pq.pid" pidfg.log &&
+     grep -q "Continuing without a pid file" pidfg.log'
+stop "$PF"
+
 # --- configuration file ----------------------------------------------------
 echo "== configuration file"
 # cfgfail NAME TEXT: the server must refuse TEXT (appended to a valid config)
@@ -477,6 +657,10 @@ cfgfail dash '[tls]\nrequire-pq = true\n'
 check "mistyped key require-pq refused with file:line" '[ $? != 0 ] && grep -q "dash.conf:[0-9]*: unknown key .require-pq. in \[tls\]" dash.log'
 cfgfail acl '[acl]\nmode = blocklist\nentry = 10.0.0.0/33\n'
 check "malformed [acl] entry refused with file:line" '[ $? != 0 ] && grep -q "acl.conf:[0-9]*: invalid value .10.0.0.0/33. for \[acl\] entry" acl.log'
+{ echo "require_pq = true"; conf $((PORT + 14)); } >nosec.conf
+timeout 10 "$BIN" -f nosec.conf >nosec.log 2>&1
+check "key before the first [section] refused with file:line" \
+    '[ $? != 0 ] && grep -q "nosec.conf:1: key .require_pq. outside any \[section\]" nosec.log'
 
 cat >unix_backend.py <<'PY'
 import socketserver, sys

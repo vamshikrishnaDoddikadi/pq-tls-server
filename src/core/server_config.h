@@ -20,6 +20,7 @@
 #define PQ_MAX_ACL        256
 #define PQ_MAX_TRUSTED_PROXIES 64
 #define PQ_MAX_MGMT_ALLOW      32
+#define PQ_MAX_MGMT_ORIGIN     8
 
 /* Default TLS key exchange groups: the hybrid post-quantum groups (IETF
  * draft-ietf-tls-ecdhe-mlkem) in their own preference tuple, then classical
@@ -133,6 +134,9 @@ typedef struct {
     char      mgmt_bind[64];                 /* Management listen address (127.0.0.1) */
     char      mgmt_allow[PQ_MAX_MGMT_ALLOW][64]; /* Clients allowed on the mgmt port */
     int       mgmt_allow_count;              /* 0 = any client                    */
+    char      mgmt_origin[PQ_MAX_MGMT_ORIGIN][128]; /* [mgmt] origin: further Origins
+                                                       allowed for login and setup */
+    int       mgmt_origin_count;
 
     /* --- Misc --- */
     int       verbose;
@@ -189,7 +193,8 @@ int pq_server_config_validate(const pq_server_config_t *cfg);
 /**
  * Make every relative file path (certificates, keys, OCSP, log, pid, config
  * file, certificate store, unix: backends) absolute by prefixing @p base,
- * so they keep working after daemon mode's chdir("/") and on reload.
+ * so they keep working after daemon mode's chdir("/") and on reload. An
+ * unset certificate store becomes @p base/certs (the API's default).
  *
  * @return 0 on success, -1 if a path would become too long.
  */

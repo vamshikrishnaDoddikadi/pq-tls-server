@@ -34,6 +34,8 @@
 #include <openssl/err.h>
 #include <openssl/crypto.h>
 #include <openssl/provider.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
 
 #include <stdio.h>
 #include <stdarg.h>
@@ -99,7 +101,7 @@ static void log_timestamp(char *ts, size_t len) {
 static void mgr_log_msg(pq_conn_manager_t *mgr, int lvl, int always, const char *msg) {
     if (lvl < 0) lvl = 0;
     if (lvl > 3) lvl = 3;
-    if (!always && lvl < mgr->config->log_level) return;
+    if (!always && lvl < atomic_load_explicit(&mgr->log_level, memory_order_relaxed)) return;
 
     char ts[40];
     log_timestamp(ts, sizeof(ts));
@@ -123,7 +125,7 @@ static void mgr_log_msg(pq_conn_manager_t *mgr, int lvl, int always, const char 
 
 __attribute__((format(printf, 3, 4)))
 static void mgr_log(pq_conn_manager_t *mgr, int lvl, const char *fmt, ...) {
-    if (lvl < mgr->config->log_level) return;
+    if (lvl < atomic_load_explicit(&mgr->log_level, memory_order_relaxed)) return;
 
     char msg[1024];
     va_list ap;
@@ -174,7 +176,12 @@ void pq_server_log(int lvl, const char *fmt, ...) {
 
 void pq_conn_manager_config_rdlock(pq_conn_manager_t *mgr) { pthread_rwlock_rdlock(&mgr->config_lock); }
 void pq_conn_manager_config_wrlock(pq_conn_manager_t *mgr) { pthread_rwlock_wrlock(&mgr->config_lock); }
-void pq_conn_manager_config_unlock(pq_conn_manager_t *mgr) { pthread_rwlock_unlock(&mgr->config_lock); }
+void pq_conn_manager_config_unlock(pq_conn_manager_t *mgr) {
+    /* The logger reads its level without the lock: refresh its copy while
+     * the lock still keeps writers out. */
+    atomic_store_explicit(&mgr->log_level, mgr->config->log_level, memory_order_relaxed);
+    pthread_rwlock_unlock(&mgr->config_lock);
+}
 
 /* ======================================================================== */
 /* Providers                                                                */
@@ -459,6 +466,7 @@ static SSL_CTX *build_ssl_ctx(pq_conn_manager_t *mgr, const pq_server_config_t *
 
     snprintf(effective, eff_len, "%s", groups);
     atomic_store(&mgr->pq_available, have_pq);
+    atomic_store(&mgr->pq_required, cfg->require_pq != 0);
     atomic_store(&mgr->ocsp_next_update, (long)pq_ocsp_staple_next_update(ctx));
     ERR_clear_error();
     return ctx;
@@ -542,12 +550,38 @@ fail:
  * authentication it was established with) and after PQ_TICKET_KEY_MAX_AGE. */
 #define PQ_TICKET_KEY_MAX_AGE (12 * 3600)
 
+/* The client certificate policy a context is built with: client_auth and
+ * the trusted CA file, by path and by a SHA-256 of its contents (revoking
+ * a client CA means editing that file in place). Taken before the context
+ * is built, so a file replaced in between renews the keys at the next
+ * reload; an unreadable file never matches. */
+static void ticket_auth_of(const pq_server_config_t *cfg, char *out, size_t len) {
+    if (!cfg->require_client_auth) { snprintf(out, len, "0"); return; }
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned int mdlen = 0;
+    FILE *fp = fopen(cfg->ca_file, "rb");
+    EVP_MD_CTX *c = EVP_MD_CTX_new();
+    int ok = fp && c && EVP_DigestInit_ex(c, EVP_sha256(), NULL) == 1;
+    unsigned char buf[4096];
+    size_t n;
+    while (ok && (n = fread(buf, 1, sizeof(buf), fp)) > 0) ok = EVP_DigestUpdate(c, buf, n) == 1;
+    ok = ok && !ferror(fp) && EVP_DigestFinal_ex(c, md, &mdlen) == 1;
+    if (!ok) {
+        mdlen = 32;
+        if (RAND_bytes(md, (int)mdlen) != 1) memset(md, 0, mdlen);
+    }
+    EVP_MD_CTX_free(c);
+    if (fp) fclose(fp);
+    ERR_clear_error();
+    char hex[2 * EVP_MAX_MD_SIZE + 1];
+    for (unsigned int i = 0; i < mdlen; i++) snprintf(hex + 2 * i, 3, "%02x", md[i]);
+    hex[2 * mdlen] = '\0';
+    snprintf(out, len, "1:%s:%s", hex, cfg->ca_file);
+}
+
 static void keep_ticket_keys(pq_conn_manager_t *mgr, SSL_CTX *ctx,
-                             const pq_server_config_t *cfg) {
+                             const pq_server_config_t *cfg, const char *auth) {
     if (cfg->session_cache_size <= 0) return;           /* tickets disabled */
-    char auth[sizeof(mgr->ticket_auth)];
-    snprintf(auth, sizeof(auth), "%d:%s", cfg->require_client_auth,
-             cfg->require_client_auth ? cfg->ca_file : "");
     time_t now = time(NULL);
     if (mgr->ticket_keys_set && strcmp(auth, mgr->ticket_auth) == 0 &&
         now - mgr->ticket_keys_born < PQ_TICKET_KEY_MAX_AGE &&
@@ -918,6 +952,18 @@ static int no_shared_group(unsigned long err) {
         ;
 }
 
+/* 1 if the client's supported_groups (kept after a failed ClientHello)
+ * name a post-quantum group known here. */
+static int client_offers_pq(SSL *ssl) {
+    int ids[256];
+    int n = (int)SSL_get1_groups(ssl, NULL);
+    if (n <= 0 || n > (int)(sizeof(ids) / sizeof(ids[0])) || SSL_get1_groups(ssl, ids) != n)
+        return 0;
+    for (int i = 0; i < n; i++)
+        if (pq_tls_group_is_pq(SSL_group_to_name(ssl, ids[i]))) return 1;
+    return 0;
+}
+
 static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
                               const struct sockaddr_storage *peer, int slot) {
     pq_connection_t conn;
@@ -981,9 +1027,16 @@ static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
         else if (err) ERR_error_string_n(err, err_buf, sizeof(err_buf));
         ERR_clear_error();
         atomic_fetch_add(&mgr->total_handshake_failures, 1);
+        /* A client that offers post-quantum groups, just none of ours, is
+         * not counted as one without post-quantum key exchange. */
+        const int pq_client = require_pq && hs == 0 && no_shared_group(err) &&
+                              client_offers_pq(ssl);
+        if (pq_client)
+            snprintf(err_buf, sizeof(err_buf), "none of the post-quantum groups it offers is "
+                     "enabled here (--require-pq)");
         /* Under --require-pq only PQ groups are offered, so a classical-only
          * client fails here rather than in the policy check below. */
-        if (require_pq && hs == 0 && no_shared_group(err)) {
+        if (require_pq && hs == 0 && no_shared_group(err) && !pq_client) {
             atomic_fetch_add(&mgr->rejected_non_pq, 1);
             LOG_WARN(mgr, "Rejected %s:%u: no post-quantum key exchange offered (--require-pq)",
                      conn.client_addr, conn.client_port);
@@ -1061,10 +1114,10 @@ static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
         pthread_rwlock_unlock(&mgr->ssl_ctx_lock);
 
         char err[256] = "backend TLS is not initialized";
-        set_io_timeout(conn.backend_fd, connect_timeout);   /* bounds the handshake */
+        set_io_timeout(conn.backend_fd, connect_timeout);
         if (bctx) {
             backend_ssl = pq_proxy_backend_tls(bctx, conn.backend_fd, up.host, up.sni,
-                                               http_mode, err, sizeof(err));
+                                               http_mode, connect_timeout, err, sizeof(err));
             SSL_CTX_free(bctx);                 /* the SSL holds its own reference */
         }
         if (!backend_ssl) {
@@ -1265,6 +1318,7 @@ pq_conn_manager_t* pq_conn_manager_create(const pq_server_config_t *cfg) {
     mgr->config = cfg;
     mgr->listen_fd = -1;
     mgr->json_logging = cfg->json_logging;
+    atomic_store(&mgr->log_level, cfg->log_level);
     mgr->start_time = time(NULL);
     pthread_mutex_init(&mgr->log_mutex, NULL);
     pthread_mutex_init(&mgr->slot_lock, NULL);
@@ -1319,9 +1373,11 @@ pq_conn_manager_t* pq_conn_manager_create(const pq_server_config_t *cfg) {
 
     if (load_providers(mgr) != 0) goto fail;
 
+    char auth[sizeof(mgr->ticket_auth)];
+    ticket_auth_of(cfg, auth, sizeof(auth));
     mgr->ssl_ctx = build_ssl_ctx(mgr, cfg, mgr->effective_groups, sizeof(mgr->effective_groups));
     if (!mgr->ssl_ctx) goto fail;
-    keep_ticket_keys(mgr, mgr->ssl_ctx, cfg);
+    keep_ticket_keys(mgr, mgr->ssl_ctx, cfg, auth);
     mgr->backend_ctx = build_backend_ctx(mgr, cfg);
     if (!mgr->backend_ctx) goto fail;
     LOG_INFO(mgr, "TLS key exchange groups: %s%s", mgr->effective_groups,
@@ -1585,7 +1641,7 @@ int pq_conn_manager_metrics_json(pq_conn_manager_t *mgr, char *buf, size_t len) 
         atomic_load(&mgr->classical_negotiations),
         atomic_load(&mgr->rejected_non_pq),
         atomic_load(&mgr->pq_available) ? "true" : "false",
-        mgr->config->require_pq ? "true" : "false",
+        atomic_load(&mgr->pq_required) ? "true" : "false",
         groups,
         pq_conn_manager_ocsp_stapling(mgr) ? "true" : "false",
         ocsp_next > 0 ? ocsp_next : 0L,
@@ -1601,19 +1657,22 @@ int pq_conn_manager_metrics_json(pq_conn_manager_t *mgr, char *buf, size_t len) 
 
 /* Build both contexts from @p cfg and swap them in. Caller holds
  * reload_lock, so reloads are applied in order and a context built from an
- * older configuration can never replace a newer one. */
-static int rebuild_contexts(pq_conn_manager_t *mgr, const pq_server_config_t *cfg) {
-    char groups[PQ_MAX_GROUPS];
+ * older configuration can never replace a newer one. A failure is logged
+ * only if @p log_failure is set. */
+static int rebuild_contexts(pq_conn_manager_t *mgr, const pq_server_config_t *cfg,
+                            int log_failure) {
+    char groups[PQ_MAX_GROUPS], auth[sizeof(mgr->ticket_auth)];
+    ticket_auth_of(cfg, auth, sizeof(auth));
     /* Backend context first: build_ssl_ctx publishes PQ/OCSP state on
      * success, which must only happen if the reload goes through. */
     SSL_CTX *new_backend_ctx = build_backend_ctx(mgr, cfg);
     SSL_CTX *new_ctx = new_backend_ctx ? build_ssl_ctx(mgr, cfg, groups, sizeof(groups)) : NULL;
     if (!new_ctx) {
         SSL_CTX_free(new_backend_ctx);
-        LOG_ERROR(mgr, "TLS reload FAILED — keeping the previous configuration");
+        if (log_failure) LOG_ERROR(mgr, "TLS reload FAILED — keeping the previous configuration");
         return -1;
     }
-    keep_ticket_keys(mgr, new_ctx, cfg);
+    keep_ticket_keys(mgr, new_ctx, cfg, auth);
 
     pthread_rwlock_wrlock(&mgr->ssl_ctx_lock);
     SSL_CTX *old_ctx = mgr->ssl_ctx;
@@ -1648,7 +1707,7 @@ int pq_conn_manager_reload(pq_conn_manager_t *mgr) {
     pq_conn_manager_config_rdlock(mgr);
     memcpy(snap, mgr->config, sizeof(*snap));
     pq_conn_manager_config_unlock(mgr);
-    int rc = rebuild_contexts(mgr, snap);
+    int rc = rebuild_contexts(mgr, snap, 1);
     pthread_mutex_unlock(&mgr->reload_lock);
     free(snap);
     return rc;
@@ -1685,7 +1744,7 @@ static const char *restart_only_change(const pq_server_config_t *a, const pq_ser
             x->use_tls != y->use_tls || strcmp(x->sni, y->sni)) return "[upstream]";
     }
     if (DIFF(worker_threads) || DIFF(max_connections) || DIFF(drain_timeout_ms) ||
-        DIFF_STR(pid_file)) return "[server]";
+        DIFF(daemonize) || DIFF_STR(pid_file)) return "[server]";
     if (DIFF_STR(log_file) || DIFF(log_level) || DIFF(access_log) || DIFF(json_logging))
         return "[logging]";
     if (DIFF(health_port)) return "[health]";
@@ -1693,6 +1752,14 @@ static const char *restart_only_change(const pq_server_config_t *a, const pq_ser
     if (DIFF(acl_mode) || DIFF(acl_count)) return "[acl]";
     for (int i = 0; i < a->acl_count && i < PQ_MAX_ACL; i++)
         if (DIFF_STR(acl_entries[i])) return "[acl]";
+    if (DIFF(mgmt_enabled) || DIFF_STR(mgmt_bind) || DIFF_STR(mgmt_admin_user) ||
+        DIFF_STR(mgmt_admin_pass_hash) || DIFF_STR(mgmt_totp_secret) ||
+        DIFF_STR(cert_store_path) || DIFF(mgmt_allow_count) || DIFF(mgmt_origin_count))
+        return "[mgmt]";
+    for (int i = 0; i < a->mgmt_allow_count && i < PQ_MAX_MGMT_ALLOW; i++)
+        if (DIFF_STR(mgmt_allow[i])) return "[mgmt]";
+    for (int i = 0; i < a->mgmt_origin_count && i < PQ_MAX_MGMT_ORIGIN; i++)
+        if (DIFF_STR(mgmt_origin[i])) return "[mgmt]";
     return NULL;
 #undef DIFF_STR
 #undef DIFF
@@ -1701,7 +1768,15 @@ static const char *restart_only_change(const pq_server_config_t *a, const pq_ser
 int pq_conn_manager_reload_config(pq_conn_manager_t *mgr, const pq_server_config_t *fresh,
                                   const char *errors) {
     if (!mgr) return -1;
-    const char *path = mgr->config->config_file_path;   /* constant after startup */
+    pq_server_config_t *next = malloc(sizeof(*next));
+    if (!next) return -1;
+
+    pthread_mutex_lock(&mgr->reload_lock);
+    pq_conn_manager_config_rdlock(mgr);
+    memcpy(next, mgr->config, sizeof(*next));
+    pq_conn_manager_config_unlock(mgr);
+    const char *path = next->config_file_path;
+    int rc = -1;
     if (!fresh) {
         LOG_ERROR(mgr, "Reload: cannot use %s — keeping the running configuration", path);
         for (const char *p = errors; p && *p; ) {
@@ -1710,22 +1785,28 @@ int pq_conn_manager_reload_config(pq_conn_manager_t *mgr, const pq_server_config
             if (len > 0) LOG_ERROR(mgr, "  %.*s", len, p);
             p = e ? e + 1 : NULL;
         }
-        return -1;
+    } else {
+        LOG_INFO(mgr, "Reloading TLS configuration from %s...", path);
+        const char *other = restart_only_change(next, fresh);
+        if (other)
+            LOG_WARN(mgr, "Reload: settings in %s of %s changed; they take effect after a "
+                     "restart (a reload applies [tls])", other, path);
+        copy_tls_settings(next, fresh);
+        rc = rebuild_contexts(mgr, next, 0);
+        if (rc != 0) {
+            LOG_ERROR(mgr, "Reload: the [tls] settings of %s cannot be used", path);
+            pq_conn_manager_config_rdlock(mgr);
+            memcpy(next, mgr->config, sizeof(*next));
+            pq_conn_manager_config_unlock(mgr);
+        }
     }
-    pq_server_config_t *next = malloc(sizeof(*next));
-    if (!next) return -1;
-
-    pthread_mutex_lock(&mgr->reload_lock);
-    LOG_INFO(mgr, "Reloading TLS configuration from %s...", path);
-    pq_conn_manager_config_rdlock(mgr);
-    memcpy(next, mgr->config, sizeof(*next));
-    pq_conn_manager_config_unlock(mgr);
-    const char *other = restart_only_change(next, fresh);
-    if (other)
-        LOG_WARN(mgr, "Reload: settings in %s of %s changed; they take effect after a "
-                 "restart (a reload applies [tls])", other, path);
-    copy_tls_settings(next, fresh);
-    int rc = rebuild_contexts(mgr, next);
+    if (rc != 0) {
+        /* Still re-read the certificate, key, CA and OCSP files: a renewed
+         * certificate must not wait for a fix to an unrelated mistake. */
+        LOG_WARN(mgr, "Reload: [tls] changes in %s not applied; re-reading the certificate, "
+                 "key, CA and OCSP files with the running settings", path);
+        rebuild_contexts(mgr, next, 1);
+    }
     if (rc == 0) {
         /* The policy checks that connections apply themselves (require_pq,
          * handshake_timeout) follow the new context. */

@@ -55,6 +55,9 @@ static pq_conn_manager_t *g_manager = NULL;
 static int    g_argc;
 static char **g_argv;
 static char   g_cwd[PATH_MAX];
+/* The configuration file as loaded at startup (absolute in daemon mode);
+ * a copy, since the live configuration is changed by other threads. */
+static char   g_config_path[PQ_MAX_PATH];
 
 /* Defaults, then the configuration file (if any), then the command-line
  * overrides; validated. Returns 0, pq_server_config_parse_args()'s codes
@@ -76,7 +79,7 @@ static int load_config(pq_server_config_t *cfg, const char *path) {
 /* SIGHUP: read the configuration file again and apply its [tls] settings
  * (certificates are re-read in any case). */
 static void reload_config(pq_conn_manager_t *mgr) {
-    const char *path = mgr->config->config_file_path;
+    const char *path = g_config_path;
     if (!path[0]) {
         pq_conn_manager_reload(mgr);
         return;
@@ -232,7 +235,8 @@ static void print_help(const char *prog) {
     printf("  -P, --pid-file FILE  Write the process id to FILE (for kill -HUP $(cat FILE))\n");
     printf("  -H, --health-port N  Dashboard/metrics HTTP port (0 = off)\n");
     printf("      --mgmt-bind ADDR Address of the dashboard/metrics port (default 127.0.0.1)\n");
-    printf("  -R, --rate-limit N   Max connections per second per IP\n");
+    printf("  -R, --rate-limit N   Max new connections per second per IPv4 address or\n");
+    printf("                       IPv6 /64\n");
     printf("  -S, --session-cache  TLS session cache size (default: 20000)\n");
     printf("  -V, --version        Show the version and exit\n");
     printf("  -h, --help           Show this help\n");
@@ -638,6 +642,7 @@ int main(int argc, char **argv) {
         if (ret == -1) fprintf(stderr, "Try '%s --help' for usage.\n", argv[0]);
         return 1;
     }
+    snprintf(g_config_path, sizeof(g_config_path), "%s", config.config_file_path);
 
     /* Print banner (before daemonizing) */
     if (!config.daemonize) {
@@ -663,15 +668,18 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Pid file once the certificates are loaded and the port is bound */
+    /* Pid file once the certificates are loaded and the port is bound. Only
+     * a daemon's explicit one is required: in the foreground (systemd
+     * Type=simple) nothing needs it, and older versions ignored it there. */
     const char *pid_file = config.pid_file[0] ? config.pid_file
                          : config.daemonize ? DEFAULT_DAEMON_PID_FILE : NULL;
     if (pid_file && write_pid_file(pid_file) != 0) {
-        if (config.pid_file[0]) {               /* asked for explicitly: fatal */
+        if (config.daemonize && config.pid_file[0]) {
             pq_conn_manager_destroy(g_manager);
             return 1;
         }
-        fprintf(stderr, "Continuing without a pid file (set one with --pid-file)\n");
+        fprintf(stderr, "Continuing without a pid file%s\n",
+                config.daemonize ? " (set one with --pid-file)" : "");
     }
     g_manager->on_ready = daemon_ready;
 

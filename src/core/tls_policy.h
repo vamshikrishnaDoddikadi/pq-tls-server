@@ -26,7 +26,8 @@ int pq_tls_group_is_pq(const char *group_name);
 
 /**
  * Return 1 if the group list contains at least one PQ group. On OpenSSL
- * >= 3.5 the keyword DEFAULT counts as PQ when X25519MLKEM768 is available.
+ * >= 3.5 the keyword DEFAULT counts as PQ when X25519MLKEM768 is available;
+ * groups removed with a "-name" entry do not count.
  */
 int pq_tls_groups_have_pq(const char *groups);
 
@@ -46,7 +47,11 @@ typedef struct {
  *    which OpenSSL >= 3.5 would otherwise skip without a word).
  *  - Aliases of a group already in the list (e.g. "P-256" after
  *    "prime256v1") are dropped.
- *  - With @p pq_only set, classical groups are dropped as well.
+ *  - With @p pq_only set, classical groups are dropped as well, and DEFAULT
+ *    stands for its PQ group (X25519MLKEM768 on OpenSSL >= 3.5).
+ *  - "-name" entries (OpenSSL >= 3.5) remove the named group and are not
+ *    counted; they are kept in @p out only after DEFAULT (without
+ *    @p pq_only), whose members only OpenSSL knows.
  *
  * OpenSSL >= 3.5 tuple syntax ("a:b/c:d") and "?"/"*" prefixes are
  * accepted. A list that is valid as-is is kept verbatim when @p pq_only is

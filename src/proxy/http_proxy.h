@@ -54,8 +54,9 @@ typedef struct {
 } pq_proxy_info_t;
 
 /**
- * TLS handshake with a backend over the connected, blocking socket @p fd
- * (its SO_RCVTIMEO / SO_SNDTIMEO bound the handshake). The certificate is
+ * TLS handshake with a backend over the connected, blocking socket @p fd,
+ * completed within @p timeout_ms in all (a backend trickling its answer
+ * cannot extend it; the socket is blocking again afterwards). The certificate is
  * checked against @p sni if set, else @p host (as an IP SAN for IP
  * literals, which are not sent as SNI); whether a failed check aborts the
  * handshake depends on the verify mode of @p ctx.
@@ -65,7 +66,7 @@ typedef struct {
  * @return the connected SSL, or NULL
  */
 SSL *pq_proxy_backend_tls(SSL_CTX *ctx, int fd, const char *host, const char *sni,
-                          int alpn_http1, char *err, size_t err_len);
+                          int alpn_http1, int timeout_ms, char *err, size_t err_len);
 
 /**
  * Relay between a TLS frontend and a backend until both sides finished, the

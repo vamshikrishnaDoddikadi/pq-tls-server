@@ -66,8 +66,9 @@ typedef struct {
     unsigned char     ticket_keys[80];   /* session ticket keys kept across reloads */
     int               ticket_keys_set;   /* (all three: reload_lock)          */
     time_t            ticket_keys_born;
-    char              ticket_auth[PQ_MAX_PATH + 8]; /* client-auth policy they belong to */
+    char              ticket_auth[PQ_MAX_PATH + 2 * EVP_MAX_MD_SIZE + 8]; /* their client-auth policy */
     atomic_int        pq_available;      /* effective groups include a PQ group */
+    atomic_int        pq_required;       /* require_pq of the context in use */
     atomic_long       ocsp_next_update;  /* stapled response: 0 none, -1 no nextUpdate,
                                             else its nextUpdate as a Unix time */
 
@@ -131,6 +132,8 @@ typedef struct {
     /* Logging */
     FILE             *log_fp;
     pthread_mutex_t   log_mutex;
+    atomic_int        log_level;              /* config->log_level, refreshed on
+                                                 every config unlock */
     int               json_logging;           /* structured JSON logs */
 
     /* Crypto-agility registry */
@@ -150,10 +153,12 @@ int pq_conn_manager_reload(pq_conn_manager_t *mgr);
 /**
  * SIGHUP: apply the [tls] settings of @p fresh (the configuration file read
  * again, with the command-line overrides applied and validated) and rebuild
- * the TLS context. On failure nothing changes. Changed settings outside
- * [tls] are reported as needing a restart. If @p fresh is NULL, re-reading
- * the file failed: @p errors (may be NULL; one message per line) is logged
- * and the running configuration stays active.
+ * the TLS context. Changed settings outside [tls] are reported as needing a
+ * restart. If @p fresh is NULL (re-reading the file failed; @p errors, may
+ * be NULL, one message per line, is logged) or its [tls] settings cannot be
+ * built, the running settings stay and the context is rebuilt from them,
+ * which still re-reads the certificate, key, CA and OCSP files.
+ * @return 0 if the file's settings were applied, -1 otherwise.
  *
  * Must NOT be called while holding the config lock.
  */
