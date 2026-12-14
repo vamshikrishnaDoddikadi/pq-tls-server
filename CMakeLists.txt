@@ -244,6 +244,8 @@ add_executable(pq-tls-tests
     tests/test_server_config.c
     tests/test_ocsp_staple.c
     tests/test_mgmt_auth.c        # #includes src/mgmt/mgmt_auth.c and json_helpers.c
+    tests/test_config_writer.c
+    tests/test_cert_manager.c
     # Dependencies for the modules under test
     src/http/http_parser.c
     src/http/conn_pool.c
@@ -254,6 +256,8 @@ add_executable(pq-tls-tests
     src/core/tls_policy.c
     src/core/server_config.c
     src/core/ocsp_staple.c
+    src/mgmt/config_writer.c
+    src/mgmt/cert_manager.c
     src/proxy/http_rewriter.c
     src/security/rate_limiter.c
     src/security/acl.c

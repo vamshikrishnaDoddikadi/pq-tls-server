@@ -22,7 +22,21 @@
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <stdatomic.h>
+#include <stdarg.h>
+#include <limits.h>
+#include <sys/stat.h>
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/err.h>
+
+/* Set by the build from the CMake project version (one source of truth). */
+#ifndef PQ_TLS_SERVER_VERSION
+#define PQ_TLS_SERVER_VERSION "unknown"
+#endif
+
+/* Where settings are saved when the server was started without a config
+ * file (the first path the server loads automatically at startup). */
+#define DEFAULT_CONFIG_PATH "/etc/pq-tls-server/pq-tls-server.conf"
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
@@ -69,7 +83,7 @@ static void send_json(int fd, const char *status, const char *json) {
 }
 
 static void send_error(int fd, const char *status, const char *message) {
-    char buf[512];
+    char buf[4096];
     json_builder_t jb;
     jb_init(&jb, buf, sizeof(buf));
     jb_object_start(&jb);
@@ -77,6 +91,17 @@ static void send_error(int fd, const char *status, const char *message) {
     jb_object_end(&jb);
     jb_finish(&jb);
     send_json(fd, status, buf);
+}
+
+static void send_error_fmt(int fd, const char *status, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+static void send_error_fmt(int fd, const char *status, const char *fmt, ...) {
+    char msg[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    send_error(fd, status, msg);
 }
 
 static int require_auth(mgmt_api_ctx_t *ctx) {
@@ -111,6 +136,42 @@ static int valid_sni(const char *s) {
     return 1;
 }
 
+/* Backend host: an IP address, a DNS name (letters, digits, '-', '_', '.')
+ * or unix:/absolute/path. Nothing that the config file syntax would read
+ * differently (';' options, "tls://" prefixes, spaces, '#'). */
+static int valid_backend_host(const char *h) {
+    if (strncmp(h, "unix:", 5) == 0) {
+        if (h[5] != '/') return 0;
+        for (const char *p = h + 5; *p; p++)
+            if ((unsigned char)*p <= ' ' || *p == ';' || *p == 0x7f) return 0;
+        return 1;
+    }
+    unsigned char a[16];
+    if (inet_pton(AF_INET, h, a) == 1 || inet_pton(AF_INET6, h, a) == 1) return 1;
+    size_t n = strlen(h);
+    if (n == 0 || n > 253 || h[0] == '.' || h[0] == '-') return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = h[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '-' || c == '.' || c == '_'))
+            return 0;
+    }
+    return 1;
+}
+
+/* The backend, written as the config file spells it and parsed back by the
+ * config loader, must come out unchanged: what is applied now is what the
+ * server loads after a restart. */
+static int backend_round_trips(const pq_upstream_t *u) {
+    char spec[1024];
+    pq_upstream_t back;
+    return pq_config_format_backend(u, spec, sizeof(spec)) == 0 &&
+           pq_server_config_parse_backend(spec, &back) == 0 &&
+           strcmp(back.host, u->host) == 0 && back.port == u->port &&
+           back.weight == u->weight && back.use_tls == u->use_tls &&
+           strcmp(back.sni, u->sni) == 0;
+}
+
 /* TLS group lists: names, separators and OpenSSL 3.5 list syntax only. */
 static int valid_groups(const char *s) {
     for (; *s; s++) {
@@ -120,6 +181,73 @@ static int valid_groups(const char *s) {
             return 0;
     }
     return 1;
+}
+
+/* ======================================================================== */
+/* Saving the configuration                                                  */
+/* ======================================================================== */
+
+/* The management API runs on one thread, so these need no lock.
+ * g_saved: the settings as last saved (until the first save: as the server
+ * started). Only the settings that differ from it are written, so values
+ * given on the command line never end up in the file.
+ * g_cli_backends: backends given with --backend (not in the file at startup);
+ * they are left out when a changed backend list is saved.
+ * g_before: the settings before the current request, to undo a change that
+ * only takes effect after a restart but could not be saved. */
+static pq_server_config_t g_saved, g_before;
+static pq_upstream_t g_cli_backends[PQ_MAX_UPSTREAMS];
+static int g_cli_backend_count;
+static int g_saved_ready;
+
+static const char *config_path(const mgmt_api_ctx_t *ctx) {
+    return (ctx->config_path && ctx->config_path[0]) ? ctx->config_path : DEFAULT_CONFIG_PATH;
+}
+
+static void capture_saved_state(mgmt_api_ctx_t *ctx) {
+    if (g_saved_ready) return;
+    g_saved_ready = 1;
+    pq_conn_manager_config_rdlock(ctx->mgr);
+    g_saved = *ctx->config;
+    pq_conn_manager_config_unlock(ctx->mgr);
+
+    pq_server_config_t *file = malloc(sizeof(*file));
+    if (!file) return;
+    pq_server_config_defaults(file);
+    const char *path = config_path(ctx);
+    /* No file: every backend came from the command line. A file that no
+     * longer loads: assume none did. */
+    if (access(path, F_OK) != 0 || pq_server_config_load(file, path) == 0)
+        g_cli_backend_count = pq_config_cli_backends(&g_saved, file, g_cli_backends);
+    free(file);
+}
+
+/* Save the settings changed since the last save. */
+static int persist_config(mgmt_api_ctx_t *ctx, char *err, size_t errlen) {
+    capture_saved_state(ctx);
+    pq_server_config_t *snap = malloc(sizeof(*snap));
+    if (!snap) { snprintf(err, errlen, "out of memory"); return -1; }
+    pq_conn_manager_config_rdlock(ctx->mgr);
+    *snap = *ctx->config;
+    pq_conn_manager_config_unlock(ctx->mgr);
+    int rc = pq_server_config_save_changes(snap, &g_saved, g_cli_backends, g_cli_backend_count,
+                                           config_path(ctx), err, errlen);
+    if (rc == 0) g_saved = *snap;
+    OPENSSL_cleanse(snap, sizeof(*snap));
+    free(snap);
+    return rc;
+}
+
+/* Can the configuration be saved? (For the UI to warn before a change.) */
+static int config_writable(const char *path) {
+    if (access(path, F_OK) == 0) return access(path, W_OK) == 0;
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (!slash) return access(".", W_OK) == 0;
+    if (slash == dir) slash[1] = '\0';
+    else *slash = '\0';
+    return access(dir, W_OK) == 0;
 }
 
 /* ======================================================================== */
@@ -255,24 +383,37 @@ void mgmt_api_auth_setup(mgmt_api_ctx_t *ctx) {
         return;
     }
 
-    /* Update config */
+    /* Create the account and save it. An account that cannot be saved is
+     * not created: it would vanish at the next restart and reopen setup. */
+    pq_server_config_t *c = ctx->config;
+    char old_user[sizeof(c->mgmt_admin_user)], old_hash[sizeof(c->mgmt_admin_pass_hash)];
     pq_conn_manager_config_wrlock(ctx->mgr);
-    snprintf(ctx->config->mgmt_admin_user, sizeof(ctx->config->mgmt_admin_user), "%s", username);
-    snprintf(ctx->config->mgmt_admin_pass_hash, sizeof(ctx->config->mgmt_admin_pass_hash), "%s", hash);
-    ctx->config->mgmt_enabled = 1;
+    memcpy(old_user, c->mgmt_admin_user, sizeof(old_user));
+    memcpy(old_hash, c->mgmt_admin_pass_hash, sizeof(old_hash));
+    int old_enabled = c->mgmt_enabled;
+    snprintf(c->mgmt_admin_user, sizeof(c->mgmt_admin_user), "%s", username);
+    snprintf(c->mgmt_admin_pass_hash, sizeof(c->mgmt_admin_pass_hash), "%s", hash);
+    c->mgmt_enabled = 1;
     pq_conn_manager_config_unlock(ctx->mgr);
+
+    char err[1024];
+    if (persist_config(ctx, err, sizeof(err)) != 0) {
+        pq_conn_manager_config_wrlock(ctx->mgr);
+        memcpy(c->mgmt_admin_user, old_user, sizeof(old_user));
+        memcpy(c->mgmt_admin_pass_hash, old_hash, sizeof(old_hash));
+        c->mgmt_enabled = old_enabled;
+        pq_conn_manager_config_unlock(ctx->mgr);
+        mgmt_auth_audit_log(ctx->client_ip, username, "SETUP_SAVE_FAILED");
+        send_error_fmt(ctx->client_fd, "500 Internal Server Error",
+                       "The admin account was not created because it could not be saved: %s. "
+                       "Make the configuration file writable by the server (or start the server "
+                       "with --config pointing to a writable file), then run the setup again.",
+                       err);
+        return;
+    }
     mgmt_auth_setup_token_clear();
     mgmt_auth_login_rate_check(ctx->client_ip, 1);
     mgmt_auth_audit_log(ctx->client_ip, username, "SETUP_COMPLETE");
-
-    /* Save config — use default path if none set */
-    pq_conn_manager_config_rdlock(ctx->mgr);
-    if (ctx->config_path && ctx->config_path[0]) {
-        pq_server_config_save(ctx->config, ctx->config_path);
-    } else {
-        pq_server_config_save(ctx->config, "/etc/pq-tls-server/pq-tls-server.conf");
-    }
-    pq_conn_manager_config_unlock(ctx->mgr);
 
     /* Create session */
     char token[MGMT_TOKEN_HEX_LEN + 1];
@@ -294,10 +435,16 @@ void mgmt_api_config_get(mgmt_api_ctx_t *ctx) {
     if (!require_auth(ctx)) return;
 
     const pq_server_config_t *cfg = ctx->config;
-    char buf[16384];
+    /* 256 ACL entries, 16 backends and 64 trusted proxies do not fit in 16 KB */
+    size_t cap = 256 * 1024;
+    char *buf = malloc(cap);
     char effective_groups[PQ_MAX_GROUPS];
     json_builder_t jb;
-    jb_init(&jb, buf, sizeof(buf));
+    if (!buf) {
+        send_error(ctx->client_fd, "503 Service Unavailable", "Out of memory");
+        return;
+    }
+    jb_init(&jb, buf, cap);
 
     pq_conn_manager_tls_groups(ctx->mgr, effective_groups, sizeof(effective_groups));
     pq_conn_manager_config_rdlock(ctx->mgr);
@@ -412,41 +559,69 @@ void mgmt_api_config_get(mgmt_api_ctx_t *ctx) {
     /* restart_pending */
     jb_key_bool(&jb, "restart_pending", atomic_load(&ctx->mgr->restart_pending));
 
+    /* where changes are saved, and whether that can work */
+    jb_key_str(&jb, "config_file", config_path(ctx));
+    jb_key_bool(&jb, "config_writable", config_writable(config_path(ctx)));
+
     jb_object_end(&jb);
     pq_conn_manager_config_unlock(ctx->mgr);
     if (jb_finish(&jb) == 0) {
+        free(buf);
         send_error(ctx->client_fd, "500 Internal Server Error", "Config too large");
         return;
     }
 
     send_json(ctx->client_fd, "200 OK", buf);
+    free(buf);
 }
 
 /* ======================================================================== */
 /* Config PUT handlers                                                       */
 /* ======================================================================== */
 
+/* Save the change and answer. A change that takes effect only after a
+ * restart and cannot be saved is undone (the restart would discard it);
+ * other changes are already live and stay so until the next restart. */
 static void save_and_respond(mgmt_api_ctx_t *ctx, int restart_required) {
-    if (ctx->config_path && ctx->config_path[0]) {
-        pq_conn_manager_config_rdlock(ctx->mgr);
-        int rc = pq_server_config_save(ctx->config, ctx->config_path);
-        pq_conn_manager_config_unlock(ctx->mgr);
-        if (rc != 0) {
-            send_error(ctx->client_fd, "500 Internal Server Error",
-                       "Applied, but saving the configuration file failed");
-            return;
+    const char *path = config_path(ctx);
+    char err[1024], msg[2048], buf[4096];
+    json_builder_t jb;
+
+    if (persist_config(ctx, err, sizeof(err)) != 0) {
+        if (restart_required) {
+            pq_conn_manager_config_wrlock(ctx->mgr);
+            *ctx->config = g_before;
+            pq_conn_manager_config_unlock(ctx->mgr);
+            snprintf(msg, sizeof(msg), "Not saved: %s. This setting takes effect only after "
+                     "a restart, which would discard it, so nothing was changed.", err);
+        } else {
+            snprintf(msg, sizeof(msg), "Applied to the running server, but not saved: %s. "
+                     "The change will be lost at the next restart.", err);
         }
+        jb_init(&jb, buf, sizeof(buf));
+        jb_object_start(&jb);
+        jb_key_str(&jb, "error", msg);
+        jb_key_bool(&jb, "applied", !restart_required);
+        jb_key_bool(&jb, "saved", 0);
+        jb_key_str(&jb, "config_file", path);
+        jb_object_end(&jb);
+        jb_finish(&jb);
+        send_json(ctx->client_fd, "500 Internal Server Error", buf);
+        return;
     }
 
     if (restart_required) {
         atomic_store(&ctx->mgr->restart_pending, 1);
     }
 
-    char buf[128];
-    snprintf(buf, sizeof(buf),
-             "{\"status\":\"%s\",\"restart_required\":%s}",
-             restart_required ? "saved" : "applied",
-             restart_required ? "true" : "false");
+    jb_init(&jb, buf, sizeof(buf));
+    jb_object_start(&jb);
+    jb_key_str(&jb, "status", restart_required ? "saved" : "applied");
+    jb_key_bool(&jb, "restart_required", restart_required);
+    jb_key_bool(&jb, "saved", 1);
+    jb_key_str(&jb, "config_file", path);
+    jb_object_end(&jb);
+    jb_finish(&jb);
     send_json(ctx->client_fd, "200 OK", buf);
 }
 
@@ -581,6 +756,7 @@ void mgmt_api_config_put_upstreams(mgmt_api_ctx_t *ctx) {
      * replaced atomically (under the config lock) only if every entry is valid. */
     pq_upstream_t list[PQ_MAX_UPSTREAMS];
     int count = 0, have_list = 0, bad = 0;
+    char bad_host[256] = "";
     json_parser_t jp;
     jp_init(&jp, ctx->body, ctx->body_len);
 
@@ -633,7 +809,8 @@ void mgmt_api_config_put_upstreams(mgmt_api_ctx_t *ctx) {
                     }
 
                     int is_unix = strncmp(u->host, "unix:", 5) == 0;
-                    if (!u->host[0] || !valid_text(u->host) || (is_unix && u->use_tls) ||
+                    snprintf(bad_host, sizeof(bad_host), "%s", u->host);
+                    if (!valid_backend_host(u->host) || (is_unix && u->use_tls) ||
                         !valid_sni(u->sni) || (u->sni[0] && !u->use_tls) ||
                         weight < 1 || weight > 100 ||
                         (!is_unix && (port < 1 || port > 65535))) {
@@ -642,6 +819,11 @@ void mgmt_api_config_put_upstreams(mgmt_api_ctx_t *ctx) {
                     }
                     u->port = is_unix ? 0 : (uint16_t)port;
                     u->weight = (int)weight;
+                    if (!backend_round_trips(u)) {
+                        bad = 2;
+                        break;
+                    }
+                    bad_host[0] = '\0';
                     count++;
                 }
                 break;
@@ -661,10 +843,18 @@ void mgmt_api_config_put_upstreams(mgmt_api_ctx_t *ctx) {
         }
     }
 
+    if (bad == 2) {
+        send_error_fmt(ctx->client_fd, "400 Bad Request",
+                       "Invalid backend '%s': the configuration file cannot hold it as entered "
+                       "(unix: backends take no weight)", bad_host);
+        return;
+    }
     if (bad || (have_list && count == 0)) {
-        send_error(ctx->client_fd, "400 Bad Request",
-                   "Invalid backends: each needs a host, a port 1-65535 (unless unix:) "
-                   "and weight 1-100; sni must be a DNS name and needs use_tls");
+        send_error_fmt(ctx->client_fd, "400 Bad Request",
+                       "Invalid backend%s%s%s: each needs a host (an IP address, a DNS name or "
+                       "unix:/path), a port 1-65535 (unless unix:) and weight 1-100; sni must be "
+                       "a DNS name and needs use_tls", bad_host[0] ? " '" : "s", bad_host,
+                       bad_host[0] ? "'" : "");
         return;
     }
 
@@ -796,7 +986,7 @@ void mgmt_api_config_put_acl(mgmt_api_ctx_t *ctx) {
     /* Parse entries into a scratch table; nothing changes unless the whole
      * list is valid. */
     static char entries[PQ_MAX_ACL][64];   /* mgmt requests are handled serially */
-    int count = 0, too_many = 0;
+    int count = 0, too_many = 0, has_entries = 0, bad_entries = 0;
     json_parser_t jp;
     jp_init(&jp, ctx->body, ctx->body_len);
 
@@ -811,13 +1001,15 @@ void mgmt_api_config_put_acl(mgmt_api_ctx_t *ctx) {
             jp_next(&jp); /* colon */
 
             if (strcmp(kbuf, "entries") == 0) {
+                has_entries = 1;
                 t = jp_next(&jp);
-                if (t != JSON_TOK_ARRAY_START) break;
+                if (t != JSON_TOK_ARRAY_START) { bad_entries = 1; break; }
 
                 while (1) {
                     t = jp_next(&jp);
-                    if (t == JSON_TOK_ARRAY_END || t == JSON_TOK_END || t == JSON_TOK_ERROR) break;
-                    if (t != JSON_TOK_STRING) continue;
+                    if (t == JSON_TOK_ARRAY_END) break;
+                    if (t == JSON_TOK_COMMA) continue;
+                    if (t != JSON_TOK_STRING || jp.val_len >= 64) { bad_entries = 1; break; }
                     if (count >= PQ_MAX_ACL) { too_many = 1; break; }
                     jp_string_value(&jp, entries[count], 64);
                     count++;
@@ -837,6 +1029,19 @@ void mgmt_api_config_put_acl(mgmt_api_ctx_t *ctx) {
                 }
             }
         }
+    }
+
+    if (bad_entries) {
+        send_error(ctx->client_fd, "400 Bad Request",
+                   "entries must be an array of IP addresses or CIDR ranges (strings)");
+        return;
+    }
+    /* Only the mode given: keep the current entries. */
+    if (!has_entries) {
+        pq_conn_manager_config_rdlock(ctx->mgr);
+        count = ctx->config->acl_count;
+        memcpy(entries, ctx->config->acl_entries, sizeof(entries[0]) * (size_t)count);
+        pq_conn_manager_config_unlock(ctx->mgr);
     }
 
     /* Swap the live ACL atomically; an invalid entry leaves it untouched. */
@@ -860,28 +1065,95 @@ void mgmt_api_config_put_acl(mgmt_api_ctx_t *ctx) {
 /* Certificate endpoints                                                     */
 /* ======================================================================== */
 
+static const char *cert_store(const mgmt_api_ctx_t *ctx) {
+    /* set from the config file only; never changed at runtime */
+    return ctx->config->cert_store_path[0] ? ctx->config->cert_store_path : "certs";
+}
+
+/* Files of store entry <name>: <name>.pem (or .crt) and <name>-key.pem
+ * (or <name>.key). The first spelling is used when neither exists. */
+static void store_entry(const char *store, const char *name,
+                        char *cert, size_t clen, char *key, size_t klen) {
+    snprintf(cert, clen, "%s/%s.pem", store, name);
+    if (access(cert, F_OK) != 0) {
+        snprintf(cert, clen, "%s/%s.crt", store, name);
+        if (access(cert, F_OK) != 0) snprintf(cert, clen, "%s/%s.pem", store, name);
+    }
+    snprintf(key, klen, "%s/%s-key.pem", store, name);
+    if (access(key, F_OK) != 0) {
+        snprintf(key, klen, "%s/%s.key", store, name);
+        if (access(key, F_OK) != 0) snprintf(key, klen, "%s/%s-key.pem", store, name);
+    }
+}
+
+static int same_file(const char *a, const char *b) {
+    struct stat sa, sb;
+    return a[0] && b[0] && stat(a, &sa) == 0 && stat(b, &sb) == 0 &&
+           sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+
+/* Would writing these store files overwrite the certificate or key the
+ * server uses (when they live inside the store)? */
+static int clobbers_active(mgmt_api_ctx_t *ctx, const char *cert, const char *key) {
+    pq_conn_manager_config_rdlock(ctx->mgr);
+    const char *ac = ctx->config->cert_file, *ak = ctx->config->key_file;
+    int r = same_file(cert, ac) || same_file(cert, ak) || same_file(key, ac) || same_file(key, ak);
+    pq_conn_manager_config_unlock(ctx->mgr);
+    return r;
+}
+
+/* Name of a store entry from /api/certs/{name}/<action>; 0 if invalid. */
+static int path_cert_name(const mgmt_api_ctx_t *ctx, char *name, size_t cap) {
+    const char *p = ctx->path + strlen("/api/certs/");
+    const char *slash = strchr(p, '/');
+    size_t len = slash ? (size_t)(slash - p) : 0;
+    if (!slash || len == 0 || len > 64 || len >= cap) return 0;
+    memcpy(name, p, len);
+    name[len] = '\0';
+    return validate_path_name(name) && name[0] != '.';
+}
+
+static int mldsa_available(void) {
+    const char *names[] = { "ML-DSA-65", "mldsa65" };
+    for (size_t i = 0; i < 2; i++) {
+        EVP_KEYMGMT *km = EVP_KEYMGMT_fetch(NULL, names[i], NULL);
+        if (km) { EVP_KEYMGMT_free(km); return 1; }
+    }
+    ERR_clear_error();
+    return 0;
+}
+
 void mgmt_api_certs_list(mgmt_api_ctx_t *ctx) {
     if (!require_auth(ctx)) return;
 
-    const char *store = ctx->config->cert_store_path;
-    if (!store[0]) store = "certs";
-
-    cert_info_t certs[CERT_MAX_STORE];
+    const char *store = cert_store(ctx);
+    size_t cap = (size_t)(CERT_MAX_STORE + 1) * 4096;
+    cert_info_t *certs = calloc(CERT_MAX_STORE, sizeof(*certs));
+    char *buf = malloc(cap);
+    if (!certs || !buf) {
+        free(certs);
+        free(buf);
+        send_error(ctx->client_fd, "503 Service Unavailable", "Out of memory");
+        return;
+    }
     int count = cert_list_store(store, certs, CERT_MAX_STORE);
 
     /* Also include the active server cert */
+    char cert_file[PQ_MAX_PATH];
+    pq_conn_manager_config_rdlock(ctx->mgr);
+    snprintf(cert_file, sizeof(cert_file), "%s", ctx->config->cert_file);
+    pq_conn_manager_config_unlock(ctx->mgr);
     cert_info_t active;
-    int has_active = (cert_parse_pem_file(ctx->config->cert_file, &active) == 0);
+    int has_active = (cert_parse_pem_file(cert_file, &active) == 0);
 
-    char buf[16384];
     json_builder_t jb;
-    jb_init(&jb, buf, sizeof(buf));
+    jb_init(&jb, buf, cap);
     jb_object_start(&jb);
 
     if (has_active) {
         jb_key(&jb, "active");
         jb_object_start(&jb);
-        jb_key_str(&jb, "file", ctx->config->cert_file);
+        jb_key_str(&jb, "file", cert_file);
         jb_key_str(&jb, "subject", active.subject);
         jb_key_str(&jb, "issuer", active.issuer);
         jb_key_str(&jb, "not_after", active.not_after);
@@ -893,15 +1165,32 @@ void mgmt_api_certs_list(mgmt_api_ctx_t *ctx) {
         jb_object_end(&jb);
     }
 
+    jb_key_str(&jb, "store_dir", store);
+    jb_key(&jb, "key_types");          /* accepted by /api/certs/generate */
+    jb_array_start(&jb);
+    jb_val_str(&jb, "ecdsa");
+    jb_val_str(&jb, "rsa");
+    if (mldsa_available()) jb_val_str(&jb, "mldsa65");
+    jb_array_end(&jb);
+
     jb_key(&jb, "store");
     jb_array_start(&jb);
     for (int i = 0; i < count; i++) {
+        char name[256], cpath[PATH_MAX], kpath[PATH_MAX];
+        snprintf(name, sizeof(name), "%s", certs[i].filename);
+        char *dot = strrchr(name, '.');
+        if (dot) *dot = '\0';
+        store_entry(store, name, cpath, sizeof(cpath), kpath, sizeof(kpath));
+
         jb_object_start(&jb);
         jb_key_str(&jb, "filename", certs[i].filename);
+        jb_key_str(&jb, "name", name);
+        jb_key_bool(&jb, "has_key", access(kpath, F_OK) == 0);
         jb_key_str(&jb, "subject", certs[i].subject);
         jb_key_str(&jb, "issuer", certs[i].issuer);
         jb_key_str(&jb, "not_after", certs[i].not_after);
         jb_key_str(&jb, "key_type", certs[i].key_type);
+        jb_key_str(&jb, "sig_algo", certs[i].sig_algo);
         jb_key_str(&jb, "fingerprint", certs[i].fingerprint);
         jb_key_int(&jb, "days_remaining", certs[i].days_remaining);
         jb_key_bool(&jb, "self_signed", certs[i].is_self_signed);
@@ -910,16 +1199,19 @@ void mgmt_api_certs_list(mgmt_api_ctx_t *ctx) {
     jb_array_end(&jb);
 
     jb_object_end(&jb);
-    jb_finish(&jb);
-
-    send_json(ctx->client_fd, "200 OK", buf);
+    if (jb_finish(&jb) == 0)
+        send_error(ctx->client_fd, "500 Internal Server Error", "Certificate list too large");
+    else
+        send_json(ctx->client_fd, "200 OK", buf);
+    free(buf);
+    free(certs);
 }
 
 void mgmt_api_certs_generate(mgmt_api_ctx_t *ctx) {
     if (!require_auth(ctx)) return;
 
     char cn[128] = {0}, org[128] = {0}, country[8] = {0};
-    char key_type[16] = "rsa", sans[512] = {0};
+    char key_type[16] = "ecdsa", sans[1024] = {0};
     long days = 365;
 
     json_extract_string(ctx->body, "cn", cn, sizeof(cn));
@@ -933,34 +1225,54 @@ void mgmt_api_certs_generate(mgmt_api_ctx_t *ctx) {
         send_error(ctx->client_fd, "400 Bad Request", "Common Name (cn) is required");
         return;
     }
-    if (!validate_path_name(cn)) {
-        send_error(ctx->client_fd, "400 Bad Request", "Invalid common name for filename");
+    /* The CN names the files in the store. */
+    if (strlen(cn) > 64 || !validate_path_name(cn) || cn[0] == '.') {
+        send_error(ctx->client_fd, "400 Bad Request",
+                   "Invalid common name: 1-64 letters, digits, '-', '_' or '.' (it names the files)");
+        return;
+    }
+    if (!valid_text(org) || !valid_text(sans) || days < 1 || days > 3650) {
+        send_error(ctx->client_fd, "400 Bad Request",
+                   days < 1 || days > 3650 ? "days must be 1-3650" : "Invalid characters");
         return;
     }
 
-    const char *store = ctx->config->cert_store_path;
-    if (!store[0]) store = "certs";
-
-    char cert_path[2048], key_path[2048];
+    const char *store = cert_store(ctx);
+    char cert_path[PATH_MAX], key_path[PATH_MAX], err[1024];
     snprintf(cert_path, sizeof(cert_path), "%s/%s.pem", store, cn);
     snprintf(key_path, sizeof(key_path), "%s/%s-key.pem", store, cn);
-
-    if (cert_generate_self_signed(cn, org[0] ? org : NULL,
-                                   country[0] ? country : NULL,
-                                   key_type, (int)days,
-                                   sans[0] ? sans : NULL,
-                                   cert_path, key_path) != 0) {
-        send_error(ctx->client_fd, "500 Internal Server Error", "Certificate generation failed");
+    if (clobbers_active(ctx, cert_path, key_path)) {
+        send_error(ctx->client_fd, "409 Conflict",
+                   "That name is the certificate the server is using; choose another name");
+        return;
+    }
+    if (cert_store_ensure(store, err, sizeof(err)) != CERT_OK) {
+        send_error_fmt(ctx->client_fd, "500 Internal Server Error", "Not generated: %s", err);
         return;
     }
 
-    char buf[512];
+    int rc = cert_generate_self_signed(cn, org, country, key_type, (int)days,
+                                       sans[0] ? sans : NULL, cert_path, key_path,
+                                       err, sizeof(err));
+    if (rc != CERT_OK) {
+        send_error_fmt(ctx->client_fd, rc == CERT_ERR_INPUT ? "400 Bad Request"
+                                                             : "500 Internal Server Error",
+                       "Not generated: %s", err);
+        return;
+    }
+
+    cert_info_t info;
+    if (cert_parse_pem_file(cert_path, &info) != 0) memset(&info, 0, sizeof(info));
+    char buf[4096];
     json_builder_t jb;
     jb_init(&jb, buf, sizeof(buf));
     jb_object_start(&jb);
     jb_key_str(&jb, "status", "ok");
+    jb_key_str(&jb, "name", cn);
     jb_key_str(&jb, "cert_file", cert_path);
     jb_key_str(&jb, "key_file", key_path);
+    jb_key_str(&jb, "key_type", info.key_type);
+    jb_key_str(&jb, "sig_algo", info.sig_algo);
     jb_object_end(&jb);
     jb_finish(&jb);
     send_json(ctx->client_fd, "200 OK", buf);
@@ -969,107 +1281,173 @@ void mgmt_api_certs_generate(mgmt_api_ctx_t *ctx) {
 void mgmt_api_certs_upload(mgmt_api_ctx_t *ctx) {
     if (!require_auth(ctx)) return;
 
-    /* For simplicity, accept JSON with base64/PEM content */
     char name[128] = {0};
     json_extract_string(ctx->body, "name", name, sizeof(name));
     if (!name[0]) {
         send_error(ctx->client_fd, "400 Bad Request", "Certificate name is required");
         return;
     }
-    if (!validate_path_name(name)) {
-        send_error(ctx->client_fd, "400 Bad Request", "Invalid certificate name");
+    if (strlen(name) > 64 || !validate_path_name(name) || name[0] == '.') {
+        send_error(ctx->client_fd, "400 Bad Request",
+                   "Invalid certificate name: 1-64 letters, digits, '-', '_' or '.'");
         return;
     }
 
-    /* Find cert_pem and key_pem in body */
-    char cert_pem[8192] = {0}, key_pem[8192] = {0};
-    json_extract_string(ctx->body, "cert_pem", cert_pem, sizeof(cert_pem));
-    json_extract_string(ctx->body, "key_pem", key_pem, sizeof(key_pem));
+    /* A string in the body is never longer than the body, so these buffers
+     * cannot truncate a PEM (post-quantum certificates exceed 8 KB). */
+    size_t cap = ctx->body_len + 1;
+    char *cert_pem = calloc(1, cap), *key_pem = calloc(1, cap);
+    if (!cert_pem || !key_pem) {
+        free(cert_pem);
+        free(key_pem);
+        send_error(ctx->client_fd, "503 Service Unavailable", "Out of memory");
+        return;
+    }
+    json_extract_string(ctx->body, "cert_pem", cert_pem, cap);
+    json_extract_string(ctx->body, "key_pem", key_pem, cap);
+    size_t cert_len = strlen(cert_pem), key_len = strlen(key_pem);
 
-    if (!cert_pem[0]) {
+    const char *store = cert_store(ctx);
+    char cert_path[PATH_MAX], key_path[PATH_MAX], err[1024];
+    snprintf(cert_path, sizeof(cert_path), "%s/%s.pem", store, name);
+    snprintf(key_path, sizeof(key_path), "%s/%s-key.pem", store, name);
+
+    if (!cert_len) {
         send_error(ctx->client_fd, "400 Bad Request", "cert_pem is required");
-        return;
+    } else if (cert_check_pem(cert_pem, cert_len, key_len ? key_pem : NULL, key_len,
+                              err, sizeof(err)) != CERT_OK) {
+        send_error_fmt(ctx->client_fd, "400 Bad Request", "Not uploaded: %s", err);
+    } else if (clobbers_active(ctx, cert_path, key_path)) {
+        send_error(ctx->client_fd, "409 Conflict",
+                   "That name is the certificate the server is using; choose another name");
+    } else {
+        int rc = cert_save_upload(store, name, cert_pem, cert_len,
+                                  key_len ? key_pem : NULL, key_len, err, sizeof(err));
+        if (rc != CERT_OK) {
+            send_error_fmt(ctx->client_fd, rc == CERT_ERR_INPUT ? "400 Bad Request"
+                                                                 : "500 Internal Server Error",
+                           "Not uploaded: %s", err);
+        } else {
+            char buf[4096];
+            json_builder_t jb;
+            jb_init(&jb, buf, sizeof(buf));
+            jb_object_start(&jb);
+            jb_key_str(&jb, "status", "ok");
+            jb_key_str(&jb, "name", name);
+            jb_key_str(&jb, "cert_file", cert_path);
+            jb_key_str(&jb, "key_file", key_len ? key_path : "");
+            jb_object_end(&jb);
+            jb_finish(&jb);
+            send_json(ctx->client_fd, "200 OK", buf);
+        }
     }
-
-    const char *store = ctx->config->cert_store_path;
-    if (!store[0]) store = "certs";
-
-    if (cert_save_upload(store, name, cert_pem, strlen(cert_pem),
-                         key_pem[0] ? key_pem : NULL,
-                         key_pem[0] ? strlen(key_pem) : 0) != 0) {
-        send_error(ctx->client_fd, "500 Internal Server Error", "Upload failed");
-        return;
-    }
-
-    send_json(ctx->client_fd, "200 OK", "{\"status\":\"ok\"}");
+    OPENSSL_cleanse(key_pem, cap);
+    free(cert_pem);
+    free(key_pem);
 }
 
+/* Install a store certificate as the server certificate: validate the pair,
+ * back up the files in use, replace them, reload TLS, and put the backups
+ * back if the reload fails. The answer says what really happened. */
 void mgmt_api_certs_apply(mgmt_api_ctx_t *ctx) {
     if (!require_auth(ctx)) return;
 
-    /* Extract cert name from path: /api/certs/{name}/apply */
-    const char *p = ctx->path + strlen("/api/certs/");
     char name[256];
-    const char *slash = strchr(p, '/');
-    if (slash) {
-        size_t len = (size_t)(slash - p);
-        if (len >= sizeof(name)) len = sizeof(name) - 1;
-        memcpy(name, p, len);
-        name[len] = '\0';
-    } else {
-        send_error(ctx->client_fd, "400 Bad Request", "Invalid path");
-        return;
-    }
-    if (!validate_path_name(name)) {
+    if (!path_cert_name(ctx, name, sizeof(name))) {
         send_error(ctx->client_fd, "400 Bad Request", "Invalid certificate name");
         return;
     }
 
-    const char *store = ctx->config->cert_store_path;
-    if (!store[0]) store = "certs";
+    const char *store = cert_store(ctx);
+    char cert_src[PATH_MAX], key_src[PATH_MAX], err[1024];
+    char cert_dst[PQ_MAX_PATH], key_dst[PQ_MAX_PATH];
+    store_entry(store, name, cert_src, sizeof(cert_src), key_src, sizeof(key_src));
+    pq_conn_manager_config_rdlock(ctx->mgr);
+    snprintf(cert_dst, sizeof(cert_dst), "%s", ctx->config->cert_file);
+    snprintf(key_dst, sizeof(key_dst), "%s", ctx->config->key_file);
+    pq_conn_manager_config_unlock(ctx->mgr);
 
-    char cert_src[2048], key_src[2048];
-    snprintf(cert_src, sizeof(cert_src), "%s/%s.pem", store, name);
-    snprintf(key_src, sizeof(key_src), "%s/%s-key.pem", store, name);
-
-    if (cert_apply(cert_src, key_src,
-                   ctx->config->cert_file, ctx->config->key_file) != 0) {
-        send_error(ctx->client_fd, "500 Internal Server Error", "Certificate apply failed");
+    if (access(cert_src, F_OK) != 0) {
+        send_error_fmt(ctx->client_fd, "404 Not Found",
+                       "No certificate %s.pem in the certificate store %s", name, store);
+        return;
+    }
+    if (access(key_src, F_OK) != 0) {
+        send_error_fmt(ctx->client_fd, "400 Bad Request",
+                       "Not applied: no private key %s-key.pem in the certificate store %s "
+                       "(upload the key together with the certificate)", name, store);
+        return;
+    }
+    if (strcmp(cert_dst, key_dst) == 0 || same_file(cert_dst, key_dst)) {
+        send_error(ctx->client_fd, "409 Conflict",
+                   "Not applied: the server's certificate and key are one file; configure "
+                   "separate [tls] cert and key files to use this");
+        return;
+    }
+    int rc = cert_check_files(cert_src, key_src, err, sizeof(err));
+    if (rc != CERT_OK) {
+        send_error_fmt(ctx->client_fd, rc == CERT_ERR_INPUT ? "400 Bad Request"
+                                                             : "500 Internal Server Error",
+                       "Not applied: %s", err);
+        return;
+    }
+    if (cert_apply(cert_src, key_src, cert_dst, key_dst, err, sizeof(err)) != CERT_OK) {
+        send_error_fmt(ctx->client_fd, "500 Internal Server Error",
+                       "Not applied: %s (the certificate in use was not changed)", err);
         return;
     }
 
-    /* Trigger TLS reload */
-    pq_conn_manager_reload(ctx->mgr);
+    char buf[8192];
+    json_builder_t jb;
+    jb_init(&jb, buf, sizeof(buf));
+    jb_object_start(&jb);
+    if (pq_conn_manager_reload(ctx->mgr) != 0) {
+        int restored = cert_restore_backup(cert_dst, key_dst, err, sizeof(err)) == CERT_OK;
+        char msg[6144];
+        if (restored)
+            snprintf(msg, sizeof(msg), "Not applied: the TLS configuration rejected the new "
+                     "certificate (details in the server log); the previous certificate was "
+                     "restored and is still in use");
+        else
+            snprintf(msg, sizeof(msg), "The TLS configuration rejected the new certificate, "
+                     "and restoring the previous files failed (%s). The server still uses the "
+                     "previous certificate, but %s and %s now hold the new one; the previous "
+                     "files are %s.bak and %s.bak", err, cert_dst, key_dst, cert_dst, key_dst);
+        jb_key_str(&jb, "error", msg);
+        jb_key_bool(&jb, "reloaded", 0);
+        jb_key_bool(&jb, "restored", restored);
+        jb_object_end(&jb);
+        jb_finish(&jb);
+        send_json(ctx->client_fd, restored ? "422 Unprocessable Entity"
+                                           : "500 Internal Server Error", buf);
+        return;
+    }
 
-    send_json(ctx->client_fd, "200 OK", "{\"status\":\"ok\",\"reloaded\":true}");
+    char bak[PQ_MAX_PATH + 8];
+    jb_key_str(&jb, "status", "ok");
+    jb_key_bool(&jb, "reloaded", 1);
+    jb_key_str(&jb, "cert_file", cert_dst);
+    jb_key_str(&jb, "key_file", key_dst);
+    snprintf(bak, sizeof(bak), "%s.bak", cert_dst);
+    jb_key_str(&jb, "backup_cert", bak);
+    snprintf(bak, sizeof(bak), "%s.bak", key_dst);
+    jb_key_str(&jb, "backup_key", bak);
+    jb_object_end(&jb);
+    jb_finish(&jb);
+    send_json(ctx->client_fd, "200 OK", buf);
 }
 
 void mgmt_api_certs_details(mgmt_api_ctx_t *ctx) {
     if (!require_auth(ctx)) return;
 
-    /* Extract cert name from path: /api/certs/{name}/details */
-    const char *p = ctx->path + strlen("/api/certs/");
     char name[256];
-    const char *slash = strchr(p, '/');
-    if (slash) {
-        size_t len = (size_t)(slash - p);
-        if (len >= sizeof(name)) len = sizeof(name) - 1;
-        memcpy(name, p, len);
-        name[len] = '\0';
-    } else {
-        send_error(ctx->client_fd, "400 Bad Request", "Invalid path");
-        return;
-    }
-    if (!validate_path_name(name)) {
+    if (!path_cert_name(ctx, name, sizeof(name))) {
         send_error(ctx->client_fd, "400 Bad Request", "Invalid certificate name");
         return;
     }
 
-    const char *store = ctx->config->cert_store_path;
-    if (!store[0]) store = "certs";
-
-    char cert_path[2048];
-    snprintf(cert_path, sizeof(cert_path), "%s/%s.pem", store, name);
+    char cert_path[PATH_MAX], key_path[PATH_MAX];
+    store_entry(cert_store(ctx), name, cert_path, sizeof(cert_path), key_path, sizeof(key_path));
 
     cert_info_t info;
     if (cert_parse_pem_file(cert_path, &info) != 0) {
@@ -1077,11 +1455,12 @@ void mgmt_api_certs_details(mgmt_api_ctx_t *ctx) {
         return;
     }
 
-    char buf[2048];
+    char buf[4096];
     json_builder_t jb;
     jb_init(&jb, buf, sizeof(buf));
     jb_object_start(&jb);
     jb_key_str(&jb, "filename", info.filename);
+    jb_key_bool(&jb, "has_key", access(key_path, F_OK) == 0);
     jb_key_str(&jb, "subject", info.subject);
     jb_key_str(&jb, "issuer", info.issuer);
     jb_key_str(&jb, "not_before", info.not_before);
@@ -1109,15 +1488,24 @@ void mgmt_api_mgmt_status(mgmt_api_ctx_t *ctx) {
     jb_init(&jb, buf, sizeof(buf));
     jb_object_start(&jb);
 
-    jb_key_str(&jb, "version", "2.0.0");
+    jb_key_str(&jb, "version", PQ_TLS_SERVER_VERSION);
     jb_key_int(&jb, "pid", (long)getpid());
     jb_key_bool(&jb, "restart_pending", atomic_load(&ctx->mgr->restart_pending));
     jb_key_int(&jb, "active_connections", atomic_load(&ctx->mgr->active_connections));
     jb_key_int(&jb, "total_connections", atomic_load(&ctx->mgr->total_connections));
     jb_key_int(&jb, "workers", ctx->mgr->worker_count);
 
-    /* OQS provider status */
-    jb_key_bool(&jb, "oqs_available", ctx->mgr->oqs_provider != NULL);
+    /* Post-quantum key exchange: native in OpenSSL >= 3.5, otherwise (or for
+     * groups OpenSSL lacks) from oqs-provider. */
+    int pq = atomic_load(&ctx->mgr->pq_available);
+    int oqs = ctx->mgr->oqs_provider != NULL;
+    int native = OpenSSL_version_num() >= 0x30500000L;
+    jb_key_bool(&jb, "pq_available", pq);
+    jb_key_str(&jb, "pq_source", !pq ? "none" : !oqs ? "native"
+                                 : native ? "native+oqs-provider" : "oqs-provider");
+    jb_key_bool(&jb, "oqs_provider_loaded", oqs);
+    jb_key_bool(&jb, "oqs_available", pq);   /* deprecated: same as pq_available */
+    jb_key_str(&jb, "openssl_version", OpenSSL_version(OPENSSL_VERSION));
 
     /* Uptime — use server start time */
     jb_key_int(&jb, "uptime_seconds", (long)(time(NULL) - ctx->mgr->start_time));
@@ -1173,7 +1561,7 @@ void mgmt_api_logs_recent(mgmt_api_ctx_t *ctx) {
         if (lines_param) {
             char *endptr = NULL;
             long ctmp = strtol(lines_param + 6, &endptr, 10);
-            if (*endptr == '\0' && ctmp > 0) {
+            if ((*endptr == '\0' || *endptr == '&') && ctmp > 0) {
                 count = (int)ctmp;
             }
         }
@@ -1181,10 +1569,18 @@ void mgmt_api_logs_recent(mgmt_api_ctx_t *ctx) {
     if (count <= 0) count = 100;
     if (count > LOG_RING_SIZE) count = LOG_RING_SIZE;
 
-    char buf[65536];
-    int n = log_streamer_recent(buf, sizeof(buf), count);
-    (void)n;
-    send_http(ctx->client_fd, "200 OK", "application/json", buf, strlen(buf));
+    /* Room for the worst case (every character escaped as \uXXXX), so the
+     * whole ring always fits: log_streamer_recent() returns "[]" when the
+     * buffer is too small. */
+    size_t cap = (size_t)count * (6 * (LOG_LINE_MAX + 48) + 64) + 16;
+    char *buf = malloc(cap);
+    if (!buf) {
+        send_error(ctx->client_fd, "503 Service Unavailable", "Out of memory");
+        return;
+    }
+    int n = log_streamer_recent(buf, cap, count);
+    send_http(ctx->client_fd, "200 OK", "application/json", buf, n > 0 ? (size_t)n : 0);
+    free(buf);
 }
 
 /* ======================================================================== */
@@ -1220,6 +1616,14 @@ int mgmt_api_dispatch(mgmt_api_ctx_t *ctx) {
     const char *m = ctx->method;
     char p[2048];                       /* route on the path without "?query" */
     snprintf(p, sizeof(p), "%.*s", (int)strcspn(ctx->path, "?"), ctx->path);
+
+    /* Before any handler can change the configuration. */
+    capture_saved_state(ctx);
+    if (strcmp(m, "PUT") == 0) {
+        pq_conn_manager_config_rdlock(ctx->mgr);
+        g_before = *ctx->config;
+        pq_conn_manager_config_unlock(ctx->mgr);
+    }
 
     /* CORS preflight */
     if (strcmp(m, "OPTIONS") == 0) {
