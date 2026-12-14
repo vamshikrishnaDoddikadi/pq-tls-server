@@ -92,7 +92,6 @@ set(COMMON_SOURCES
     src/common/pq_sig.c
     src/common/hpke.c
     src/common/hybrid_kex.c
-    src/common/pq_config.c
     src/common/crypto_registry.c
     src/common/crypto_builtins.c
     src/common/kem_mlkem.c
