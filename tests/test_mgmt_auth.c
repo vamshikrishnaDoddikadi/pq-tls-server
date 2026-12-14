@@ -9,7 +9,10 @@
  *  - TOTP replay: a code was accepted again 61-89 s after its first use,
  *    while still inside the +-1 step window (MGMT-12).
  *  - Login limiter: more than 64 rotating source addresses got fresh
- *    counters, and the escalated 900 s lockout never engaged (MGMT-11).
+ *    counters, and the escalated 900 s lockout never engaged (MGMT-11);
+ *    a full table sent every other address into one shared bucket that
+ *    an attacker kept blocked, locking the admin out (MS-2); each IPv6
+ *    address counted alone, so one /64 had unlimited budgets.
  *  - Audit log: a newline in the username forged a separate log line
  *    (MGMT-15).
  *  - JSON: a string ending in a lone backslash produced a token one byte
@@ -193,13 +196,66 @@ TEST(test_login_limiter_rotation) {
     ASSERT(rotate("192.0.2.", 65, 20) <= 65 * 4);
     g_now = 1960000000;
     ASSERT(rotate("198.51.", 128, 20) <= 128 * 4);
-    /* more addresses than the table holds: the rest share one bucket */
-    memset(login_rl.entries, 0, sizeof(login_rl.entries));
-    memset(&login_rl.overflow, 0, sizeof(login_rl.overflow));
-    g_now = 1970000000;
-    int ok = rotate("203.0.", 600, 20);
-    ASSERT(ok <= MGMT_LOGIN_MAX_TRACKED * 4 + 4);
     PASS("test_login_limiter_rotation");
+}
+
+/* A full table must not lock out sources that have not failed (MS-2):
+ * 300 addresses with live failures (all blocked) used to send every
+ * further address into one shared bucket, which they kept blocked. */
+TEST(test_login_limiter_full_table) {
+    memset(login_rl.entries, 0, sizeof(login_rl.entries));
+    g_now = 1980000000;
+    char a[64];
+    for (int i = 0; i < 300; i++) {
+        snprintf(a, sizeof(a), "203.0.%d.%d", i / 250, i % 250 + 1);
+        ASSERT(attempts(a, 6) == MGMT_LOGIN_MAX_ATTEMPTS - 1);
+    }
+    for (int i = 0; i < 20; i++) {          /* fresh addresses: first try always allowed */
+        snprintf(a, sizeof(a), "198.18.0.%d", i + 1);
+        ASSERT(mgmt_auth_login_rate_check(a, 0) == 1);
+    }
+    ASSERT(mgmt_auth_login_rate_check("198.18.1.1", 0) == 1);
+    ASSERT(mgmt_auth_login_rate_check("198.18.1.1", 1) == 1);   /* right password */
+
+    /* a blocked source keeps its lockout and escalation while it is among
+     * the 256 most recent: fill the rest of the table, then come back */
+    memset(login_rl.entries, 0, sizeof(login_rl.entries));
+    g_now = 1990000000;
+    ASSERT(attempts("10.9.9.9", 6) == MGMT_LOGIN_MAX_ATTEMPTS - 1);
+    for (int i = 0; i < MGMT_LOGIN_MAX_TRACKED - 1; i++) {
+        snprintf(a, sizeof(a), "203.1.%d.%d", i / 250, i % 250 + 1);
+        attempts(a, 1);
+    }
+    ASSERT(attempts("10.9.9.9", 1) == 0);
+    g_now += MGMT_LOGIN_LOCKOUT_SEC + 1;
+    ASSERT(attempts("10.9.9.9", 20) == MGMT_LOGIN_MAX_ATTEMPTS - 1);
+    g_now += MGMT_LOGIN_LOCKOUT_SEC + 1;
+    ASSERT(attempts("10.9.9.9", 1) == 0);                  /* escalated to 900 s */
+
+    /* unblocked sources make room first: a blocked one survives churn */
+    for (int i = 0; i < 2000; i++) {
+        snprintf(a, sizeof(a), "203.2.%d.%d", i / 250, i % 250 + 1);
+        attempts(a, 1);
+    }
+    ASSERT(attempts("10.9.9.9", 1) == 0);
+    PASS("test_login_limiter_full_table");
+}
+
+/* IPv6: one /64 is one source; other /64s are independent. */
+TEST(test_login_limiter_ipv6_prefix) {
+    memset(login_rl.entries, 0, sizeof(login_rl.entries));
+    g_now = 2000000000;
+    char a[64];
+    int ok = 0;
+    for (int i = 0; i < 50; i++) {
+        snprintf(a, sizeof(a), "2001:db8:1:2::%x", i + 1);
+        ok += attempts(a, 1);
+    }
+    ASSERT(ok == MGMT_LOGIN_MAX_ATTEMPTS - 1);
+    ASSERT(attempts("2001:db8:1:2:ffff:1:2:3", 1) == 0);
+    ASSERT(attempts("2001:db8:1:3::1", 1) == 1);
+    ASSERT(attempts("10.0.0.77", 1) == 1);
+    PASS("test_login_limiter_ipv6_prefix");
 }
 
 TEST(test_audit_log_escaped) {
@@ -322,6 +378,8 @@ int run_mgmt_auth_tests(void) {
     test_totp_replay_whole_window();
     test_login_limiter_escalates();
     test_login_limiter_rotation();
+    test_login_limiter_full_table();
+    test_login_limiter_ipv6_prefix();
     test_audit_log_escaped();
     test_setup_token_single_use();
     test_json_lone_backslash();

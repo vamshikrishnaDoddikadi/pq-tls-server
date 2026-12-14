@@ -107,14 +107,22 @@ void mgmt_auth_setup_token_clear(void);
 /**
  * Check if a login attempt from this IP should be allowed.
  * Call with success=0 before checking credentials (counts the attempt) and
- * with success=1 after a successful login (clears the address). Up to 256
- * addresses are tracked; when all of them hold live state, further
- * addresses share one bucket (the limiter never fails open).
+ * with success=1 after a successful login (clears the source). A source is
+ * an IPv4 address or an IPv6 /64. Up to 256 sources are tracked; a source
+ * with no recorded failures is never refused: when the table is full it
+ * replaces the least recently failed source (unblocked ones first).
  * @param ip       Client IP address
  * @param success  1 if login succeeded, 0 if failed
  * @return 1 if allowed, 0 if rate-limited
  */
 int mgmt_auth_login_rate_check(const char *ip, int success);
+
+/**
+ * Key that groups client addresses for per-client limits: an IPv4 address
+ * as is, an IPv6 address as its /64 ("2001:db8:1:2::/64"), since one IPv6
+ * host usually controls a whole /64 (as in the proxy's rate limiter).
+ */
+void mgmt_auth_source_key(const char *ip, char *out, size_t cap);
 
 /* ── TOTP replay protection (H-6 fix) ───────────────────────────── */
 
