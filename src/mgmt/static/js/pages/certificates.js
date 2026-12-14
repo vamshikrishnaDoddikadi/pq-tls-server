@@ -2,6 +2,10 @@
  * Certificate management page
  */
 var CertificatesPage = {
+    _keyTypes: ['ecdsa', 'rsa'],
+    KEY_TYPE_LABELS: { ecdsa: 'ECDSA (P-256)', rsa: 'RSA (2048-bit)',
+                       mldsa65: 'ML-DSA-65 (post-quantum)' },
+
     render: function() {
         return '<h2 class="page-title">Certificates</h2>' +
         '<div id="certsContent"><div class="loading">Loading...</div></div>';
@@ -43,8 +47,8 @@ var CertificatesPage = {
 
         /* Actions */
         html += '<div class="btn-group mb-4">' +
-            '<button class="btn btn-primary" onclick="CertificatesPage.showUpload()">Upload Certificate</button>' +
-            '<button class="btn" onclick="CertificatesPage.showGenerate()">Generate Self-Signed</button>' +
+            '<button class="btn btn-primary" data-on-click="CertificatesPage.showUpload">Upload Certificate</button>' +
+            '<button class="btn" data-on-click="CertificatesPage.showGenerate">Generate Self-Signed</button>' +
             '</div>';
 
         /* Store table */
@@ -68,12 +72,19 @@ var CertificatesPage = {
                 return v ? 'Self-Signed' : 'CA-Signed';
             }}
         ], store, [
-            { label: 'Apply', handler: 'CertificatesPage.applyCert' },
+            { label: 'Apply', handler: 'CertificatesPage.applyCert', disabled: function(row) {
+                return row.has_key === false ? 'No private key for this certificate in the store' : '';
+            }},
             { label: 'Details', handler: 'CertificatesPage.viewDetails' }
         ]);
 
         /* Store for later reference */
         CertificatesPage._store = store;
+        /* what Generate accepts on this server (ML-DSA-65 only where available);
+         * ECDSA first, the server's default */
+        var kt = (data.key_types || ['ecdsa', 'rsa']).slice();
+        kt.sort(function(a, b) { return (b === 'ecdsa') - (a === 'ecdsa'); });
+        CertificatesPage._keyTypes = kt;
     },
 
     showUpload: function() {
@@ -86,8 +97,8 @@ var CertificatesPage = {
             '<div class="form-group"><label>Private Key PEM (optional)</label>' +
             '<textarea id="uploadKey" rows="6" placeholder="-----BEGIN PRIVATE KEY-----"></textarea></div>' +
             '<div class="modal-footer">' +
-            '<button class="btn" onclick="Modal.hide()">Cancel</button>' +
-            '<button class="btn btn-primary" onclick="CertificatesPage.doUpload()">Upload</button></div>'
+            '<button class="btn" data-on-click="Modal.hide">Cancel</button>' +
+            '<button class="btn btn-primary" data-on-click="CertificatesPage.doUpload">Upload</button></div>'
         );
     },
 
@@ -124,16 +135,18 @@ var CertificatesPage = {
             '<div class="grid grid-2">' +
             '<div class="form-group"><label>Key Type</label>' +
             '<select id="genKeyType">' +
-            '<option value="rsa">RSA (2048-bit)</option>' +
-            '<option value="ecdsa">ECDSA (P-256)</option></select></div>' +
+            CertificatesPage._keyTypes.map(function(t) {
+                return '<option value="' + escHtml(t) + '">' +
+                       escHtml(CertificatesPage.KEY_TYPE_LABELS[t] || t) + '</option>';
+            }).join('') + '</select></div>' +
             '<div class="form-group"><label>Validity (days)</label>' +
             '<input type="number" id="genDays" value="365"></div>' +
             '</div>' +
             '<div class="form-group"><label>Subject Alternative Names (comma-separated)</label>' +
             '<input type="text" id="genSans" placeholder="localhost,127.0.0.1"></div>' +
             '<div class="modal-footer">' +
-            '<button class="btn" onclick="Modal.hide()">Cancel</button>' +
-            '<button class="btn btn-primary" onclick="CertificatesPage.doGenerate()">Generate</button></div>'
+            '<button class="btn" data-on-click="Modal.hide">Cancel</button>' +
+            '<button class="btn btn-primary" data-on-click="CertificatesPage.doGenerate">Generate</button></div>'
         );
     },
 
@@ -162,12 +175,12 @@ var CertificatesPage = {
     applyCert: function(idx) {
         var cert = CertificatesPage._store[idx];
         if (!cert) return;
-        var name = cert.filename.replace(/\.(pem|crt)$/, '');
+        var name = cert.name || cert.filename.replace(/\.(pem|crt)$/, '');
         Modal.confirm('Apply Certificate', 'Apply ' + cert.filename + ' as the server certificate and reload TLS?',
             function() {
                 API.applyCert(name).then(function(r) {
                     if (r.status === 'ok') {
-                        Toast.success('Certificate applied and TLS reloaded');
+                        API.notifySaved(r, 'Certificate applied and TLS reloaded');
                         CertificatesPage.load();
                     } else {
                         Toast.error(r.error || 'Apply failed');
@@ -193,7 +206,7 @@ var CertificatesPage = {
             escHtml(cert.fingerprint || 'N/A') + '</dd>' +
             '<dt>Self-Signed</dt><dd>' + (cert.self_signed ? 'Yes' : 'No') + '</dd>' +
             '</dl>' +
-            '<div class="modal-footer"><button class="btn" onclick="Modal.hide()">Close</button></div>'
+            '<div class="modal-footer"><button class="btn" data-on-click="Modal.hide">Close</button></div>'
         );
     },
 

@@ -9,8 +9,9 @@
 # origins, the first-run and 2FA status the login screens rely on.
 # With headless Chrome/Chromium (google-chrome-stable, chromium, or $CHROME):
 # frontend_ui.py drives the SPA itself (setup wizard, dashboard with live
-# data, every page, error reporting, escaping, ACL, logs, TLS groups, login
-# with and without 2FA). Without one those checks are skipped.
+# data, every page, error reporting with stubbed API answers, escaping,
+# ACL, logs, TLS groups, certificates, CSP, login with and without 2FA).
+# Without one those checks are skipped.
 #
 # Ports: E2E_PORT (default 25580) .. E2E_PORT+4, E2E_BACKEND_PORT (25590).
 # =========================================================================
@@ -143,6 +144,15 @@ check "dashboard page served at /" \
 csp=$(grep -i "^Content-Security-Policy:" <<<"$hdr")
 check "CSP allows no other origin (no CDN, no web fonts)" \
     '[ -n "$csp" ] && ! grep -qiE "https?:" <<<"$csp"'
+want="script-src 'self';"
+check "CSP allows no inline script ($want)" '[[ "$csp" == *"$want"* ]]'
+inline=$(grep -rnoE "[[:space:]\"']on[a-z]+[[:space:]]*=" "$ROOT/src/mgmt/static/index.html" \
+         "$ROOT/src/mgmt/static/js" | head -3 | tr '\n' ' ')
+check "no inline event handlers in the dashboard's markup${inline:+ ($inline)}" '[ -z "$inline" ]'
+used=$(grep -rhoE 'var\(--[a-z0-9-]+' --exclude-dir=vendor "$ROOT/src/mgmt/static" | sed 's/^var(//' | sort -u)
+defined=$(grep -rhoE '^[[:space:]]*--[a-z0-9-]+:' "$ROOT/src/mgmt/static/css" | tr -d ' :' | sort -u)
+missing=$(comm -23 <(echo "$used") <(echo "$defined") | tr '\n' ' ')
+check "every CSS variable the dashboard uses is defined${missing:+ (missing: $missing)}" '[ -z "$missing" ]'
 check "index.html loads nothing from other origins" \
     '! grep -qiE "<(script|link)[^>]+(src|href)=\"(https?:)?//" "$WORK/index.html"'
 code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/vendor/no-such-file.js")

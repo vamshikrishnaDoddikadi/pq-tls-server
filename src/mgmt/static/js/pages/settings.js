@@ -29,7 +29,7 @@ var SettingsPage = {
             '<div class="form-group"><label>Port</label>' +
             '<input type="number" id="srvPort" value="' + (listen.port || 8443) + '"></div>' +
             '</div>' +
-            '<button class="btn btn-primary" onclick="SettingsPage.saveListen()">Save</button></div>';
+            '<button class="btn btn-primary" data-on-click="SettingsPage.saveListen">Save</button></div>';
 
         /* Workers */
         html += '<div class="card mb-4">' +
@@ -40,7 +40,7 @@ var SettingsPage = {
             '<div class="form-group"><label>Max Connections</label>' +
             '<input type="number" id="srvMaxConns" value="' + (server.max_connections || 1024) + '"></div>' +
             '</div>' +
-            '<button class="btn btn-primary" onclick="SettingsPage.saveServer()">Save</button></div>';
+            '<button class="btn btn-primary" data-on-click="SettingsPage.saveServer">Save</button></div>';
 
         /* Logging */
         html += '<div class="card mb-4"><h3>Logging</h3>' +
@@ -65,7 +65,7 @@ var SettingsPage = {
             (logging.json ? ' checked' : '') + '>' +
             '<span class="toggle-slider"></span></label></div>' +
             '</div>' +
-            '<button class="btn btn-primary" onclick="SettingsPage.saveLogging()">Save</button></div>';
+            '<button class="btn btn-primary" data-on-click="SettingsPage.saveLogging">Save</button></div>';
 
         /* Process info */
         html += '<div class="card mb-4"><h3>Process</h3>' +
@@ -78,7 +78,7 @@ var SettingsPage = {
         html += '<div class="card">' +
             '<h3>Server Control</h3>' +
             '<p class="text-secondary mb-4">Restart the server to apply pending configuration changes.</p>' +
-            '<button class="btn btn-danger" onclick="SettingsPage.restartServer()">Restart Server</button>' +
+            '<button class="btn btn-danger" data-on-click="SettingsPage.restartServer">Restart Server</button>' +
             '</div>';
 
         document.getElementById('settingsContent').innerHTML = html;
@@ -90,12 +90,7 @@ var SettingsPage = {
             address: Form.getValue('srvAddress'),
             port: Form.getInt('srvPort')
         }).then(function(r) {
-            if (r.restart_required) {
-                Toast.warning('Saved. Restart required.');
-                PQ.showRestartBanner();
-            } else {
-                Toast.success('Listen settings saved');
-            }
+            API.notifySaved(r, 'Listen settings saved');
         }).catch(function(e) { Toast.error('Failed to save: ' + e.message); });
     },
 
@@ -104,12 +99,7 @@ var SettingsPage = {
             workers: Form.getInt('srvWorkers'),
             max_connections: Form.getInt('srvMaxConns')
         }).then(function(r) {
-            if (r.restart_required) {
-                Toast.warning('Saved. Restart required.');
-                PQ.showRestartBanner();
-            } else {
-                Toast.success('Server settings saved');
-            }
+            API.notifySaved(r, 'Server settings saved');
         }).catch(function(e) { Toast.error('Failed to save: ' + e.message); });
     },
 
@@ -120,12 +110,7 @@ var SettingsPage = {
             access_log: Form.getValue('srvAccessLog'),
             json: Form.getValue('srvJsonLog')
         }).then(function(r) {
-            if (r.restart_required) {
-                Toast.warning('Saved. Restart required for some changes.');
-                PQ.showRestartBanner();
-            } else {
-                Toast.success('Logging settings applied');
-            }
+            API.notifySaved(r, 'Logging settings applied');
         }).catch(function(e) { Toast.error('Failed to save: ' + e.message); });
     },
 

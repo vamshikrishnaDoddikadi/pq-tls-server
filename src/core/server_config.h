@@ -138,6 +138,7 @@ typedef struct {
     char      mgmt_origin[PQ_MAX_MGMT_ORIGIN][128]; /* [mgmt] origin: further Origins
                                                        allowed for login and setup */
     int       mgmt_origin_count;
+    int       mgmt_bind_by_alias;            /* bind set by localhost_only: 1, over a bind line: 2 */
 
     /* --- Misc --- */
     int       verbose;

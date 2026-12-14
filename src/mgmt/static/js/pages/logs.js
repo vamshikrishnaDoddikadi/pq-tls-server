@@ -15,18 +15,18 @@ var LogsPage = {
         '<div class="card mb-4">' +
         '<div class="card-header" style="flex-wrap:wrap;gap:8px">' +
         '<div class="inline-flex" style="gap:12px">' +
-        '<label style="font-size:0.85em"><input type="checkbox" id="logDebug" checked onchange="LogsPage.toggleFilter(\'DEBUG\')"> DEBUG</label>' +
-        '<label style="font-size:0.85em"><input type="checkbox" id="logInfo" checked onchange="LogsPage.toggleFilter(\'INFO\')"> INFO</label>' +
-        '<label style="font-size:0.85em"><input type="checkbox" id="logWarn" checked onchange="LogsPage.toggleFilter(\'WARN\')"> WARN</label>' +
-        '<label style="font-size:0.85em"><input type="checkbox" id="logError" checked onchange="LogsPage.toggleFilter(\'ERROR\')"> ERROR</label>' +
+        '<label style="font-size:0.85em"><input type="checkbox" id="logDebug" checked data-on-change="LogsPage.toggleFilter" data-arg="DEBUG"> DEBUG</label>' +
+        '<label style="font-size:0.85em"><input type="checkbox" id="logInfo" checked data-on-change="LogsPage.toggleFilter" data-arg="INFO"> INFO</label>' +
+        '<label style="font-size:0.85em"><input type="checkbox" id="logWarn" checked data-on-change="LogsPage.toggleFilter" data-arg="WARN"> WARN</label>' +
+        '<label style="font-size:0.85em"><input type="checkbox" id="logError" checked data-on-change="LogsPage.toggleFilter" data-arg="ERROR"> ERROR</label>' +
         '</div>' +
         '<div class="inline-flex" style="gap:8px">' +
-        '<input type="text" id="logSearch" placeholder="Filter..." style="width:180px" oninput="LogsPage.updateSearch()">' +
-        '<button class="btn btn-sm" id="logPauseBtn" onclick="LogsPage.togglePause()">Pause</button>' +
-        '<label style="font-size:0.85em"><input type="checkbox" id="logAutoScroll" checked onchange="LogsPage.autoScroll=this.checked"> Auto-scroll</label>' +
-        '<button class="btn btn-sm" onclick="LogsPage.downloadLogs()">Download</button>' +
+        '<input type="text" id="logSearch" placeholder="Filter..." style="width:180px" data-on-input="LogsPage.updateSearch">' +
+        '<button class="btn btn-sm" id="logPauseBtn" data-on-click="LogsPage.togglePause">Pause</button>' +
+        '<label style="font-size:0.85em"><input type="checkbox" id="logAutoScroll" checked data-on-change="LogsPage.setAutoScroll"> Auto-scroll</label>' +
+        '<button class="btn btn-sm" data-on-click="LogsPage.downloadLogs">Download</button>' +
         '</div></div>' +
-        '<div id="logViewer" style="background:var(--bg-primary);border:1px solid var(--border);' +
+        '<div id="logViewer" style="background:var(--bg-primary);border:1px solid hsl(var(--border));' +
         'border-radius:6px;height:500px;overflow-y:auto;padding:12px;font-family:var(--font-mono);' +
         'font-size:0.8em;line-height:1.6;white-space:pre-wrap;word-break:break-all"></div>' +
         '</div>';
@@ -117,6 +117,10 @@ var LogsPage = {
     updateSearch: function() {
         this.searchText = (Form.getValue('logSearch') || '').toLowerCase();
         this.rerender();
+    },
+
+    setAutoScroll: function(e, el) {
+        this.autoScroll = el.checked;
     },
 
     togglePause: function() {

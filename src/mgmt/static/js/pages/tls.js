@@ -124,7 +124,7 @@ var TlsPage = {
             '<div class="card-header"><h3>Current Certificate ' +
             '<span class="badge badge-green">Applied Live</span></h3>' +
             '<div class="btn-group">' +
-            '<button class="btn btn-sm" onclick="TlsPage.reloadCerts()">Reload Certs</button>' +
+            '<button class="btn btn-sm" data-on-click="TlsPage.reloadCerts">Reload Certs</button>' +
             '</div></div>' +
             '<div class="form-group"><label>Certificate File</label>' +
             '<input type="text" id="tlsCert" value="' + escHtml(tls.cert || '') + '"></div>' +
@@ -148,8 +148,8 @@ var TlsPage = {
             '<div class="algo-list-header">Active Groups ' +
             '<span class="text-secondary">— drag to reorder</span></div>' +
             '<div class="algo-list" id="algoActive"' +
-            ' ondragover="TlsPage._onDragOver(event)"' +
-            ' ondrop="TlsPage._onDrop(event)"></div>' +
+            ' data-on-dragover="TlsPage._onDragOver"' +
+            ' data-on-drop="TlsPage._onDrop"></div>' +
             '<div class="algo-list-header mt-4">Available</div>' +
             '<div class="algo-list" id="algoAvailable"></div>' +
             '<div class="algo-preview-wrap">' +
@@ -157,9 +157,9 @@ var TlsPage = {
             '<div class="algo-preview" id="algoPreview"></div>' +
             '</div>' +
             '<div class="btn-group mt-4">' +
-            '<button class="btn btn-primary" onclick="TlsPage.saveGroups()">Save Groups</button>' +
-            '<button class="btn" onclick="TlsPage.addBreak()">Add Tuple Break</button>' +
-            '<button class="btn" onclick="TlsPage.restoreDefault()">Restore Default</button>' +
+            '<button class="btn btn-primary" data-on-click="TlsPage.saveGroups">Save Groups</button>' +
+            '<button class="btn" data-on-click="TlsPage.addBreak">Add Tuple Break</button>' +
+            '<button class="btn" data-on-click="TlsPage.restoreDefault">Restore Default</button>' +
             '</div></div>';
 
         /* ---- Protocol Settings ---- */
@@ -174,7 +174,7 @@ var TlsPage = {
             '<input type="number" id="tlsSessionCache" value="' + escHtml(tls.session_cache_size || 0) + '">' +
             '</div>' +
             '<div class="btn-group">' +
-            '<button class="btn btn-primary" onclick="TlsPage.save()">Save Changes</button>' +
+            '<button class="btn btn-primary" data-on-click="TlsPage.save">Save Changes</button>' +
             '</div></div>';
 
         document.getElementById('tlsContent').innerHTML = html;
@@ -202,11 +202,11 @@ var TlsPage = {
 
     _renderActiveCard: function(group, idx) {
         var open = '<div class="algo-card%CLS%" draggable="true" data-idx="' + idx + '"' +
-            ' ondragstart="TlsPage._onDragStart(event)"' +
-            ' ondragend="TlsPage._onDragEnd(event)">' +
+            ' data-on-dragstart="TlsPage._onDragStart"' +
+            ' data-on-dragend="TlsPage._onDragEnd">' +
             '<span class="drag-handle">⠿</span>';
         var remove = '<span class="algo-card-action" ' +
-            'onclick="TlsPage.removeAt(+this.parentNode.dataset.idx)" title="Remove">×</span>';
+            'data-on-click="TlsPage.removeAt" data-arg="' + idx + '" title="Remove">×</span>';
         if (group === '/') {
             return open.replace('%CLS%', ' algo-break') +
                 '<span class="algo-card-name text-muted">── tuple break (/) ──</span>' +
@@ -227,7 +227,7 @@ var TlsPage = {
         var m = TlsPage._meta[group];
         return '<div class="algo-card disabled" data-group="' + escHtml(group) + '">' +
             '<span class="algo-card-action add" ' +
-            'onclick="TlsPage.addAlgo(this.parentNode.dataset.group)" title="Add">+</span>' +
+            'data-on-click="TlsPage.addAlgo" data-arg="' + escHtml(group) + '" title="Add">+</span>' +
             '<span class="algo-card-name" title="' + escHtml(group) + '">' + escHtml(m.label) + '</span>' +
             '<span class="algo-card-badges">' +
             TlsPage._levelBadge(m.nist_level) +
@@ -278,6 +278,7 @@ var TlsPage = {
     },
 
     removeAt: function(idx) {
+        idx = +idx;
         if (idx >= 0 && idx < TlsPage._active.length) {
             TlsPage._active.splice(idx, 1);
             TlsPage._updateAlgoUI();
@@ -353,12 +354,7 @@ var TlsPage = {
         var groups = TlsPage._groupsString(TlsPage._active);
         if (!groups) { Toast.error('Select at least one group'); return; }
         API.putTls({ groups: groups }).then(function(r) {
-            if (r.restart_required) {
-                Toast.warning('Groups saved. Restart required to apply.');
-                PQ.showRestartBanner();
-            } else {
-                Toast.success('Key exchange groups applied');
-            }
+            API.notifySaved(r, 'Key exchange groups applied');
         }).catch(function(e) { Toast.error('Failed to save groups: ' + e.message); });
     },
 
@@ -371,12 +367,7 @@ var TlsPage = {
             min_version: Form.getValue('tlsMinVer'),
             session_cache_size: Form.getInt('tlsSessionCache')
         }).then(function(r) {
-            if (r.restart_required) {
-                Toast.warning('Saved. Restart required to apply changes.');
-                PQ.showRestartBanner();
-            } else {
-                Toast.success('TLS settings applied');
-            }
+            API.notifySaved(r, 'TLS settings applied');
         }).catch(function(e) { Toast.error('Failed to save TLS settings: ' + e.message); });
     },
 

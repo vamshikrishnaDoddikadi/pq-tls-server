@@ -22,7 +22,7 @@ var UpstreamsPage = {
 
         html += '<div class="card mb-4"><div class="card-header">' +
             '<h3>Backends <span class="badge badge-green">Applied Live</span></h3>' +
-            '<button class="btn btn-sm btn-primary" onclick="UpstreamsPage.addBackend()">Add Backend</button>' +
+            '<button class="btn btn-sm btn-primary" data-on-click="UpstreamsPage.addBackend">Add Backend</button>' +
             '</div><div id="upstreamTable"></div></div>';
 
         html += '<div class="card mb-4"><h3>Timeouts</h3>' +
@@ -33,7 +33,7 @@ var UpstreamsPage = {
             '<input type="number" id="upRespTimeout" value="' + (ups.timeout_ms || 30000) + '"></div>' +
             '</div></div>';
 
-        html += '<button class="btn btn-primary" onclick="UpstreamsPage.save()">Save Changes</button>';
+        html += '<button class="btn btn-primary" data-on-click="UpstreamsPage.save">Save Changes</button>';
 
         document.getElementById('upstreamsContent').innerHTML = html;
         this.renderTable();
@@ -71,8 +71,8 @@ var UpstreamsPage = {
             '<div class="form-group"><label>TLS server name (optional)</label>' +
             '<input type="text" id="beSni" placeholder="defaults to host"></div>' +
             '<div class="modal-footer">' +
-            '<button class="btn" onclick="Modal.hide()">Cancel</button>' +
-            '<button class="btn btn-primary" onclick="UpstreamsPage.confirmAdd()">Add</button></div>'
+            '<button class="btn" data-on-click="Modal.hide">Cancel</button>' +
+            '<button class="btn btn-primary" data-on-click="UpstreamsPage.confirmAdd">Add</button></div>'
         );
     },
 
@@ -114,7 +114,7 @@ var UpstreamsPage = {
             '<input type="text" id="beSni" value="' + escHtml(b.sni || '') +
             '" placeholder="defaults to host"></div>' +
             '<div class="modal-footer">' +
-            '<button class="btn" onclick="Modal.hide()">Cancel</button>' +
+            '<button class="btn" data-on-click="Modal.hide">Cancel</button>' +
             '<button class="btn btn-primary" id="beUpdateBtn">Update</button></div>'
         );
         document.getElementById('beUpdateBtn').onclick = function() {
@@ -144,12 +144,7 @@ var UpstreamsPage = {
             timeout_ms: Form.getInt('upRespTimeout'),
             connect_timeout_ms: Form.getInt('upConnTimeout')
         }).then(function(r) {
-            if (r.restart_required) {
-                Toast.warning('Saved. Restart required.');
-                PQ.showRestartBanner();
-            } else {
-                Toast.success('Upstream settings applied');
-            }
+            API.notifySaved(r, 'Upstream settings applied');
         }).catch(function(e) { Toast.error('Failed to save: ' + e.message); });
     },
 

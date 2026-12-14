@@ -58,6 +58,13 @@ data:
 
     [mgmt]
     bind = 0.0.0.0
+    {{- if .Values.ingress.enabled }}
+    # the ingress host names: logins and anonymous API requests are answered
+    # only for an IP address, localhost or the host of an origin entry
+    {{- range .Values.ingress.hosts }}
+    origin = {{ if $.Values.ingress.tls }}https{{ else }}http{{ end }}://{{ .host }}
+    {{- end }}
+    {{- end }}
 
     {{- if gt (int .Values.rateLimit.perIp) 0 }}
     [rate_limit]

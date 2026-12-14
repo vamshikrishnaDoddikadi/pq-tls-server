@@ -364,6 +364,21 @@ static key_result_t apply_key(pq_server_config_t *cfg, const char *section,
                 (inet_pton(AF_INET, val, a) != 1 && inet_pton(AF_INET6, val, a) != 1))
                 return KEY_INVALID;
             safe_copy(cfg->mgmt_bind, val, sizeof(cfg->mgmt_bind));
+            cfg->mgmt_bind_by_alias = -1;            /* explicit */
+            return KEY_OK;
+        }
+        if (strcmp(key, "origin") == 0) {            /* scheme://host[:port] */
+            size_t n = strlen(val);
+            const char *h = strncmp(val, "http://", 7) == 0 ? val + 7
+                          : strncmp(val, "https://", 8) == 0 ? val + 8 : NULL;
+            if (n && val[n - 1] == '/') n--;
+            if (cfg->mgmt_origin_count >= PQ_MAX_MGMT_ORIGIN || !h || n >= sizeof(cfg->mgmt_origin[0]) ||
+                h >= val + n || memchr(h, '/', (size_t)(val + n - h)) || strpbrk(val, " \t?#@"))
+                return KEY_INVALID;
+            memcpy(cfg->mgmt_origin[cfg->mgmt_origin_count], val, n);
+            cfg->mgmt_origin[cfg->mgmt_origin_count][n] = '\0';
+            if (!valid_origin(cfg->mgmt_origin[cfg->mgmt_origin_count])) return KEY_INVALID;
+            cfg->mgmt_origin_count++;
             return KEY_OK;
         }
         if (strcmp(key, "allow") == 0) {
@@ -374,17 +389,11 @@ static key_result_t apply_key(pq_server_config_t *cfg, const char *section,
             safe_copy(cfg->mgmt_allow[cfg->mgmt_allow_count++], val, sizeof(cfg->mgmt_allow[0]));
             return KEY_OK;
         }
-        if (strcmp(key, "origin") == 0) {
-            if (cfg->mgmt_origin_count >= PQ_MAX_MGMT_ORIGIN ||
-                strlen(val) >= sizeof(cfg->mgmt_origin[0]) || !valid_origin(val))
-                return KEY_INVALID;
-            safe_copy(cfg->mgmt_origin[cfg->mgmt_origin_count++], val, sizeof(cfg->mgmt_origin[0]));
-            return KEY_OK;
-        }
         if (strcmp(key, "localhost_only") == 0) {   /* deprecated alias of bind */
             int b;
             if (parse_bool(val, &b) != 0) return KEY_INVALID;
             safe_copy(cfg->mgmt_bind, b ? "127.0.0.1" : "0.0.0.0", sizeof(cfg->mgmt_bind));
+            cfg->mgmt_bind_by_alias = cfg->mgmt_bind_by_alias < 0 ? 2 : 1;  /* warned at startup */
             return KEY_OK;
         }
     }
@@ -678,6 +687,7 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) 
                 return -1;
             }
             safe_copy(cfg->mgmt_bind, optarg, sizeof(cfg->mgmt_bind));
+            cfg->mgmt_bind_by_alias = -1;
             break;
         }
         case 'h':

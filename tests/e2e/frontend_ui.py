@@ -10,7 +10,7 @@ Usage: frontend_ui.py setup CDP_PORT MGMT_URL SETUP_TOKEN
   2fa:      MGMT_URL has that admin and [mgmt] totp_secret set
 Prints one "PASS|FAIL <check>" line per check (run by frontend.sh).
 """
-import base64, hashlib, hmac, json, os, socket, struct, sys, time, urllib.request
+import base64, hashlib, hmac, json, os, socket, struct, sys, time, urllib.parse, urllib.request
 
 PHASE, CDP_PORT, BASE, ARG = sys.argv[1:5]
 ADMIN, PASSWORD = "admin", "Corr3ct-Horse-Battery!"
@@ -85,6 +85,8 @@ class Page:
             time.sleep(0.1)
         self.ws = WS(tabs[0]["webSocketDebuggerUrl"])
         self._id = 0
+        self.stubs = []         # (method, path, status, body): answered by the test
+        self.req_urls, self.cookie_sent = {}, []
         self.reset()
         for d in ("Runtime", "Network", "Page", "Log"):
             self.call(d + ".enable")
@@ -107,6 +109,22 @@ class Page:
             self.errors.append("log: %s %s" % (p["entry"].get("text"), p["entry"].get("url", "")))
         elif meth == "Network.requestWillBeSent":
             self.urls.append(p["request"]["url"])
+            self.req_urls[p["requestId"]] = p["request"]["url"]
+        elif meth == "Network.requestWillBeSentExtraInfo":
+            if any(k.lower() == "cookie" for k in p.get("headers", {})):
+                self.cookie_sent.append(p["requestId"])
+        elif meth == "Fetch.requestPaused":
+            r = p["request"]
+            path = urllib.parse.urlparse(r["url"]).path
+            for m_, sp, st, body in self.stubs:
+                if r["method"] == m_ and path == sp:
+                    self._send("Fetch.fulfillRequest", {
+                        "requestId": p["requestId"], "responseCode": st,
+                        "responseHeaders": [{"name": "Content-Type", "value": "application/json"}],
+                        "body": base64.b64encode(json.dumps(body).encode()).decode()})
+                    break
+            else:
+                self._send("Fetch.continueRequest", {"requestId": p["requestId"]})
         elif meth == "Page.javascriptDialogOpening":
             self.dialogs.append(p.get("message"))
             self._send("Page.handleJavaScriptDialog", {"accept": False})
@@ -126,6 +144,15 @@ class Page:
                     raise RuntimeError("%s: %s" % (method, m["error"]))
                 return m.get("result", {})
             self._handle(m)
+
+    def stub(self, method, path, status, body):
+        """Answer METHOD PATH with STATUS and the JSON BODY until unstub()."""
+        self.stubs.append((method, path, status, body))
+        self.call("Fetch.enable", {"patterns": [{"urlPattern": "*/api/*"}]})
+
+    def unstub(self):
+        self.stubs = []
+        self.call("Fetch.disable")
 
     def pump(self, secs):
         end = time.time() + secs
@@ -208,7 +235,7 @@ def totp(secret):
 p = Page(CDP_PORT)
 
 if PHASE == "2fa":
-    p.js("localStorage.clear()")
+    p.js("sessionStorage.clear()")
     p.goto(BASE + "/")
     check("2FA: the login form asks for the code when the server requires it",
           p.wait(visible("loginTotp")))
@@ -298,11 +325,22 @@ ok = p.wait(visible("appLayout") + " && !!DashboardPage.charts.conn")
 check("reload with a valid session stays on the dashboard",
       ok and not p.js(visible("loginOverlay")))
 
-cookies = p.call("Network.getAllCookies")["cookies"]
-check("the SPA stores no cookie (Bearer token only)", not cookies,
-      [c["name"] for c in cookies])
 external = [u for u in p.urls if not u.startswith(("http://127.0.0.1", "data:", "about:", "blob:"))]
 check("no request leaves the server (no CDN, no web fonts)", not external, external[:5])
+check("no request for /favicon.ico (the page names an inline icon)",
+      not [u for u in p.urls if u.endswith("/favicon.ico")])
+check("the session token is kept in sessionStorage, not localStorage",
+      p.js("!localStorage.getItem('mgmt_token') && !!sessionStorage.getItem('mgmt_token')"))
+# A cookie for this origin must not travel with API requests (fetch with
+# credentials 'omit'; only the Authorization header authenticates).
+p.js("document.cookie = 'mgmt_token=planted; path=/'")
+p.cookie_sent = []
+p.js("Promise.all([API.getConfig(), API.stats()]).then(function() { return 1; })")
+p.pump(0.5)
+sent = [p.req_urls.get(r, "?") for r in p.cookie_sent]
+check("API requests carry no cookie, even when the origin has one",
+      not [u for u in sent if "/api/" in u], sent)
+p.js("document.cookie = 'mgmt_token=; path=/; max-age=0'")
 
 # ---- every page ------------------------------------------------------------------
 pages = [("tls", "document.getElementById('algoActive')"),
@@ -329,6 +367,124 @@ t = toasts(p)
 check("a rejected save is shown as an error with the server's reason",
       any("toast-error" in x and "max_connections" in x for x in t)
       and not any("toast-success" in x or "toast-warning" in x for x in t), "toasts=%r" % t)
+
+# what mgmt-api answers when the file cannot be written (500) and when there
+# is no config file to write (200, saved: false, warning)
+route(p, "settings", "document.getElementById('srvMaxConns')")
+NOT_SAVED = ("Applied to the running server, but not saved: Permission denied. "
+             "The change will be lost at the next restart.")
+p.stub("PUT", "/api/config/server", 500,
+       {"error": NOT_SAVED, "applied": True, "saved": False, "config_file": "/x.conf"})
+clear_toasts(p)
+p.js("SettingsPage.saveServer()")
+p.wait("!!document.querySelector('.toast')")
+t = toasts(p)
+p.unstub()
+check("a save that could not be written (500, saved: false) is shown as an error",
+      any("toast-error" in x and "not saved" in x for x in t)
+      and not any("toast-success" in x for x in t), "toasts=%r" % t)
+WARN = "Not saved: the server was started without --config. Start it with --config FILE to keep changes."
+p.stub("PUT", "/api/config/server", 200,
+       {"status": "applied", "restart_required": False, "saved": False, "warning": WARN})
+clear_toasts(p)
+p.js("SettingsPage.saveServer()")
+p.wait("!!document.querySelector('.toast')")
+t = toasts(p)
+p.unstub()
+check("an applied but unsaved change (200, saved: false) shows the server's warning",
+      any("toast-warning" in x and "--config FILE" in x for x in t)
+      and not any("toast-success" in x for x in t), "toasts=%r" % t)
+
+tok = p.js("API.getToken()")
+p.stub("POST", "/api/auth/setup", 200,
+       {"status": "ok", "token": tok, "saved": False,
+        "warning": "The admin account is kept in memory only; start the server with --config FILE to keep it."})
+clear_toasts(p)
+p.js("SetupPage.data = {username: 'admin', password: 'x', setupToken: '0'}; SetupPage.finish()")
+p.wait("!!document.querySelector('.toast-warning')")
+t = toasts(p)
+p.unstub()
+check("setup without a config file shows the server's warning",
+      any("toast-warning" in x and "in memory only" in x for x in t), "toasts=%r" % t)
+p.wait(visible("appLayout"))
+
+cfg = p.js("API.getConfig()") or {}
+cfg["config_writable"], cfg["config_file"] = False, "/etc/pq-tls-server/pq-tls-server.conf"
+p.stub("GET", "/api/config", 200, cfg)
+p.js("PQ.init()")
+shown = p.wait(visible("configBanner"))
+text = p.js("document.getElementById('configBannerText').textContent") or ""
+p.unstub()
+p.js("PQ.init()")
+check("the dashboard warns before any change when the config file is not writable",
+      shown and "cannot be saved to /etc/pq-tls-server/pq-tls-server.conf" in text
+      and p.wait("!(%s)" % visible("configBanner")), text)
+
+# ---- the CSS the scripts rely on ------------------------------------------------------
+route(p, "logs", "document.getElementById('logViewer')")
+cols = p.js("(function(){ LogsPage.appendLine('x', 'ERROR'); LogsPage.appendLine('y', 'INFO');"
+            " var v = document.getElementById('logViewer').children, n = v.length;"
+            " return [getComputedStyle(v[n-2]).color, getComputedStyle(v[n-1]).color]; })()") or ["", ""]
+check("Logs: ERROR lines have their own colour", cols[0] and cols[0] != cols[1], cols)
+route(p, "settings", "document.querySelector('.toggle-slider')")
+tw = p.js("[getComputedStyle(document.querySelector('.toggle-slider')).width,"
+          " getComputedStyle(document.querySelector('.toggle input')).opacity]")
+check("toggles are drawn as switches", tw and tw[0] not in ("0px", "auto") and tw[1] == "0", tw)
+route(p, "dashboard", "document.querySelector('.upstream-dot')")
+bg = p.js("getComputedStyle(document.querySelector('.upstream-dot')).backgroundColor")
+check("dashboard: the upstream health dot has a colour", bg and bg != "rgba(0, 0, 0, 0)", bg)
+
+# ---- no inline script: handlers are bound by the page itself -----------------------------
+p.reset()
+route(p, "logs", "document.getElementById('logPauseBtn')")
+p.js("document.getElementById('logPauseBtn').click()")
+paused = p.js("LogsPage.paused && document.getElementById('logPauseBtn').textContent")
+p.js("document.getElementById('logPauseBtn').click()")
+p.js("document.getElementById('logAutoScroll').click()")
+auto = p.js("LogsPage.autoScroll")
+p.js("document.getElementById('logAutoScroll').click()")
+route(p, "tls", "document.querySelectorAll('#algoActive .algo-card').length")
+n0 = p.js("TlsPage._active.length")
+p.js("[].filter.call(document.querySelectorAll('#tlsContent button'),"
+     " function(b) { return b.textContent === 'Add Tuple Break'; })[0].click()")
+n1 = p.js("TlsPage._active.length")
+p.js("document.querySelector('#algoActive .algo-card:last-child .algo-card-action').click()")
+n2 = p.js("TlsPage._active.length")
+check("buttons, checkboxes and card actions work through the page's own listeners",
+      paused == "Resume" and auto is False and n1 == n0 + 1 and n2 == n0 and not p.errors,
+      "paused=%r auto=%r active %r -> %r -> %r errors=%r" % (paused, auto, n0, n1, n2, p.errors))
+blocked = p.js("new Promise(function(res) { var d = document.createElement('div');"
+               " d.innerHTML = '<button id=inl onclick=\"window.__inl=1\">x</button>';"
+               " document.body.appendChild(d); document.getElementById('inl').click();"
+               " setTimeout(function() { d.remove(); res(window.__inl === undefined); }, 200); })")
+check("the CSP blocks inline event handlers", blocked is True, blocked)
+p.reset()
+
+# ---- certificates: what this server can generate, Apply needs a key ------------------------
+route(p, "certificates", "CertificatesPage._store && CertificatesPage._store.length")
+kt = p.js("API.listCerts().then(function(d) { return d.key_types; })") or []
+p.js("CertificatesPage.showGenerate()")
+opts = p.js("[].map.call(document.querySelectorAll('#genKeyType option'), function(o) { return o.value; })") or []
+p.js("Modal.hide()")
+check("Generate offers the server's key types, ECDSA first", opts and opts[0] == "ecdsa"
+      and sorted(opts) == sorted(kt), "options=%r key_types=%r" % (opts, kt))
+dis = p.js("(function() { var i = CertificatesPage._store.findIndex(function(c) {"
+           " return c.has_key === false; }); if (i < 0) return 'no key-less entry';"
+           " var b = document.querySelector('#certStoreTable button[data-arg=\"' + i + '\"]');"
+           " return b && b.textContent === 'Apply' && b.disabled ? b.title : 'enabled'; })()")
+check("Apply is disabled for a certificate without its private key",
+      isinstance(dis, str) and "private key" in dis, dis)
+if "mldsa65" in kt:
+    clear_toasts(p)
+    p.js("CertificatesPage.showGenerate()")
+    setval(p, "genCn", "pq-ui.local")
+    p.js("document.getElementById('genKeyType').value = 'mldsa65';"
+         " document.querySelector('#modalContent [data-on-click=\"CertificatesPage.doGenerate\"]').click()")
+    p.wait("!!document.querySelector('.toast')", 30)
+    got = p.wait("CertificatesPage._store && CertificatesPage._store.filter(function(c) {"
+                 " return /ML-DSA/i.test(c.key_type || ''); }).length", 10)
+    check("an ML-DSA-65 certificate can be generated from the dashboard", got,
+          "toasts=%r" % toasts(p))
 
 # ---- escaping ---------------------------------------------------------------------------
 check("escHtml escapes quotes too",
@@ -360,15 +516,40 @@ else:
     check("a certificate file name is shown as text in the Apply dialog", False,
           "test file not listed: %r" % p.js("CertificatesPage._store"))
 
+p.reset()
+evil = '"><img id=pwnHost src=x>'
+route(p, "upstreams", "document.getElementById('upstreamTable')")
+p.js("UpstreamsPage.backends.push({host: %s, port: 80, weight: 1, use_tls: false, healthy: true});"
+     " UpstreamsPage.renderTable(); UpstreamsPage.editBackend(UpstreamsPage.backends.length - 1)"
+     % json.dumps(evil))
+p.pump(0.3)
+ok = (p.js("document.getElementById('beHost').value") == evil
+      and not p.js("!!document.getElementById('pwnHost')"))
+p.js("Modal.hide(); UpstreamsPage.backends.pop(); UpstreamsPage.renderTable()")
+check("an upstream host is shown as text in the table and the Edit dialog", ok and not p.dialogs)
+route(p, "tls", "document.getElementById('algoActive')")
+p.js("TlsPage._active = [%s, 'X25519']; TlsPage._updateAlgoUI()" % json.dumps(evil.replace("Host", "Group")))
+ok = (not p.js("!!document.getElementById('pwnGroup')")
+      and evil.replace("Host", "Group") in (p.js("document.getElementById('algoActive').textContent") or ""))
+check("a TLS group name is shown as text in the group list", ok and not p.dialogs)
+p.js("SetupPage.data = {username: %s}; SetupPage.step = 3; SetupPage.renderStep()"
+     % json.dumps(evil.replace("Host", "User")))
+ok = (not p.js("!!document.getElementById('pwnUser')")
+      and evil.replace("Host", "User") in (p.js("document.querySelector('.wizard-review').textContent") or ""))
+p.js("SetupPage.data = {}; document.getElementById('setupContainer').innerHTML = ''")
+check("the setup review shows the username as text", ok and not p.dialogs)
+
 # ---- ACL: IPv6 -------------------------------------------------------------------------------
 route(p, "security", "document.getElementById('aclNewEntry')")
 clear_toasts(p)
-for e in ("2001:db8::/32", "::1", "not-an-ip", "10.0.0.0/33", "2001:db8::/129"):
+for e in ("2001:db8::/32", "::1", "::ffff:192.0.2.1", "not-an-ip", "10.0.0.0/33",
+          "2001:db8::/129", "2001:db8:::1", "1::2::3"):
     setval(p, "aclNewEntry", e)
     p.js("SecurityPage.addAclEntry()")
 entries = p.js("SecurityPage.aclEntries")
 check("ACL: IPv6 entries accepted, invalid ones refused",
-      entries == ["2001:db8::/32", "::1"] and len(toasts(p)) == 3, "entries=%r" % entries)
+      entries == ["2001:db8::/32", "::1", "::ffff:192.0.2.1"] and len(toasts(p)) == 5,
+      "entries=%r" % entries)
 
 # ---- Logs filters ----------------------------------------------------------------------------
 route(p, "logs", "document.getElementById('logViewer').children.length > 0")

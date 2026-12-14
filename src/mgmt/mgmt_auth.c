@@ -420,7 +420,7 @@ int mgmt_auth_is_totp_enabled(const pq_server_config_t *cfg) {
 #define MGMT_LOGIN_MAX_TRACKED 256
 
 typedef struct {
-    char           ip[64];
+    char           ip[64];          /* source key: IPv4 address or IPv6 /64 */
     int            fail_count;      /* failures in the current window */
     int            strikes;         /* lockouts so far (the 2nd and later escalate) */
     time_t         last_fail;
@@ -430,7 +430,6 @@ typedef struct {
 
 static struct {
     login_tracker_t entries[MGMT_LOGIN_MAX_TRACKED];
-    login_tracker_t overflow;       /* shared by addresses that find the table full */
     pthread_mutex_t lock;
 } login_rl = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
@@ -441,34 +440,56 @@ static int tracker_expired(const login_tracker_t *e, time_t now) {
     return e->fail_count == 0 || now - e->last_fail > MGMT_LOGIN_WINDOW_SEC;
 }
 
+void mgmt_auth_source_key(const char *ip, char *out, size_t cap) {
+    struct in6_addr a;
+    char buf[INET6_ADDRSTRLEN];
+    if (strchr(ip, ':') && inet_pton(AF_INET6, ip, &a) == 1) {
+        memset(a.s6_addr + 8, 0, 8);
+        if (inet_ntop(AF_INET6, &a, buf, sizeof(buf))) {
+            snprintf(out, cap, "%s/64", buf);
+            return;
+        }
+    }
+    snprintf(out, cap, "%s", ip);
+}
+
 int mgmt_auth_login_rate_check(const char *ip, int success) {
-    if (!ip) ip = "?";
+    char key[64];
+    mgmt_auth_source_key(ip ? ip : "?", key, sizeof(key));
     pthread_mutex_lock(&login_rl.lock);
     time_t now = time(NULL);
-    login_tracker_t *e = NULL, *spare = NULL;
+    login_tracker_t *e = NULL, *spare = NULL, *victim = NULL;
 
     for (int i = 0; i < MGMT_LOGIN_MAX_TRACKED; i++) {
         login_tracker_t *t = &login_rl.entries[i];
-        if (t->active && strcmp(t->ip, ip) == 0) { e = t; break; }
-        if (!spare && (!t->active || tracker_expired(t, now))) spare = t;
+        if (t->active && strcmp(t->ip, key) == 0) { e = t; break; }
+        if (!t->active || tracker_expired(t, now)) {
+            if (!spare) spare = t;
+        } else if (!victim ||                       /* unblocked first, then oldest */
+                   (victim->blocked_until > now) > (t->blocked_until > now) ||
+                   ((victim->blocked_until > now) == (t->blocked_until > now) &&
+                    t->last_fail < victim->last_fail)) {
+            victim = t;
+        }
     }
-    if (!e && success) {                /* nothing recorded for this address */
+    if (!e && success) {                /* nothing recorded for this source */
         pthread_mutex_unlock(&login_rl.lock);
         return 1;
     }
-    if (!e && spare) {
-        memset(spare, 0, sizeof(*spare));
-        spare->active = 1;
-        snprintf(spare->ip, sizeof(spare->ip), "%s", ip);
-        e = spare;
+    /* A source with no recorded failures is never refused: when the table
+     * is full it takes the place of the least recently failed source (an
+     * unblocked one if there is any). A shared overflow bucket would let a
+     * few hundred addresses lock the admin out from everywhere else. */
+    if (!e) {
+        e = spare ? spare : victim;
+        memset(e, 0, sizeof(*e));
+        e->active = 1;
+        snprintf(e->ip, sizeof(e->ip), "%s", key);
     }
-    /* Never fail open: when every entry holds live state, the remaining
-     * addresses share one bucket instead of getting fresh counters. */
-    if (!e) e = &login_rl.overflow;
 
     int allowed = 1;
     if (success) {
-        if (e != &login_rl.overflow) memset(e, 0, sizeof(*e));
+        memset(e, 0, sizeof(*e));
     } else if (e->blocked_until > now) {
         allowed = 0;
     } else {

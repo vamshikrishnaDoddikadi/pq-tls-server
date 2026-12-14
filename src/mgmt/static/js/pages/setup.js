@@ -49,7 +49,7 @@ var SetupPage = {
                 '</div>' +
                 '<div class="form-group">' +
                 '<label>Password</label>' +
-                '<input type="password" id="setupPass" oninput="SetupPage.checkStrength()">' +
+                '<input type="password" id="setupPass" data-on-input="SetupPage.checkStrength">' +
                 '<div class="password-strength" id="passStrength"></div>' +
                 '</div>' +
                 '<div class="form-group">' +
@@ -68,11 +68,11 @@ var SetupPage = {
         }
 
         var prevBtn = this.step > 1
-            ? '<button class="btn" onclick="SetupPage.prev()">Back</button>'
+            ? '<button class="btn" data-on-click="SetupPage.prev">Back</button>'
             : '<div></div>';
         var nextBtn = this.step < this.maxSteps
-            ? '<button class="btn btn-primary" onclick="SetupPage.next()">Next</button>'
-            : '<button class="btn btn-success" onclick="SetupPage.finish()">Complete Setup</button>';
+            ? '<button class="btn btn-primary" data-on-click="SetupPage.next">Next</button>'
+            : '<button class="btn btn-success" data-on-click="SetupPage.finish">Complete Setup</button>';
 
         document.getElementById('setupContainer').innerHTML =
             '<div class="wizard-card">' +
@@ -140,6 +140,11 @@ var SetupPage = {
             SetupPage.data = {};
             SetupPage.hide();
             Toast.success('Setup complete! Welcome to PQ-TLS Management.');
+            /* no writable config file: the account lasts until a restart */
+            if (data.saved === false || data.warning) {
+                Toast.warning(data.warning || 'The admin account was not saved: it is lost at ' +
+                              'the next restart. Start the server with --config FILE to keep it.');
+            }
             PQ.init();
         }, function(e) {
             if (!e.status) { Toast.error('Connection error during setup'); return; }

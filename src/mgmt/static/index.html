@@ -7,6 +7,7 @@
     <link rel="stylesheet" href="css/main.css">
     <link rel="stylesheet" href="css/charts.css">
     <link rel="stylesheet" href="css/wizard.css">
+    <link rel="icon" href="data:,">
     <script src="vendor/chart.min.js"></script>
 </head>
 <body>
@@ -23,8 +24,14 @@
     <!-- Restart banner -->
     <div id="restartBanner" class="restart-banner" style="display:none">
         <span>Configuration changes require a server restart to take effect.</span>
-        <button class="btn btn-sm" onclick="PQ.restartServer()">Restart Now</button>
-        <button class="btn btn-ghost btn-sm" onclick="this.parentElement.style.display='none'">Dismiss</button>
+        <button class="btn btn-sm" data-on-click="PQ.restartServer">Restart Now</button>
+        <button class="btn btn-ghost btn-sm" data-on-click="PQ.hideBanner" data-arg="restartBanner">Dismiss</button>
+    </div>
+
+    <!-- Settings cannot be saved (GET /api/config: config_writable false) -->
+    <div id="configBanner" class="restart-banner" style="display:none">
+        <span id="configBannerText"></span>
+        <button class="btn btn-ghost btn-sm" data-on-click="PQ.hideBanner" data-arg="configBanner">Dismiss</button>
     </div>
 
     <!-- Main layout -->

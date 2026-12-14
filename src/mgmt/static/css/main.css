@@ -46,6 +46,18 @@
     --danger: 0 84% 60%;
     --info: 217 91% 60%;
 
+    /* Complete colours used by the page scripts, charts.css and wizard.css */
+    --accent-green: hsl(var(--success));
+    --accent-red: hsl(var(--danger));
+    --accent-orange: hsl(25 95% 53%);
+    --accent-purple: hsl(var(--chart-3));
+    --accent-cyan: hsl(187 92% 55%);
+    --text-primary: hsl(var(--foreground));
+    --text-secondary: hsl(var(--muted-foreground));
+    --text-muted: hsl(215 16% 47%);
+    --bg-primary: hsl(var(--background));
+    --bg-tertiary: hsl(var(--muted));
+
     /* Shadows — shadcn-style */
     --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.5);
     --shadow: 0 1px 3px 0 rgb(0 0 0 / 0.6), 0 1px 2px -1px rgb(0 0 0 / 0.6);
@@ -727,6 +739,29 @@ h4 { font-size: 1rem; }
 }
 
 .login-card .card-header { text-align: center; padding-bottom: 1.5rem; }
+
+/* ======================================================================== */
+/* TOGGLE SWITCH: <label class="toggle"><input type="checkbox"><span class="toggle-slider"> */
+/* ======================================================================== */
+.toggle { position: relative; display: inline-block; width: 2.25rem; height: 1.25rem; flex-shrink: 0; }
+.toggle input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; z-index: 1; }
+.toggle-slider {
+    position: absolute; inset: 0;
+    background: hsl(var(--muted));
+    border: 1px solid hsl(var(--border));
+    border-radius: 999px;
+    transition: background var(--transition-fast);
+}
+.toggle-slider::before {
+    content: ""; position: absolute; top: 2px; left: 2px;
+    width: calc(1.25rem - 6px); height: calc(1.25rem - 6px);
+    background: hsl(var(--muted-foreground));
+    border-radius: 50%;
+    transition: transform var(--transition-fast), background var(--transition-fast);
+}
+.toggle input:checked + .toggle-slider { background: hsl(var(--primary) / 0.25); border-color: hsl(var(--primary) / 0.6); }
+.toggle input:checked + .toggle-slider::before { transform: translateX(1rem); background: hsl(var(--primary)); }
+.toggle input:focus-visible + .toggle-slider { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
 
 /* ======================================================================== */
 /* RESTART BANNER                                                           */
