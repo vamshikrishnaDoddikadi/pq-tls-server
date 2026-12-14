@@ -129,7 +129,7 @@ regenerated `src/mgmt/static_assets.c`; the build stops with
 ### Tests
 
 ```bash
-ctest --test-dir build                              # unit + registry tests
+ctest --test-dir build                              # unit + registry tests (CMake < 3.20: cd build && ctest)
 tests/e2e/e2e.sh build/bin/pq-tls-server            # real PQ handshakes, header rewriting, timeouts, reload, OCSP
 tests/e2e/tls.sh build/bin/pq-tls-server            # handshake deadline, require_pq, SIGHUP, OCSP, daemon mode, CLI
 tests/e2e/proxy.sh build/bin/pq-tls-server          # header trust, smuggling, timeouts, half-close, drain, 502/504, backend health
@@ -141,8 +141,8 @@ tests/e2e/crypto-bench.sh build/bin/pq-tls-server   # /api/algorithms, negotiati
 tests/e2e/packaging.sh build/bin/pq-tls-server      # scripts, install, systemd, Docker, compose, Helm
 ```
 
-Each suite starts its own servers on 127.0.0.1 and prints its port range
-(`E2E_PORT`, `E2E_BACKEND_PORT` move it). The PQ checks need an `openssl` CLI
+Each suite starts its own servers on 127.0.0.1, on the port range given in
+its header (`E2E_PORT`, `E2E_BACKEND_PORT` move it). The PQ checks need an `openssl` CLI
 that can negotiate X25519MLKEM768 (OpenSSL 3.5+, or oqs-provider through
 `OPENSSL_MODULES`); without one they are skipped. The browser checks of
 `frontend.sh` need headless Chrome or Chromium (`CHROME=...`). `packaging.sh`
