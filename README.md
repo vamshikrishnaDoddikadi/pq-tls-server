@@ -3,13 +3,11 @@
 [![CI](https://github.com/vamshikrishnaDoddikadi/pq-tls-server/actions/workflows/ci.yml/badge.svg)](https://github.com/vamshikrishnaDoddikadi/pq-tls-server/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CLA Assistant](https://github.com/vamshikrishnaDoddikadi/pq-tls-server/actions/workflows/cla.yml/badge.svg)](.github/workflows/cla.yml)
-[![TLS 1.3](https://img.shields.io/badge/TLS-1.3-green.svg)]()
-[![Post-Quantum](https://img.shields.io/badge/Post--Quantum-ML--KEM--768-purple.svg)]()
-[![C](https://img.shields.io/badge/language-C-blue.svg)]()
+[![TLS 1.3](https://img.shields.io/badge/TLS-1.3-green.svg)](https://www.rfc-editor.org/rfc/rfc8446)
+[![Post-Quantum](https://img.shields.io/badge/Post--Quantum-ML--KEM--768-purple.svg)](https://csrc.nist.gov/pubs/fips/203/final)
+[![C](https://img.shields.io/badge/language-C-blue.svg)](#building)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 [![Code of Conduct](https://img.shields.io/badge/Contributor%20Covenant-2.1-4baaaa.svg)](CODE_OF_CONDUCT.md)
-
-
 
 **Post-Quantum TLS Termination Reverse Proxy**
 
@@ -154,7 +152,8 @@ its header (`E2E_PORT`, `E2E_BACKEND_PORT` move it). The PQ checks need an `open
 that can negotiate X25519MLKEM768 (OpenSSL 3.5+, or oqs-provider through
 `OPENSSL_MODULES`); without one they are skipped (with `E2E_REQUIRE_PQ=1`
 `tls.sh`, `mgmt-api.sh` and `packaging.sh` fail instead). The browser checks of
-`frontend.sh` need headless Chrome or Chromium (`CHROME=...`); with
+`frontend.sh` need headless Chrome or Chromium (on PATH, or named by
+`CHROME=/opt/google/chrome/chrome`); with
 `E2E_REQUIRE_BROWSER=1` a missing browser is a failure. `packaging.sh` needs
 docker and helm for its container sections (`PKG_SECTIONS` selects).
 [CONTRIBUTING.md](CONTRIBUTING.md#testing) explains how to run all of them.
@@ -169,13 +168,15 @@ on release tags and manual runs.
 ### Install system-wide
 
 ```bash
-sudo scripts/install.sh [--prefix DIR]
+sudo scripts/install.sh                        # prefix /usr/local
+sudo scripts/install.sh --prefix /opt/pq-tls   # or another prefix
 ```
 
 This builds the pinned dependencies and the server as your user (in `vendor/`
-and `build-install/`), then installs `<prefix>/bin/pq-tls-server`,
-`<prefix>/lib/liboqs.so*` and, on OpenSSL < 3.5,
-`<prefix>/lib/ossl-modules/oqsprovider.so` (the unit sets `OPENSSL_MODULES`).
+and `build-install/`), then installs `/usr/local/bin/pq-tls-server`,
+`/usr/local/lib/liboqs.so*` and, on OpenSSL < 3.5,
+`/usr/local/lib/ossl-modules/oqsprovider.so` (the unit sets `OPENSSL_MODULES`);
+with `--prefix` the same paths under that directory.
 It also installs `/etc/pq-tls-server/pq-tls-server.conf` (an existing one is
 kept) and the systemd unit, and creates the user `pq-tls`. Then run
 `sudo scripts/gen-certs.sh --group pq-tls /etc/pq-tls-server/certs` (or install
@@ -282,7 +283,7 @@ after whitespace starts a comment, so a value cannot contain ` #`.
 | `-V, --version` | Print the version, OpenSSL and liboqs, then exit | |
 | `-h, --help` | Show the help | |
 
-Subcommands: `pq-tls-server benchmark ...` and `pq-tls-server agility ...`
+Subcommands: `pq-tls-server benchmark` and `pq-tls-server agility`
 (see [Benchmarking](#benchmarking)).
 
 ### Backend formats
@@ -323,7 +324,7 @@ backend handshakes are answered with `502` and counted in
 | Setting | Behaviour |
 |---------|-----------|
 | default | Offers `X25519MLKEM768:SecP256r1MLKEM768/X25519:P-256`. The hybrid PQ groups are their own preference tuple, so a PQ-capable client that sends only an X25519 or P-256 key share gets a HelloRetryRequest and ends on the PQ group (OpenSSL >= 3.5; OpenSSL 3.0-3.4 gets the same list without tuples). Other clients fall back to a classical group. An empty `groups =` means this default. |
-| `--require-pq` / `[tls] require_pq = true` | Offers only PQ groups and TLS 1.3; classical-only clients fail the handshake (logged as `Rejected ...: no post-quantum key exchange offered`, counted in `pqtls_pq_rejected_total`, and recorded in the negotiation audit log with `accepted: false`, group `none` and the groups the client offered), and every connection is re-checked after the handshake. A client that offers post-quantum groups, but none of the configured ones, is refused without being counted (logged as `TLS handshake failed from ...: none of the post-quantum groups it offers is enabled here (--require-pq)`). `groups = DEFAULT` with `--require-pq` offers DEFAULT's post-quantum group (X25519MLKEM768, OpenSSL >= 3.5); `-name` entries remove a group. Refuses to start if no PQ group is left. |
+| `--require-pq` / `[tls] require_pq = true` | Offers only PQ groups and TLS 1.3; classical-only clients fail the handshake (logged as `Rejected 1.2.3.4:5678: no post-quantum key exchange offered (--require-pq)`, counted in `pqtls_pq_rejected_total`, and recorded in the negotiation audit log with `accepted: false`, group `none` and the groups the client offered), and every connection is re-checked after the handshake. A client that offers post-quantum groups, but none of the configured ones, is refused without being counted (logged as `TLS handshake failed from 1.2.3.4:5678: none of the post-quantum groups it offers is enabled here (--require-pq)`). `groups = DEFAULT` with `--require-pq` offers DEFAULT's post-quantum group (X25519MLKEM768, OpenSSL >= 3.5); `-name` entries remove a group. Refuses to start if no PQ group is left. |
 
 Groups the loaded OpenSSL providers do not support, and groups listed twice,
 are skipped with a warning that names the reason; under `--require-pq` the
@@ -372,7 +373,8 @@ not cut. Use `--mode tcp` for non-HTTP protocols.
 list it as trusted so the real client address survives:
 
 ```bash
-pq-tls-server ... --trusted-proxy 10.0.0.0/8      # or [listen] trusted_proxy = 10.0.0.0/8
+pq-tls-server -c certs/server.crt -k certs/server.key -b 127.0.0.1:8080 \
+    --trusted-proxy 10.0.0.0/8      # or [listen] trusted_proxy = 10.0.0.0/8
 ```
 
 For connections from a trusted address, the incoming `X-Forwarded-For` chain
@@ -390,24 +392,27 @@ balancer).
 ### Management Dashboard
 
 ```bash
-pq-tls-server --health-port 9090 ...
+pq-tls-server -c certs/server.crt -k certs/server.key -b 127.0.0.1:8080 \
+    --health-port 9090
 ```
 
 Open `http://localhost:9090` for the management UI. On first visit, a setup
 wizard creates the admin account; it asks for the one-time **setup token**
-that the server writes to its log at startup (a WARN line "First-run setup:
-... admin account: <32 hex characters>" in the configured log: stderr, the
+that the server writes to its log at startup (a WARN line that begins
+"First-run setup: open the management dashboard" and ends with the token, 32
+hex characters, in the configured log: stderr, the
 `-l` / `[logging] file`, JSON logs and daemon mode included, whatever the log
 level), so nobody else who can reach the port can claim the account first. The
 wizard only creates the admin account; TLS and backend settings stay as
-configured. With `[mgmt] totp_secret` set (a base32 secret you generate and
-add to an authenticator app; there is no enrollment screen), the login form
-also asks for the 6-digit code.
+configured. With `[mgmt] totp_secret` set (a base32 secret you generate, for
+example with `head -c 20 /dev/urandom | base32`, and add to an authenticator
+app; there is no enrollment screen), the login form also asks for the 6-digit
+code.
 
 > The dashboard speaks plain HTTP and binds 127.0.0.1 by default. To expose it
 > set `[mgmt] bind = 0.0.0.0` (or `--mgmt-bind`), restrict clients with
-> `[mgmt] allow = CIDR` (repeatable; it covers every path on that port,
-> `/health` and `/metrics` included; `[acl]` covers only the TLS port), or put
+> `[mgmt] allow = 10.0.0.0/8` (an address or CIDR range, repeatable; it
+> covers every path on that port, `/health` and `/metrics` included; `[acl]` covers only the TLS port), or put
 > it behind an authenticating TLS reverse proxy. If the proxy rewrites Host and
 > sends no X-Forwarded-Host, or the dashboard is reached by a host name (not
 > an IP address or `localhost`), list that origin with
@@ -417,7 +422,8 @@ also asks for the 6-digit code.
 > `[mgmt] localhost_only` is deprecated: true = bind 127.0.0.1, false = bind
 > 0.0.0.0. Earlier versions wrote `localhost_only = false` into every saved
 > configuration; such a line still decides the address, and startup logs a
-> warning naming it and the `bind = ...` line to replace it with.
+> warning naming it and the line to replace it with (`bind = 127.0.0.1`, or
+> `bind = 0.0.0.0` to keep listening on all interfaces).
 > `[mgmt] enabled = false` leaves only `/health` and `/metrics` on the port.
 > The login limiter counts failures per TCP peer address (IPv6: per /64; a
 > source that has not failed is never refused): behind a reverse proxy all
@@ -461,9 +467,21 @@ the next restart, and the answers say so (`saved:false` with a warning).
 | `GET /api/mgmt/status`, `POST /api/mgmt/restart` | Yes | Version, `pq_available`, `pq_source` (`native`, `oqs-provider`, `native+oqs-provider` or `none`), OpenSSL version; restart |
 | `GET /api/logs/stream`, `GET /api/logs/recent?lines=N` | Yes | Log streaming and history |
 
-API requests authenticate only with `Authorization: Bearer <token>` (the
-token from `/api/auth/login` or setup); no cookie is set or accepted. Login
-and setup requests whose browser `Origin` matches neither `Host`,
+API requests authenticate only with an `Authorization: Bearer` header that
+carries the `token` returned by `/api/auth/login` or setup; no cookie is set
+or accepted. From a shell (it asks for the dashboard user and password; with
+2FA add `"totp_code"` to the JSON; write a `"` or `\` in the password as `\"`
+or `\\`):
+
+```bash
+read -rp 'Dashboard user: ' U; read -rsp 'Password: ' P; echo
+TOKEN=$(printf '{"username":"%s","password":"%s"}' "$U" "$P" |
+    curl -s --data @- http://localhost:9090/api/auth/login |
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+curl -s -H "Authorization: Bearer $TOKEN" http://localhost:9090/api/config
+```
+
+Login and setup requests whose browser `Origin` matches neither `Host`,
 `X-Forwarded-Host` nor an `[mgmt] origin` entry get `403`; other requests
 need the Bearer token, which another origin cannot send. Logins, setup and
 API requests without a valid session whose `Host` is not an IP address,
@@ -478,7 +496,10 @@ failed login answers `{"error":"Invalid credentials","totp_required":true}`.
 `pq_available`. HEAD is answered for `/health`, `/metrics`, `/api/stats` and
 the dashboard files.
 
-Saves answer `{"saved":true,...}`, or `500` with `saved:false` and the reason
+Saves answer
+`{"status":"applied","restart_required":false,"saved":true,"config_file":"/etc/pq-tls-server/pq-tls-server.conf"}`
+(`"status":"saved"` and `"restart_required":true` for a setting that takes
+effect after a restart), or `500` with `saved:false` and the reason
 (for an edited file that would not load, the loader's message) when the file
 could not be written. They answer `200` with `saved:false` and a `warning`
 when the server runs without a configuration file (setup too: the account is
@@ -504,7 +525,7 @@ new one. Authentication
 events (`LOGIN_SUCCESS`, `LOGIN_FAIL`, `LOGIN_BLOCKED`, `TOTP_FAIL`,
 `SETUP_TOKEN_FAIL`, `SETUP_COMPLETE`, `SETUP_COMPLETE_NOT_SAVED`,
 `SETUP_SAVE_FAILED`) are logged as
-`AUDIT event=LOGIN_FAIL ip=... user="..."` (WARN for failures, INFO for
+`AUDIT event=LOGIN_FAIL ip=1.2.3.4 user="admin"` (WARN for failures, INFO for
 successes, at any log level; control characters and quotes in the user name
 are escaped).
 
@@ -512,7 +533,8 @@ are escaped).
 
 ```bash
 # Allow 50 new connections/sec per client, burst of 100
-pq-tls-server --rate-limit 50 ...
+pq-tls-server -c certs/server.crt -k certs/server.key -b 127.0.0.1:8080 \
+    --rate-limit 50
 ```
 
 Or in the config file:
@@ -555,7 +577,7 @@ second with a count. The ACL applies to the TLS port; the management port has
 # and OCSP files without downtime
 sudo systemctl reload pq-tls-server        # systemd unit (sends SIGHUP)
 kill -HUP $(cat /run/pq-tls-server.pid)    # daemon mode (or the --pid-file you set)
-kill -HUP <pid>                            # otherwise
+pkill -HUP -x pq-tls-server                # otherwise (every pq-tls-server process)
 ```
 
 Existing connections continue with the old certificate. New connections use
@@ -622,8 +644,8 @@ as a backend failure).
 
 Log lines look like `[2026-12-14T09:00:00+01:00] [INFO] Handshake OK
 1.2.3.4:5678  proto=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384 group=X25519MLKEM768
-pq=yes  3.8ms` (ISO 8601 with UTC offset). With `-j` each line is
-`{"ts":"2026-12-14T09:00:00+01:00","level":"INFO","msg":"..."}`. With
+pq=yes  3.8ms` (ISO 8601 with UTC offset). With `-j` the same line is
+`{"ts":"2026-12-14T09:00:00+01:00","level":"INFO","msg":"Handshake OK 1.2.3.4:5678  proto=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384 group=X25519MLKEM768 pq=yes  3.8ms"}`. With
 `access_log = true` (the default) every connection that completes the TLS
 handshake also gets a `CLOSE` line with the backend, request count and bytes. Backend connect details are logged
 at debug level.
@@ -804,8 +826,9 @@ pq-tls-server/
 │   └── embed_assets.sh       # Regenerate src/mgmt/static_assets.c
 ├── tests/
 │   ├── test_*.c              # Unit tests (ctest)
-│   └── e2e/                  # End-to-end suites (e2e.sh, tls.sh, proxy.sh, ...,
-│                             #   packaging.sh: Docker, compose, Helm, install.sh, systemd)
+│   └── e2e/                  # End-to-end suites: e2e.sh, tls.sh, proxy.sh, security.sh,
+│                             #   mgmt-server.sh, mgmt-api.sh, frontend.sh, crypto-bench.sh,
+│                             #   packaging.sh (Docker, compose, Helm, install.sh, systemd)
 └── src/
     ├── common/               # PQ crypto library + crypto-agility registry
     │   ├── pq_kem.*          # ML-KEM key encapsulation
@@ -911,8 +934,7 @@ The hybrid approach (X25519 + ML-KEM-768) means that even if ML-KEM were broken,
 | **Code of Conduct** | [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — community standards |
 | **Security Policy** | [SECURITY.md](SECURITY.md) — vulnerability disclosure |
 | **Contributor License** | [CLA.md](CLA.md) — required for code contributions |
-| **Issues** | [GitHub Issues](https://github.com/vamshikrishnaDoddikadi/pq-tls-server/issues) — bugs & feature requests |
-| **Discussion** | [GitHub Discussions](https://github.com/vamshikrishnaDoddikadi/pq-tls-server/discussions) — questions & ideas |
+| **Issues** | [GitHub Issues](https://github.com/vamshikrishnaDoddikadi/pq-tls-server/issues) — bugs, feature requests & questions |
 | **Changelog** | [CHANGELOG.md](CHANGELOG.md) — release history |
 
 ### Governance Model
