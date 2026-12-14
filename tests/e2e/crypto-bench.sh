@@ -6,7 +6,7 @@
 #     only with authentication (/api/algorithms/negotiations)
 #   - `benchmark`, `agility` and bench_runner: machine-readable output,
 #     strict argument checking, failures reported with a non-zero exit
-#   - the plugin loader refuses untrusted plugin files (bench_runner -p)
+#   - the plugin loader refuses untrusted plugin files and paths (bench_runner -p)
 #
 # Usage: tests/e2e/crypto-bench.sh [path/to/pq-tls-server] [path/to/bench_runner]
 #   Ports: E2E_PORT (default 25640, uses PORT..PORT+3) and E2E_BACKEND_PORT
@@ -349,15 +349,26 @@ if [ -x "$RUNNER" ]; then
         mkdir -p "$WORK/plugins"
         chmod 0755 "$WORK/plugins"
         cp "$PLUGIN_SRC" "$WORK/plugins/toy.so" && chmod 0644 "$WORK/plugins/toy.so"
-        "$RUNNER" -n 3 -w 0 -r 1 -p "$WORK/plugins" -a TOY-KEM-1 >"$WORK/o" 2>&1; rc=$?
+        "$RUNNER" -n 3 -w 0 -r 1 -p "$WORK/plugins/toy.so" -a TOY-KEM-1 >"$WORK/o" 2>&1; rc=$?
         check "trusted plugin loads and is benchmarked" '[ $rc -eq 0 ] && grep -q "Loaded 1 plugins" "$WORK/o" && grep -q "TOY-KEM-1" "$WORK/o"'
-        chmod 0666 "$WORK/plugins/toy.so"
-        "$RUNNER" -n 3 -w 0 -r 1 -p "$WORK/plugins" -a TOY-KEM-1 >"$WORK/o" 2>&1; rc=$?
-        check "world-writable plugin refused" '[ $rc -ne 0 ] && grep -q "Loaded 0 plugins" "$WORK/o" && grep -q "world-writable" "$WORK/o"'
-        chmod 0644 "$WORK/plugins/toy.so"; chmod 0777 "$WORK/plugins"
         "$RUNNER" -n 3 -w 0 -r 1 -p "$WORK/plugins" >"$WORK/o" 2>&1; rc=$?
-        check "world-writable plugin directory refused" '[ $rc -ne 0 ] && grep -q "refusing plugin directory" "$WORK/o"'
+        check "a directory is refused (only named plugin files load)" '[ $rc -ne 0 ] && ! grep -q "Loaded" "$WORK/o"'
+        chmod 0666 "$WORK/plugins/toy.so"
+        "$RUNNER" -n 3 -w 0 -r 1 -p "$WORK/plugins/toy.so" -a TOY-KEM-1 >"$WORK/o" 2>&1; rc=$?
+        check "world-writable plugin refused" '[ $rc -ne 0 ] && ! grep -q "Loaded" "$WORK/o" && grep -q "world-writable" "$WORK/o"'
+        chmod 0644 "$WORK/plugins/toy.so"; chmod 0777 "$WORK/plugins"
+        "$RUNNER" -n 3 -w 0 -r 1 -p "$WORK/plugins/toy.so" >"$WORK/o" 2>&1; rc=$?
+        check "plugin in a world-writable directory refused" '[ $rc -ne 0 ] && grep -q "writable by other users" "$WORK/o"'
         chmod 0755 "$WORK/plugins"
+        # CB-04: a group-writable directory on the way (here holding a
+        # symbolic link) lets other users redirect the load
+        mkdir -p "$WORK/gw/sub" && chmod 0775 "$WORK/gw"
+        cp "$WORK/plugins/toy.so" "$WORK/gw/sub/toy.so"
+        "$RUNNER" -n 3 -w 0 -r 1 -p "$WORK/gw/sub/toy.so" >"$WORK/o" 2>&1; rc=$?
+        check "plugin below a group-writable ancestor refused" '[ $rc -ne 0 ] && grep -q "directory $WORK/gw is writable by other users" "$WORK/o"'
+        ln -s "$WORK/plugins" "$WORK/gw/link"
+        "$RUNNER" -n 3 -w 0 -r 1 -p "$WORK/gw/link/toy.so" >"$WORK/o" 2>&1; rc=$?
+        check "symbolic link in a group-writable directory refused" '[ $rc -ne 0 ] && grep -q "directory $WORK/gw is writable by other users" "$WORK/o"'
     else
         skip "plugin loader checks ($PLUGIN_SRC not built)"
     fi

@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -791,7 +792,6 @@ TEST(plugin_loader)
 
     /* 1. Relative paths would go through the dynamic linker's search path */
     assert(pq_registry_load_plugin(reg, "good.so") == PQ_ERR_INVALID_PARAMETER);
-    assert(pq_registry_load_plugins(reg, "plugins") < 0);
 
     /* 2. A valid plugin from a trusted directory loads and works */
     assert(load_variant(reg, "good") == PQ_SUCCESS);
@@ -825,25 +825,79 @@ TEST(plugin_loader)
     copy_plugin("good", path, 0644);
     clear_markers();
     assert(pq_registry_load_plugin(reg, path) == PQ_ERR_UNTRUSTED_FILE);
-    assert(pq_registry_load_plugins(reg, wdir) == -PQ_ERR_UNTRUSTED_FILE);
+    assert(chmod(wdir, 01777) == 0);    /* sticky is fine on the way, not for the plugin's dir */
+    assert(pq_registry_load_plugin(reg, path) == PQ_ERR_UNTRUSTED_FILE);
     assert(!exists(g_marker));
     unlink(path);
     rmdir(wdir);
 
-    /* 4. Directory scan: symbolic links and non-files are skipped */
-    char sdir[PATH_MAX + 16], link[PATH_MAX + 64], target[PATH_MAX + 64];
-    snprintf(sdir, sizeof(sdir), "%s/scan", g_tmp);
-    assert(mkdir(sdir, 0755) == 0);
-    snprintf(target, sizeof(target), "%s/target.so", g_tmp);
-    copy_plugin("good", target, 0644);
-    snprintf(link, sizeof(link), "%s/link.so", sdir);
-    assert(symlink(target, link) == 0);
-    snprintf(path, sizeof(path), "%s/dir.so", sdir);
-    assert(mkdir(path, 0755) == 0);
+    /* 4. CB-04/CB-05: every directory entry the path lookup passes, symbolic
+     * links included, must be owned by root/euid in a directory others cannot
+     * write (unless sticky).  gw/ is group-writable and not sticky. */
+    char gw[PATH_MAX + 16], sub[PATH_MAX + 32], link[PATH_MAX + 64], target[PATH_MAX + 64];
+    snprintf(gw, sizeof(gw), "%s/gw", g_tmp);
+    assert(mkdir(gw, 0700) == 0 && chmod(gw, 0775) == 0);
+    snprintf(sub, sizeof(sub), "%s/plugins", gw);
+    assert(mkdir(sub, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/good.so", sub);           /* gw/plugins/good.so */
+    copy_plugin("good", path, 0644);
     clear_markers();
-    assert(pq_registry_load_plugins(reg, sdir) == 0);
+    assert(pq_registry_load_plugin(reg, path) == PQ_ERR_UNTRUSTED_FILE);   /* ancestor */
     assert(!exists(g_marker));
-    unlink(link); rmdir(path); unlink(target);
+
+    snprintf(target, sizeof(target), "%s/target.so", g_tmp);   /* trusted file */
+    copy_plugin("good", target, 0644);
+    snprintf(link, sizeof(link), "%s/link.so", gw);            /* link in gw/ */
+    assert(symlink(target, link) == 0);
+    assert(pq_registry_load_plugin(reg, link) == PQ_ERR_UNTRUSTED_FILE);
+    unlink(link);
+    snprintf(link, sizeof(link), "%s/ldir", gw);               /* gw/ldir -> g_tmp */
+    assert(symlink(g_tmp, link) == 0);
+    snprintf(path, sizeof(path), "%s/ldir/target.so", gw);
+    assert(pq_registry_load_plugin(reg, path) == PQ_ERR_UNTRUSTED_FILE);
+    unlink(link);
+    assert(!exists(g_marker));
+
+    /* a link in a trusted directory to a file under gw/ is refused too ... */
+    snprintf(link, sizeof(link), "%s/via.so", g_tmp);
+    snprintf(path, sizeof(path), "%s/good.so", sub);
+    assert(symlink(path, link) == 0);
+    assert(pq_registry_load_plugin(reg, link) == PQ_ERR_UNTRUSTED_FILE);
+    assert(!exists(g_marker));
+    unlink(link);
+    /* ... while a link to a trusted file loads (relative link, fresh registry) */
+    assert(symlink("target.so", link) == 0);
+    {
+        pq_registry_t *r2 = pq_registry_create();
+        assert(pq_registry_load_plugin(r2, link) == PQ_SUCCESS);
+        assert(pq_registry_find_kem(r2, "TOY-KEM-1") != NULL);
+        pq_registry_destroy(r2);
+    }
+    unlink(link); unlink(target); unlink(path); rmdir(sub); rmdir(gw);
+
+    /* A directory is not a plugin (only explicitly named files load) */
+    assert(pq_registry_load_plugin(reg, g_tmp) == PQ_ERR_INVALID_PARAMETER);
+
+    /* Owner check: /proc/<pid> is owned by the process's uid.  A directory
+     * owned by another user is refused before the (missing) file is looked
+     * up, which would otherwise fail with "not available". */
+    {
+        DIR *pd = opendir("/proc");
+        struct dirent *de;
+        int tested = 0;
+        while (pd && !tested && (de = readdir(pd)) != NULL) {
+            struct stat ps;
+            char pp[300];
+            if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
+            snprintf(pp, sizeof(pp), "/proc/%s", de->d_name);
+            if (lstat(pp, &ps) != 0 || ps.st_uid == 0 || ps.st_uid == geteuid()) continue;
+            snprintf(pp, sizeof(pp), "/proc/%s/none.so", de->d_name);
+            assert(pq_registry_load_plugin(reg, pp) == PQ_ERR_UNTRUSTED_FILE);
+            tested = 1;
+        }
+        if (pd) closedir(pd);
+        if (!tested) printf("(owner check untested: no directory of another uid) ");
+    }
 
     /* 5. Invalid plugins are refused and leave the registry unchanged */
     size_t kems1 = pq_registry_kem_count(reg);
@@ -863,28 +917,7 @@ TEST(plugin_loader)
     assert(pq_registry_to_json(reg, json, sizeof(json)) > 0);
     char groups[512];
     assert(pq_registry_generate_groups_string(reg, groups, sizeof(groups)) > 0);
-
-    /* 6. load_plugins() counts only the plugins that registered something */
     pq_registry_destroy(reg);
-    reg = pq_registry_create();
-    pq_registry_register_builtins(reg);
-    char mdir[PATH_MAX + 16];
-    snprintf(mdir, sizeof(mdir), "%s/mixed", g_tmp);
-    assert(mkdir(mdir, 0755) == 0);
-    const char *mix[] = { "good", "dup", "noabi", "nullmeta" };
-    for (size_t i = 0; i < 4; i++) {
-        snprintf(path, sizeof(path), "%s/%s.so", mdir, mix[i]);
-        copy_plugin(mix[i], path, 0644);
-    }
-    assert(pq_registry_load_plugins(reg, mdir) == 1);
-    assert(pq_registry_plugin_count(reg) == 1);
-    assert(pq_registry_find_kem(reg, "TOY-KEM-1") != NULL);
-    pq_registry_destroy(reg);
-    for (size_t i = 0; i < 4; i++) {
-        snprintf(path, sizeof(path), "%s/%s.so", mdir, mix[i]);
-        unlink(path);
-    }
-    rmdir(mdir);
 
     /* cleanup */
     const char *v[] = { "good", "noabi", "badabi", "noinit", "badcount", "nullfn",
@@ -894,7 +927,6 @@ TEST(plugin_loader)
         unlink(path);
     }
     clear_markers();
-    rmdir(sdir);
     assert(rmdir(g_tmp) == 0);
     unsetenv("PQ_TEST_PLUGIN_MARKER");
     unsetenv("PQ_TEST_PLUGIN_INIT_MARKER");

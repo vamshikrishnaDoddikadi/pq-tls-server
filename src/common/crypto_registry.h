@@ -10,15 +10,17 @@
  *
  * What the registry is (and is not): a catalogue and benchmark library.
  * The server's TLS key exchange is done by OpenSSL providers; the server
- * uses the registry for /api/algorithms, for the group list when
- * [tls] groups is empty, and for the negotiation audit log, which the
- * handshake path feeds (pq_registry_log_tls_handshake).  The server does
- * not load plugins; only bench_runner -p does.
+ * uses the registry for /api/algorithms and for the negotiation audit log,
+ * which the handshake path feeds (pq_registry_log_tls_handshake).  The TLS
+ * group list does not come from the registry (an empty [tls] groups means
+ * PQ_DEFAULT_TLS_GROUPS); pq_registry_generate_groups_string() and the
+ * registry policy serve library users only.  The server does not load
+ * plugins; only bench_runner -p FILE does.
  *
  * Usage:
  *   pq_registry_t *reg = pq_registry_create();
  *   pq_registry_register_builtins(reg);          // ML-KEM, ML-DSA, X25519, ...
- *   pq_registry_load_plugins(reg, "/usr/lib/pq-tls/plugins");  // absolute, trusted
+ *   pq_registry_load_plugin(reg, "/usr/lib/pq-tls/plugins/x.so");  // absolute, trusted
  *   pq_registry_set_kem_preference(reg, names);
  *   const pq_kem_provider_t *p = pq_registry_find_kem(reg, "ML-KEM-768");
  */
@@ -140,26 +142,15 @@ int pq_registry_register_builtins(pq_registry_t *reg);
  * ======================================================================== */
 
 /**
- * @brief Load all plugin shared libraries from a directory
- *
- * Scans @p dir for regular *.so files (symbolic links and other entries are
- * skipped) and loads each with pq_registry_load_plugin().
- *
- * @param reg  Registry
- * @param dir  Absolute path of a trusted directory: owned by root or the
- *             effective user and not group- or world-writable
- * @return Number of plugins loaded, or a negative error code if @p dir is
- *         not absolute, cannot be opened or is not trusted
- */
-int pq_registry_load_plugins(pq_registry_t *reg, const char *dir);
-
-/**
  * @brief Load a single plugin shared library
  *
- * Checks, in this order: the path is absolute; the resolved file is a
- * regular file owned by root or the effective user and not group- or
- * world-writable, in a directory with the same properties (only then is it
- * dlopen()ed, which runs its constructors); the plugin exports
+ * Checks, in this order: the path is absolute; every directory entry the
+ * lookup passes, symbolic links included, is owned by root or the effective
+ * user and sits in a directory no other user can write (world-writable only
+ * with the sticky bit, as /tmp); the resolved file is a regular file (not a
+ * directory: plugins are loaded only by explicit file name) that is not
+ * group- or world-writable, in a directory that is not either (only then is
+ * it dlopen()ed, which runs its constructors); the plugin exports
  * PQ_PLUGIN_API_VERSION_SYMBOL with the value PQ_PLUGIN_API_VERSION (read
  * before pq_plugin_init() is called); the descriptor's counts match its
  * NULL-terminated arrays; every provider is complete.  A plugin counts as

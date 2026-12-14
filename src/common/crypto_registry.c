@@ -22,7 +22,6 @@
 
 #ifndef _WIN32
 #include <dlfcn.h>
-#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -255,9 +254,13 @@ int pq_registry_register_hybrid(pq_registry_t *reg, const pq_hybrid_kem_t *hybri
  * Dynamic Plugin Loading
  *
  * dlopen() runs a library's constructors, so the file is checked BEFORE it
- * is opened: it and every directory above it must be owned by root or the
- * effective user and not writable by anybody else (a world-writable
- * ancestor is tolerated only with the sticky bit, as for /tmp).
+ * is opened.  The path is resolved here, one directory entry at a time,
+ * symbolic links included: every entry the lookup passes must be owned by
+ * root or the effective user, in a directory nobody else can write (a
+ * world-writable directory is tolerated only with the sticky bit, as for
+ * /tmp).  Otherwise another user could swap an entry, e.g. a symbolic link
+ * in a group-writable directory could point the load anywhere.  The plugin
+ * file and its own directory must not be group- or world-writable at all.
  * ======================================================================== */
 
 #ifndef _WIN32
@@ -281,42 +284,66 @@ static int check_trusted(const char *path, const struct stat *st, const char *wh
     return PQ_SUCCESS;
 }
 
-/* @p dir is an absolute, resolved directory path.  The directory itself must
- * be trusted; its ancestors must be owned by root/euid and either not
- * writable by others or sticky. */
-static int check_trusted_dir(const char *dir)
+/* realpath() for an absolute @p path that also checks every directory entry
+ * it passes (see above).  @p out receives the resolved path (PATH_MAX). */
+static int resolve_trusted(const char *path, char *out)
 {
+    char todo[PATH_MAX], target[PATH_MAX], rest[PATH_MAX];
     struct stat st;
-    if (stat(dir, &st) != 0) {
-        fprintf(stderr, "[registry] plugin directory %s: %s\n", dir, strerror(errno));
-        return PQ_ERR_INVALID_PARAMETER;
-    }
-    if (!S_ISDIR(st.st_mode)) {
-        fprintf(stderr, "[registry] plugin directory %s: not a directory\n", dir);
-        return PQ_ERR_INVALID_PARAMETER;
-    }
-    int rc = check_trusted(dir, &st, "plugin directory");
-    if (rc != PQ_SUCCESS) return rc;
+    int hops = 0;
 
-    char buf[PATH_MAX];
-    snprintf(buf, sizeof(buf), "%s", dir);
-    for (;;) {
-        char *slash = strrchr(buf, '/');
-        if (!slash) break;
-        if (slash == buf) {
-            if (buf[1] == '\0') break;      /* "/" already checked */
-            buf[1] = '\0';
-        } else {
-            *slash = '\0';
+    if (snprintf(todo, sizeof(todo), "%s", path) >= (int)sizeof(todo))
+        return PQ_ERR_INVALID_PARAMETER;
+    if (stat("/", &st) != 0 || check_trusted("/", &st, "plugin path") != PQ_SUCCESS)
+        return PQ_ERR_UNTRUSTED_FILE;
+    out[0] = '\0';                      /* "" is the root directory */
+    for (char *p = todo; *p; ) {
+        while (*p == '/') p++;
+        size_t len = strcspn(p, "/");
+        if (len == 0 || (len == 1 && p[0] == '.')) { p += len; continue; }
+        if (len == 2 && p[0] == '.' && p[1] == '.') {
+            char *s = strrchr(out, '/');
+            if (s) *s = '\0';
+            p += len;
+            continue;
         }
-        if (stat(buf, &st) != 0) return PQ_ERR_INVALID_PARAMETER;
-        if (!owner_ok(&st) ||
-            ((st.st_mode & (S_IWGRP | S_IWOTH)) && !(st.st_mode & S_ISVTX))) {
-            fprintf(stderr, "[registry] refusing plugin directory %s: ancestor %s is "
-                    "writable by other users\n", dir, buf);
+        const char *dir = out[0] ? out : "/";
+        if (stat(dir, &st) != 0) return PQ_ERR_INVALID_PARAMETER;
+        if ((st.st_mode & (S_IWGRP | S_IWOTH)) && !(st.st_mode & S_ISVTX)) {
+            fprintf(stderr, "[registry] refusing plugin %s: directory %s is writable by "
+                    "other users\n", path, dir);
             return PQ_ERR_UNTRUSTED_FILE;
         }
+        size_t ol = strlen(out);
+        if (ol + 1 + len >= PATH_MAX) return PQ_ERR_INVALID_PARAMETER;
+        out[ol] = '/';
+        memcpy(out + ol + 1, p, len);
+        out[ol + 1 + len] = '\0';
+        p += len;
+        if (lstat(out, &st) != 0) {
+            fprintf(stderr, "[registry] plugin %s: %s: %s\n", path, out, strerror(errno));
+            return PQ_ERR_ALGORITHM_NOT_AVAILABLE;
+        }
+        if (!owner_ok(&st)) {
+            fprintf(stderr, "[registry] refusing plugin %s: %s is owned by uid %u (need root "
+                    "or uid %u)\n", path, out, (unsigned)st.st_uid, (unsigned)geteuid());
+            return PQ_ERR_UNTRUSTED_FILE;
+        }
+        if (S_ISLNK(st.st_mode)) {
+            ssize_t n = ++hops > 40 ? -1 : readlink(out, target, sizeof(target) - 1);
+            if (n <= 0) {
+                fprintf(stderr, "[registry] plugin %s: cannot follow %s\n", path, out);
+                return PQ_ERR_INVALID_PARAMETER;
+            }
+            target[n] = '\0';
+            out[target[0] == '/' ? 0 : ol] = '\0';     /* relative: from the link's dir */
+            snprintf(rest, sizeof(rest), "%s", p);      /* "" or "/..." */
+            if (snprintf(todo, sizeof(todo), "%s%s", target, rest) >= (int)sizeof(todo))
+                return PQ_ERR_INVALID_PARAMETER;
+            p = todo;
+        }
     }
+    if (!out[0]) snprintf(out, PATH_MAX, "/");
     return PQ_SUCCESS;
 }
 
@@ -348,34 +375,24 @@ int pq_registry_load_plugin(pq_registry_t *reg, const char *path)
 
     /* --- trust checks (before any code of the plugin can run) --- */
     char real[PATH_MAX];
-    if (!realpath(path, real)) {
-        fprintf(stderr, "[registry] plugin %s: %s\n", path, strerror(errno));
-        return PQ_ERR_ALGORITHM_NOT_AVAILABLE;
-    }
+    int rc = resolve_trusted(path, real);
+    if (rc != PQ_SUCCESS) return rc;
     struct stat st;
     if (stat(real, &st) != 0 || !S_ISREG(st.st_mode)) {
-        fprintf(stderr, "[registry] refusing plugin %s: not a regular file\n", path);
+        fprintf(stderr, "[registry] refusing plugin %s: not a regular file (name the "
+                "plugin file; directories are not scanned)\n", path);
         return PQ_ERR_INVALID_PARAMETER;
     }
-    int rc = check_trusted(real, &st, "plugin");
+    rc = check_trusted(real, &st, "plugin");
     if (rc != PQ_SUCCESS) return rc;
 
     char dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s", real);
     char *slash = strrchr(dir, '/');
     if (slash == dir) dir[1] = '\0'; else if (slash) *slash = '\0';
-    rc = check_trusted_dir(dir);
+    if (stat(dir, &st) != 0) return PQ_ERR_INVALID_PARAMETER;
+    rc = check_trusted(dir, &st, "plugin directory");
     if (rc != PQ_SUCCESS) return rc;
-
-    /* The directory the caller named (differs if path is a symbolic link) */
-    char given_dir[PATH_MAX], given_real[PATH_MAX];
-    snprintf(given_dir, sizeof(given_dir), "%s", path);
-    slash = strrchr(given_dir, '/');
-    if (slash == given_dir) given_dir[1] = '\0'; else if (slash) *slash = '\0';
-    if (realpath(given_dir, given_real) && strcmp(given_real, dir) != 0) {
-        rc = check_trusted_dir(given_real);
-        if (rc != PQ_SUCCESS) return rc;
-    }
 
     void *handle = dlopen(real, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
@@ -469,55 +486,6 @@ int pq_registry_load_plugin(pq_registry_t *reg, const char *path)
             desc->plugin_name, desc->plugin_version, real, kems_ok, sigs_ok);
 
     return PQ_SUCCESS;
-#endif
-}
-
-int pq_registry_load_plugins(pq_registry_t *reg, const char *dir)
-{
-#ifdef _WIN32
-    (void)reg; (void)dir;
-    return 0;
-#else
-    if (!reg || !dir) return PQ_ERR_INVALID_PARAMETER;
-    if (dir[0] != '/') {
-        fprintf(stderr, "[registry] refusing plugin directory %s: path must be absolute\n", dir);
-        return -PQ_ERR_INVALID_PARAMETER;
-    }
-    char real[PATH_MAX];
-    if (!realpath(dir, real)) {
-        fprintf(stderr, "[registry] plugin directory %s: %s\n", dir, strerror(errno));
-        return -PQ_ERR_INVALID_PARAMETER;
-    }
-    int rc = check_trusted_dir(real);
-    if (rc != PQ_SUCCESS) return -rc;
-
-    DIR *d = opendir(real);
-    if (!d) {
-        fprintf(stderr, "[registry] plugin directory %s: %s\n", dir, strerror(errno));
-        return -PQ_ERR_INVALID_PARAMETER;
-    }
-
-    int loaded = 0;
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        size_t len = strlen(ent->d_name);
-        if (len < 4 || strcmp(ent->d_name + len - 3, ".so") != 0)
-            continue;
-
-        char path[PATH_MAX];
-        if (snprintf(path, sizeof(path), "%s/%s", real, ent->d_name) >= (int)sizeof(path))
-            continue;
-        struct stat st;
-        if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
-            fprintf(stderr, "[registry] skipping %s: not a regular file%s\n", path,
-                    (lstat(path, &st) == 0 && S_ISLNK(st.st_mode)) ? " (symbolic link)" : "");
-            continue;
-        }
-        if (pq_registry_load_plugin(reg, path) == PQ_SUCCESS)
-            loaded++;
-    }
-    closedir(d);
-    return loaded;
 #endif
 }
 

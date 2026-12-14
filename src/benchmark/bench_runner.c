@@ -45,7 +45,7 @@ static void print_usage(FILE *out, const char *prog)
         "  -c <cpu>          Pin to CPU core (default: no pinning)\n"
         "  -o <file.csv>     Export results to CSV\n"
         "  -j <file.json>    Export results to JSON\n"
-        "  -p <dir>          Load algorithm plugins from an absolute, trusted directory\n"
+        "  -p <file.so>      Load an algorithm plugin (absolute, trusted path; repeatable)\n"
         "  -a <name>         Benchmark one algorithm only (KEM, SIG or TLS group name)\n"
         "  -v                Verbose output\n"
         "  -h                Show this help\n"
@@ -72,7 +72,8 @@ int main(int argc, char **argv)
 
     const char *csv_file = NULL;
     const char *json_file = NULL;
-    const char *plugin_dir = NULL;
+    const char *plugins[PQ_REGISTRY_MAX_PLUGINS];
+    int nplugins = 0;
     const char *specific_alg = NULL;
 
     int opt;
@@ -84,7 +85,13 @@ int main(int argc, char **argv)
             case 'c': if (int_opt("c", optarg, 0, 4095, &cfg.cpu_pin)) return 2; break;
             case 'o': csv_file = optarg; break;
             case 'j': json_file = optarg; break;
-            case 'p': plugin_dir = optarg; break;
+            case 'p':
+                if (nplugins == PQ_REGISTRY_MAX_PLUGINS) {
+                    fprintf(stderr, "bench_runner: at most %d -p plugins\n", PQ_REGISTRY_MAX_PLUGINS);
+                    return 2;
+                }
+                plugins[nplugins++] = optarg;
+                break;
             case 'a': specific_alg = optarg; break;
             case 'v': cfg.verbose = 1; break;
             case 'h': print_usage(stdout, argv[0]); return 0;
@@ -167,16 +174,15 @@ int main(int argc, char **argv)
 
     /* Load plugins if specified */
     int exit_code = 0;
-    if (plugin_dir) {
-        int loaded = pq_registry_load_plugins(reg, plugin_dir);
-        if (loaded < 0) {
-            fprintf(stderr, "Cannot load plugins from %s: %s\n", plugin_dir,
-                    pq_error_string(-loaded));
+    for (int i = 0; i < nplugins; i++) {
+        int rc = pq_registry_load_plugin(reg, plugins[i]);
+        if (rc != PQ_SUCCESS) {
+            fprintf(stderr, "Cannot load plugin %s: %s\n", plugins[i], pq_error_string(rc));
             pq_registry_destroy(reg);
             return 1;
         }
-        printf("Loaded %d plugins from %s\n", loaded, plugin_dir);
     }
+    if (nplugins) printf("Loaded %d plugins\n", nplugins);
 
     printf("\nRegistered: %zu KEMs, %zu SIGs\n\n",
            pq_registry_kem_count(reg), pq_registry_sig_count(reg));
