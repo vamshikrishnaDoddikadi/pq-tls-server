@@ -312,8 +312,8 @@ print("plausible", all(0.1 < r["median_us"] < 100000 and r["min_us"] <= r["media
 print("impl", sorted({r["implementation"] for r in d["results"]}))
 print("kex", d["tls_key_exchange"])
 print("handshake", [r["algorithm"] for r in d["results"] if r["op"] == "handshake"])
-print("pqimpl", sorted({r["implementation"] for r in d["results"]
-                        if r["algorithm"] in ("ML-KEM-768", "X25519MLKEM768")}))
+print("pqimpl", sorted({r["implementation"] for r in d["results"] if r["op"] != "handshake"
+                        and r["algorithm"] in ("ML-KEM-768", "X25519MLKEM768")}))
 PY
 for alg in X25519 P-256 ML-KEM-512 ML-KEM-768 ML-KEM-1024 X25519MLKEM768 SecP256r1MLKEM768 ML-DSA-44 ML-DSA-65 Ed25519; do
     check "benchmark covers $alg" 'grep -q "^alg $alg True" "$WORK/b.txt"'
