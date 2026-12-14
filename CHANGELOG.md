@@ -5,7 +5,55 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.3.0] - 2026-09-28
+## [2.3.0] - Unreleased
+
+Not released yet. This entry covers the 2.3.0 changes and the fixes from the
+audit of the 2.3.0 pull request (December 2026). Upgrade notes:
+INSTALL.md → "Upgrading from v2.2.x to v2.3.0".
+
+### Breaking changes
+- The management (dashboard/metrics) port binds **127.0.0.1** by default:
+  `[mgmt] bind` / `--mgmt-bind` to change it, `[mgmt] localhost_only` is a
+  deprecated alias. A management port that cannot be bound stops startup.
+- The management API authenticates only with `Authorization: Bearer <token>`;
+  the `mgmt_token` cookie is no longer set or accepted. Non-GET requests from
+  another browser origin get `403`; unknown `/api/` paths get a JSON `404`.
+- Unknown config sections and keys are errors (`file:line`), like invalid
+  values; a `#` after whitespace starts an inline comment.
+- `-b`/`--backend` and `-T`/`--trusted-proxy` on the command line replace the
+  config file's lists instead of adding to them.
+- Default TLS groups `X25519MLKEM768:SecP256r1MLKEM768/X25519:P-256`: the
+  hybrids form their own `/` preference tuple (OpenSSL 3.5+). An empty
+  `groups =` means this default (before: a registry-generated list).
+- `SIGHUP` / `systemctl reload` re-reads the `[tls]` section of the config
+  file, not only the certificate files.
+- Daemon mode exits 1 when startup fails and resolves relative paths against
+  the start directory; it writes `/run/pq-tls-server.pid` unless a pid file
+  is configured. A configured pid file is also written in the foreground and
+  locked.
+- `tls://` backends now really use TLS with certificate verification (they
+  were plaintext).
+- Client-supplied forwarding headers are removed (`_` spellings even from
+  trusted proxies); in http mode, input that is not HTTP/1.x gets `400`.
+- `workers` sets the number of acceptor threads (0 = one per CPU core, at
+  most 4); concurrency is bounded by `max_connections`.
+- Default config path `/etc/pq-tls-server/pq-tls-server.conf`.
+- Dashboard-generated private keys are unencrypted, mode 0600;
+  `PQ_KEY_PASSPHRASE` is no longer read.
+- Log timestamps are ISO 8601 with UTC offset, in text and JSON logs.
+- `benchmark --format json` prints one JSON object; `agility`/`bench_runner`
+  CSV/JSON replace `ci95_*` with `median`, `p25`, `p75`, `run_spread_pct`.
+- Library and plugins: plugin API version 2 (`pq_plugin_api_version`,
+  absolute paths, trust checks before `dlopen`); KDF-Concat label v3 with a
+  length-prefixed context (derived keys change); registry
+  X25519/P-256/P-384/Ed25519 secret keys include the public key (64/97/145/64
+  bytes); `pq_crypto_policy_t.prefer_hybrid` removed;
+  `pq_rate_limiter_capacity_denials()` replaced by
+  `pq_rate_limiter_evictions()`.
+- Docker image: own config without a backend (`--backend` required), UID
+  10001, `HEALTHCHECK` on `GET /health` port 9090; `docker-compose.yml` runs
+  as `PQ_UID`/`PQ_GID`. Helm: `backends` required, image tag = appVersion,
+  an ingress needs `ingress.tls`.
 
 ### Security
 - **Post-quantum key exchange was silently disabled.** The crypto registry
@@ -13,40 +61,108 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`prime256v1` and `P-256` are the same group), so the server fell back to
   OpenSSL's classical defaults: PQ-capable clients negotiated plain X25519.
   Configured groups are now authoritative and each one is probed; unsupported
-  groups are skipped with a warning and a loud error is logged if no PQ group
-  remains.
+  groups are skipped with a warning naming the reason, and a loud error is
+  logged if no PQ group remains.
+- A PQ-capable client that sent only an X25519 or P-256 key share ended on a
+  classical group; the default list now makes it retry with the PQ group.
 - **`--require-pq` is enforced**: PQ-only groups, TLS 1.3 only, and every
   connection is re-checked after the handshake. Hot reloads can no longer
-  drop the policy.
+  drop the policy. Refused clients are counted in `pqtls_pq_rejected_total`
+  (it stayed 0 before) and logged with the reason.
 - **First-run setup takeover**: `/api/auth/setup` was unauthenticated on a
   dashboard listening on all interfaces; it now requires a one-time token
-  printed to the server log.
+  written to the server log (also to the `-l` file, JSON logs and daemon
+  mode; it went only to stderr).
 - **Forwarded-header spoofing / request smuggling**: headers were injected
   only into the first read of a connection and client-supplied
   `X-Forwarded-For` / `X-PQ-*` were passed through. Every request is now
   rewritten by a framing-aware HTTP/1.1 parser that strips spoofed headers and
   rejects ambiguous requests (CL+TE, obs-fold, invalid chunking).
+- Header-trust bypasses in http mode closed: a leading space/tab or other
+  non-token first byte and the h2c prior-knowledge preface switched the
+  connection to an unrewritten relay (now `400`); `Upgrade: h2c` is
+  stripped; CL.0/TE.0 smuggling through `Content_Length` /
+  `Transfer_Encoding` (now `400`); a client `X_Forwarded_For` /
+  `X_Forwarded_Proto` behind a trusted load balancer could set `X-Real-IP`
+  (now dropped); transfer codings with parameters (now `400`); the `200` to a
+  request pipelined before a CONNECT opened the tunnel (responses are now
+  matched to requests).
 - **`tls://` backends were plaintext** (the flag was parsed but ignored);
   they now use TLS with certificate verification (see Added).
-- Denial of service: a few idle connections could occupy every worker (no
-  timeouts, workers = CPU count); one stalled client could block the whole
-  management server; unauthenticated stream endpoint spawned unbounded
-  threads.
-- HPACK out-of-bounds read and decoder desync; HTTP/1.1 parser smuggling
-  gaps; heap overflow in the HQC provider; hybrid HPKE mode ignored the
-  ML-KEM secret; ACL updates opened an allow-all window; login limiter
-  failed open; config writer allowed line injection and dropped
-  `require_pq` / `localhost_only` on save.
+- Slowloris: `handshake_timeout` bounded each read only, so a ClientHello
+  sent one byte at a time held a connection slot indefinitely; it is now a
+  deadline for the whole handshake. TLS records and empty lines trickled after
+  the handshake are cut by the idle and request-head timeouts.
+- Management server: it handled one client at a time, so one silent or
+  trickling client blocked `/health`, `/metrics` and the API indefinitely
+  (the first fix, per-recv timeouts, did not hold). It now reads requests in
+  a `poll()` loop with a 10 s deadline per request, answers probes, metrics
+  and static files without blocking and runs API requests on 4 workers.
+  Unauthenticated `OPTIONS /api/logs/stream` leaked a descriptor per request.
+  Anonymous streams could take every stream slot (8 are now reserved for
+  logged-in clients; anonymous ones are limited to 4 per address and 10
+  minutes).
+- The management port bound 0.0.0.0 by default and the TLS port's ACL and
+  rate limiter did not cover it: it now binds 127.0.0.1, and `[mgmt] allow`
+  restricts clients on every path of that port.
+- Login limiter failed open when its table was full, also past 64 rotating
+  addresses, and its 900 s escalation never triggered (now 256 addresses, a
+  shared bucket when full, 300 s then 900 s lockouts).
+- TOTP replay window was shorter than the code validity (now the last
+  accepted time step is kept, RFC 6238 5.2); with 2FA on, the login answer
+  revealed a right password; codes must be exactly six digits.
+- Audit lines could be forged with a newline in the user name and went only
+  to stderr (now escaped and written to the server log).
+- Same-site CSRF through the ambient session cookie (cookie removed, Bearer
+  only, cross-origin writes refused). `[mgmt] enabled = false` was ignored.
+- ACL-denied and rate-limited connections are refused by the acceptor before
+  they take a `max_connections` slot or a thread; before, a flood from one
+  blocked or limited address used up slots and threads meant for other
+  clients.
+- Rate-limit and ACL refusals are logged at most once a second, with the
+  count, plus a summary about every 10 s. Before, every rate-limited
+  connection wrote its own WARN line (about 2.2 MB/s of log from one flooding
+  address), and ACL denials were logged only at debug level.
+- The per-IP rate limiter limits IPv6 clients per /64, so one host can no
+  longer get a fresh burst from every address in its /64. When its
+  65536-entry table is full, it forgets the least recently seen client instead
+  of refusing all new clients.
+- Certificates from the dashboard: Apply overwrote the live certificate and
+  key without a check or rollback and reported success; it now validates the
+  pair and chain, keeps `.bak` copies and restores them if the TLS reload
+  fails. Generate never produced a usable key; upload refused every store
+  outside `/etc/pq-tls-server` and truncated PEMs over 8 KB.
+- The upstreams API accepted backend hosts the config loader rejects, so a
+  saved config could fail to load; hosts are now validated and read back.
+- Dashboard: `escHtml` did not escape quotes and certificate file names were
+  not escaped in the Apply dialog (script injection); Google Fonts were loaded
+  from a CDN (the CSP now allows no other origin).
+- JSON tokenizer read one byte past a string ending in a backslash.
+- Plugin loader (`bench_runner -p`): absolute paths only, owner/permission
+  checks on the file and its directories before `dlopen`, ABI version checked
+  before the entry point, complete providers only.
+- KDF-Concat combiner gave the same key for an empty context and the
+  context `pq-tls-hybrid-v1` (label v3, length-prefixed context).
+- Library modules: HPACK out-of-bounds read and decoder desync; HTTP/1.1
+  parser smuggling gaps; heap overflow in the HQC provider; hybrid HPKE
+  ignored the ML-KEM secret. (HPACK, `src/http/http_parser.c` and the HQC
+  provider are not used by the server.)
+- ACL updates opened an allow-all window; config writer allowed line
+  injection and dropped `require_pq` on save.
 - Admin API: wildcard CORS removed; CSP, X-Frame-Options, nosniff added.
 
 ### Added
 - OpenSSL 3.5+ native ML-KEM support (oqs-provider loaded only when needed);
-  default groups `X25519MLKEM768:SecP256r1MLKEM768:X25519:P-256`.
-- Per-connection threads bounded by `max_connections`; handshake /
-  request-head / idle timeouts; graceful drain on SIGTERM
-  (`[server] drain_timeout`); IPv6 listen and backend addresses.
+  default groups `X25519MLKEM768:SecP256r1MLKEM768/X25519:P-256`.
+- Per-connection threads bounded by `max_connections`; handshake deadline,
+  per-request head and idle timeouts; graceful drain on SIGTERM
+  (`[server] drain_timeout`); IPv6 listen and backend addresses; `502` when the
+  backend closes before answering the first request, `504` when an answer is
+  still owed after `[upstream] timeout`.
 - `[tls] require_pq`, `[tls] handshake_timeout`, `[upstream] mode = http|tcp`,
   `--mode`, `X-Forwarded-Proto` / `X-Real-IP` headers, ALPN `http/1.1`.
+- `[mgmt] bind`, `--mgmt-bind`, `[mgmt] allow`; `-P`/`--pid-file`;
+  `-V`/`--version`.
 - OCSP stapling from a pre-fetched response (`[tls] ocsp_response`,
   `--ocsp-response`), validated against the certificate and its issuer,
   withdrawn once stale; `pqtls_ocsp_stapling` and
@@ -60,51 +176,153 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for connections from a load balancer, its `X-Forwarded-For` chain is kept
   and extended and `X-Real-IP` is resolved from it.
 - Prometheus metrics: `pqtls_pq_available`, `pqtls_pq_required`,
-  `pqtls_pq_rejected_total`, `pqtls_rate_limited_total`,
-  `pqtls_overload_rejected_total`, `pqtls_bad_requests_total`,
-  `pqtls_max_connections`, `pqtls_uptime_seconds`, `pqtls_build_info`.
-- RFC 9180-compliant HPKE (test vectors), X-Wing-style hybrid combiner.
-- End-to-end test suite (`tests/e2e/e2e.sh`) with real PQ handshakes; new
-  unit suites (HTTP rewriter, TLS policy, HPACK, graceful drain,
-  master/worker, crypto); CI matrix on OpenSSL 3.0 + oqs-provider and
-  OpenSSL 3.5 native, cppcheck, CodeQL, Dependabot.
+  `pqtls_pq_rejected_total`, `pqtls_acl_denied_total`,
+  `pqtls_rate_limited_total`, `pqtls_rate_limiter_tracked_ips`,
+  `pqtls_rate_limiter_evictions_total`, `pqtls_overload_rejected_total`,
+  `pqtls_bad_requests_total`, `pqtls_max_connections`,
+  `pqtls_uptime_seconds`, `pqtls_build_info`,
+  `pqtls_upstream_up{backend="host:port"}`; `/api/stats` field `acl_denied`.
+- Negotiation audit log fed by the handshake path (last 1024 handshakes, in
+  memory) and `GET /api/algorithms/negotiations` (authenticated);
+  `/api/algorithms` gains `tls`, `policy` and `negotiation_log` sections.
+- `/api/mgmt/status`: real version, `pq_available`, `pq_source`,
+  `oqs_provider_loaded`, `openssl_version` (`oqs_available` kept as a
+  deprecated alias); `/api/auth/status` and failed 2FA logins report
+  `totp_required`; `/api/stream` accepts an optional Bearer token;
+  `GET /api/config` reports `config_file` and `config_writable`.
+- Dashboard: 2FA code field on the login form; IPv6 ACL entries; ML-DSA-65
+  and RSA-2048 self-signed certificates; `PQ: AVAILABLE/REQUIRED/UNAVAILABLE`
+  status.
+- `benchmark` rewrite: `--impl auto|openssl|liboqs|all`, `--warmup`,
+  `--handshakes`, TLS 1.3 handshake timing per group, implementation labels,
+  median/p95; `agility -r/-c` and signature benchmarks; `bench_runner` built
+  by CMake; registry entries SecP256r1MLKEM768 and SecP384r1MLKEM1024 and a
+  P-384 provider.
+- RFC 9180-compliant HPKE (test vectors), X-Wing-style hybrid combiner;
+  cross-implementation tests against OpenSSL (HPKE, ML-KEM, ML-DSA, the TLS
+  hybrids).
+- End-to-end suites `tests/e2e/e2e.sh`, `tls.sh`, `proxy.sh`, `security.sh`,
+  `mgmt-server.sh`, `mgmt-api.sh`, `frontend.sh`, `crypto-bench.sh` and
+  `packaging.sh`; unit suites for the HTTP rewriter, TLS policy, OCSP,
+  management auth/JSON, config writer, certificate manager and crypto (plus
+  HPACK, graceful drain and master/worker, which test library modules the
+  server does not use). CI matrix on OpenSSL 3.0 + oqs-provider and OpenSSL
+  3.5 native, cppcheck, CodeQL, Dependabot; CI requires a PQ handshake and
+  tests the image, compose and Helm chart (it runs `e2e.sh` and
+  `packaging.sh`, not the other suites).
 - `scripts/build-deps.sh` + `scripts/deps.env`: pinned, checksum-verified
-  dependencies.
+  dependencies; `scripts/gen-certs.sh --group GROUP`; `.env.example`; Helm:
+  self-signed default certificate, `ingress.tls`, seccomp `RuntimeDefault`,
+  config checksum annotation.
 
 ### Changed
 - liboqs 0.11.0 → 0.15.0 (minimal ML-KEM/ML-DSA build), oqs-provider
-  0.7.0 → 0.11.0; Docker image on Debian 13 (OpenSSL 3.5), UID 10001.
-- Strict configuration parsing with `file:line` errors; default config path
+  0.7.0 → 0.11.0; Docker image on Debian 13 (OpenSSL 3.5), UID 10001,
+  digest-pinned base, `WORKDIR /etc/pq-tls-server`.
+- Strict configuration parsing with `file:line` errors (values, sections,
+  keys, `[acl]` entries); default config path
   `/etc/pq-tls-server/pq-tls-server.conf`.
 - TLS changes from the management API apply live and roll back on failure.
-- `workers` now sets acceptor threads.
+- One logger for every runtime message (setup token, `AUDIT` lines, backend
+  connect errors at debug level instead of syslog); ISO 8601 timestamps.
+- Dashboard saves write only the settings changed in the dashboard and keep
+  the rest of the file (comments included); command-line options are no
+  longer written into the config file. A failed save answers `500` with
+  `saved:false`; first-run setup creates no account when it cannot save.
+- `[mgmt] enabled` defaults to true and is honoured.
+- Reloads are serialized; TLS session ticket keys survive reloads (renewed
+  when `client_auth` or the CA file changes and after 12 h).
+- An OCSP response for another certificate is no longer fatal (warned, not
+  stapled); an already expired response is not reported as good;
+  `pqtls_ocsp_next_update_timestamp_seconds` is +Inf without nextUpdate.
+- `pqtls_max_connections` and `/api/stats` report the limit in force.
+- Chart.js 4.4.1 is committed and embedded; the build checks that
+  `static_assets.c` is current; `build-deps.sh` downloads no Chart.js.
+- `install.sh` builds the pinned deps as the calling user, installs liboqs
+  (RUNPATH `$ORIGIN/../lib`) and, on OpenSSL < 3.5, oqs-provider, and honours
+  `--prefix`; the systemd unit has a writable config directory,
+  `WorkingDirectory`, and `StartLimit*` in `[Unit]`.
+- Registry: classical algorithms report NIST level 0; TLS concatenation
+  combiners describe the TLS groups exactly; `pq_negotiation_log_entry_t`
+  holds copied strings.
+- Scripts are executable; demo certificates are valid to 2036; the Windows
+  launchers no longer contain the author's path; CI pins actions by SHA.
 
 ### Fixed
 - Large responses truncated when the backend closed; lost responses after a
-  client half-close; live log viewer never received data; log stream URL
-  auth broken; benchmarks timed failing Ed25519 signatures; ~5% of RSA-2048
-  key generations failed; graceful drain / GOAWAY / connection-pool bugs;
-  master process never restarted fast-crashing workers; version string
-  mismatch (binary reported 2.0.0).
+  client half-close with close_notify, and (now also) with a bare TCP FIN in
+  http and tcp mode, where the lost bytes were counted as sent; tcp-mode
+  backend half-close lost later client data; live log viewer never received
+  data; log stream URL auth broken; benchmarks timed failing Ed25519
+  signatures; ~5% of RSA-2048 key generations failed; version string
+  mismatch (`--help` and `/metrics` said 2.3.0, `/api/mgmt/status` and the
+  dashboard 2.0.0 until this round).
+- Drain dropped in-flight requests whose backend took more than about 1 s;
+  the head timer was not reset between pipelined requests (`408` for active
+  clients); backend DOWN was not logged on failed connects;
+  `unix:/path;weight=N` made `;weight=N` part of the socket path;
+  `http_parser` rejected a head followed by more than 8 KiB in one call.
+- `-fFILE`, `--conf FILE` and `-vf FILE` silently did not load the config;
+  overlong CLI strings were cut short; a malformed `[acl]` entry had no
+  `file:line`.
+- Group reporting: aliases reported as unsupported, `DEFAULT` as classical,
+  `?bogus` as offered; the require_pq message named the wrong cause.
+- `PUT /api/config/acl` with only a mode deleted the entries;
+  `/api/logs/recent` was empty for a full ring; ML-DSA keys listed as
+  `Unknown(-1)`; header names were case-sensitive and query strings broke API
+  routing; the legacy dashboard fallback reintroduced fixed issues.
+- Dashboard: broken in source builds (Chart.js not embedded); rejected or
+  rolled-back saves shown as success; a wrong password showed no error; no
+  2FA code field (TOTP admins locked out of the UI); setup wizard step 3
+  values silently dropped (step removed); Logs filters applied only to new
+  lines; TLS page mislabelled groups, could not re-add the default PQ groups,
+  did not understand `/` tuples and showed wrong "Requires Restart" badges;
+  "OQS: INACTIVE" and hard-coded ML-KEM-768/X25519 labels; a missing asset
+  returned `index.html` instead of `404`.
+- `benchmark` JSON/CSV stdout was not parseable and junk arguments were
+  accepted; it timed liboqs while TLS on OpenSSL 3.5+ uses OpenSSL's ML-KEM;
+  classical baselines were inflated by key re-imports; no warm-up; export
+  failures were silent; HPKE tests missed AES-256-GCM and ML-KEM bugs.
+- Packaging: the Helm chart could not render (`gt` type error), had an empty
+  self-signed placeholder and an ingress without TLS; `docker run` and
+  `docker compose up` failed with the `gen-certs.sh` key and compose never
+  reached its backend; the installed binary could not load liboqs and had no
+  PQ on OpenSSL 3.0; `install.sh` ignored `--prefix` in the unit; scripts
+  were not executable; `benchmark-suite.sh` and `mesh-load-test.sh` did not
+  run; the Docker `HEALTHCHECK` counted as a failed TLS handshake.
+- The graceful drain / GOAWAY / connection-pool fixes and the master process
+  restarting fast-crashing workers (listed here before) are in library
+  modules the server does not use; the server's drain is the one in
+  `connection_manager.c` (fixed above).
 
 ### Removed
 - `src/tls/oqs_tls_integration.*` (never built; used APIs removed from liboqs).
+- The legacy read-only dashboard (`src/dashboard`) and its fallback.
+- The unused `src/server/tls_server_pq.c` and `src/common/pq_config.c`.
+- The `mgmt_token` session cookie, the `PQ_KEY_PASSPHRASE` variable, the
+  compile-time `/etc/pq-tls-server` certificate-store restriction, the
+  Chart.js download and the Google Fonts links.
 
-See INSTALL.md → "Upgrading from v2.2.x to v2.3.0" for breaking changes.
+### Known issues
+- The end-to-end suites other than `e2e.sh` and `packaging.sh` are not run by
+  CI yet; the `/` group tuples and the proxy fixes were tested on OpenSSL 3.6
+  only (the OpenSSL 3.0 + oqs-provider leg was emulated for `e2e.sh` and
+  `packaging.sh`).
+- Open items from the audit are listed in SECURITY-ASSESSMENT.md.
 
 ## [2.2.1] - 2026-06-18
 
 ### Security
 - **Comprehensive security hardening** — 37 findings resolved (2 Critical, 11 High, 13 Medium, 11 Low)
-  - Per-IP rate limiter with escalating lockout (5 failures -> 5s, 10 failures -> 900s) on management login
-  - --require-pq (-Q) flag for fail-closed enforcement — server exits if OQS provider cannot load
-  - Removed hardcoded key passphrase — now requires PQ_KEY_PASSPHRASE environment variable
+  - Per-IP rate limiter with escalating lockout (5 failures -> 5s, 10 failures -> 900s) on management login *(correction: the code locked out for 300 s after 5 failures and the 900 s escalation did not trigger until 2.3.0)*
+  - --require-pq (-Q) flag for fail-closed enforcement — server exits if OQS provider cannot load *(correction: it was not enforced per connection, and reloads could drop it, until 2.3.0)*
+  - Removed hardcoded key passphrase — now requires PQ_KEY_PASSPHRASE environment variable *(since 2.3.0 dashboard-generated keys are unencrypted with mode 0600, because the server cannot load encrypted keys, and PQ_KEY_PASSPHRASE is not used)*
   - All 24 atoi() calls replaced with validated strtol() across the codebase
-  - TOTP replay protection with 8-slot buffer, OPENSSL_cleanse() on secret memory
-  - Session cookie Secure flag, HttpOnly enforced
+  - TOTP replay protection with 8-slot buffer, OPENSSL_cleanse() on secret memory *(correction: it covered only 60 of the 90 s a code is valid; fixed in 2.3.0)*
+  - Session cookie Secure flag, HttpOnly enforced *(the cookie was removed in 2.3.0; the API takes only Bearer tokens)*
   - Atomic open()+fdopen() for all file writes (cert_manager, config_writer) — eliminates TOCTOU races
   - Path traversal validation + length limits on certificate names
-  - Audit logging: LOGIN_SUCCESS, LOGIN_FAIL, LOGIN_BLOCKED, TOTP_FAIL to stderr
+  - Audit logging: LOGIN_SUCCESS, LOGIN_FAIL, LOGIN_BLOCKED, TOTP_FAIL to stderr *(through the server log, with the user name escaped, since 2.3.0)*
   - Full vulnerability assessment report available in VULNERABILITY-REPORT.md
 
 ### Fixed
@@ -116,7 +334,7 @@ See INSTALL.md → "Upgrading from v2.2.x to v2.3.0" for breaking changes.
 ### Changed
 - OQS Provider compatibility: tested with liboqs 0.11.0 + oqsprovider 0.11.0
 - Dashboard static asset embedding rebuilt for SPA fallback routing
-- VPS deployment validated with full PQ-TLS traffic test (7/7 connections = 100% PQ negotiations)
+- VPS deployment validated with full PQ-TLS traffic test (7/7 connections = 100% PQ negotiations) *(correction: this cannot be reproduced from the repository; with its default configuration 2.2.x fell back to classical key exchange, see 2.3.0 Security)*
 
 
 ## [2.2.0] - 2026-03-29
@@ -124,20 +342,20 @@ See INSTALL.md → "Upgrading from v2.2.x to v2.3.0" for breaking changes.
 ### Added
 - **Crypto-Agility Layer** — Pluggable provider interface for runtime algorithm management
   - Algorithm registry (`crypto_registry.c`) with dynamic provider registration, lookup, and enumeration
-  - Plugin loading via `dlopen()` — drop `.so` files into a plugin directory for automatic registration
-  - Policy engine with configurable minimum NIST level, hybrid preference, and classical-only fallback
-  - Negotiation audit log — ring buffer recording every TLS algorithm negotiation with timestamps
-  - Dynamic TLS groups string generation from registry with deduplication
+  - Plugin loading via `dlopen()` — drop `.so` files into a plugin directory for automatic registration *(correction: only `bench_runner -p` loads plugins; the server has no plugin directory and never loaded them)*
+  - Policy engine with configurable minimum NIST level, hybrid preference, and classical-only fallback *(correction: the server had no setting for it and it never affected TLS; `prefer_hybrid` was unused and is removed in 2.3.0)*
+  - Negotiation audit log — ring buffer recording every TLS algorithm negotiation with timestamps *(not fed by the server until 2.3.0)*
+  - Dynamic TLS groups string generation from registry with deduplication *(the generated list lacked SecP256r1MLKEM768; since 2.3.0 the server no longer uses it)*
   - JSON capability reporting endpoint (`/api/algorithms`) for runtime algorithm enumeration
 - **ML-KEM Hybrid Benchmark Suite** — Comprehensive crypto-agility benchmarking
-  - `bench_agility.c` / `bench_agility.h` — benchmarks for registry operations, provider lookups, hybrid KEM flows
-  - `bench_runner.c` — standalone benchmark runner (excluded from server binary)
-  - `scripts/benchmark-suite.sh` — automated benchmark execution with multiple output formats
-  - `tools/benchmark-analyze.py` — Python analysis tool for benchmark result comparison
+  - `bench_agility.c` / `bench_agility.h` — benchmarks for registry operations, provider lookups, hybrid KEM flows *(correction: benchmarks of the registry's KEM and hybrid providers; no lookup benchmarks; signatures since 2.3.0)*
+  - `bench_runner.c` — standalone benchmark runner (excluded from server binary; Makefile `bench`, built by CMake since 2.3.0)
+  - `scripts/benchmark-suite.sh` — automated benchmark execution with multiple output formats *(it could not find bench_runner and did not run until 2.3.0)*
+  - `tools/benchmark-analyze.py` — Python analysis tool for benchmark result comparison *(the file is `scripts/benchmark-analyze.py`)*
 - **New KEM Providers** — Built-in providers registered via `crypto_builtins.c`
   - ML-KEM-512, ML-KEM-768, ML-KEM-1024 (lattice-based, FIPS 203)
   - X25519, P-256 (classical ECDH)
-  - HQC-128, HQC-192, HQC-256 (code-based, NIST round 4 candidate)
+  - HQC-128, HQC-192, HQC-256 (code-based, NIST round 4 candidate) *(registered only by `bench_runner`, and only with an HQC-enabled liboqs; the server never registered them, and the pinned liboqs 0.15 since 2.3.0 has no HQC)*
 - **New Signature Providers** — ML-DSA-44, ML-DSA-65, ML-DSA-87 (FIPS 204), Ed25519
 - **Hybrid Combiners** — KDF-Concat and XOR key combination methods
 - **Hybrid KEM Pairs** — Pre-defined combinations (X25519+ML-KEM-768, X25519+ML-KEM-512, X25519+ML-KEM-1024, P-256+ML-KEM-768) with per-pair TLS group validation
@@ -158,7 +376,7 @@ See INSTALL.md → "Upgrading from v2.2.x to v2.3.0" for breaking changes.
 ### Added
 - **HUD Dashboard Redesign** — Complete cyberpunk/command-center aesthetic overhaul
   - Pure black background with cyan grid overlay, glow effects, and scanline animations
-  - JetBrains Mono monospace typography with uppercase tracking labels
+  - JetBrains Mono monospace typography with uppercase tracking labels *(loaded from Google Fonts; replaced by system fonts in 2.3.0)*
   - 3-column HUD grid layout (3fr / 6fr / 3fr) optimized for widescreen monitors
   - Cyan (#06b6d4), fuchsia (#d946ef), emerald (#10b981) accent palette with glow shadows
   - Corner bracket decorations on cards, shimmer bars, and dot-pulse status indicators
@@ -244,8 +462,8 @@ See INSTALL.md → "Upgrading from v2.2.x to v2.3.0" for breaking changes.
 - Constant-time username and password comparison (CRYPTO_memcmp)
 - JSON builder with proper string escaping (control chars, RFC 8259)
 - Input validation on all API endpoints
-- HttpOnly + SameSite=Strict session cookies
-- PBKDF2-SHA256 with 100,000 iterations for password storage
+- HttpOnly + SameSite=Strict session cookies *(removed in 2.3.0: Bearer tokens only)*
+- PBKDF2-SHA256 with 100,000 iterations for password storage *(600,000 since 2.2.1)*
 
 ### Fixed
 - Dashboard uptime resets on tab switch — now uses server-side `uptime_seconds` from SSE stream instead of client-side timer
@@ -271,7 +489,7 @@ See INSTALL.md → "Upgrading from v2.2.x to v2.3.0" for breaking changes.
 
 ### Added
 - Post-quantum TLS 1.3 termination proxy with X25519MLKEM768 hybrid key exchange
-- Multi-threaded connection handling with SO_REUSEPORT
+- Multi-threaded connection handling with SO_REUSEPORT *(correction: SO_REUSEPORT was never used; the listening socket uses SO_REUSEADDR)*
 - Bidirectional HTTP/TCP proxy relay using poll()
 - INI-based configuration with CLI override support
 - Round-robin load balancing across multiple upstream backends
