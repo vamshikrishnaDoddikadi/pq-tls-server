@@ -876,6 +876,8 @@ static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
     const char *cipher = SSL_get_cipher(ssl);
     const char *group  = pq_tls_negotiated_group(ssl);
     int is_pq = pq_tls_group_is_pq(group);
+    pq_registry_log_tls_handshake(mgr->crypto_registry, ssl, conn.client_addr, conn.client_port,
+                                  group, is_pq, !(require_pq && !is_pq));   /* audit log */
 
     /* --- PQ policy: defense in depth on top of the PQ-only group list --- */
     if (require_pq && !is_pq) {
@@ -1142,6 +1144,9 @@ pq_conn_manager_t* pq_conn_manager_create(const pq_server_config_t *cfg) {
     mgr->crypto_registry = pq_registry_create();
     if (mgr->crypto_registry) {
         pq_registry_register_builtins(mgr->crypto_registry);
+        pq_crypto_policy_t pol = *pq_registry_get_policy(mgr->crypto_registry);
+        pol.allow_classical_only = !cfg->require_pq;    /* --require-pq */
+        pq_registry_set_policy(mgr->crypto_registry, &pol);
         LOG_INFO(mgr, "Crypto-agility: registered %zu KEMs, %zu SIGs",
                  pq_registry_kem_count(mgr->crypto_registry),
                  pq_registry_sig_count(mgr->crypto_registry));
