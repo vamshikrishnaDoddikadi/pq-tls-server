@@ -1512,15 +1512,24 @@ void mgmt_api_mgmt_status(mgmt_api_ctx_t *ctx) {
     jb_init(&jb, buf, sizeof(buf));
     jb_object_start(&jb);
 
-    jb_key_str(&jb, "version", "2.0.0");
+    jb_key_str(&jb, "version", PQ_TLS_SERVER_VERSION);
     jb_key_int(&jb, "pid", (long)getpid());
     jb_key_bool(&jb, "restart_pending", atomic_load(&ctx->mgr->restart_pending));
     jb_key_int(&jb, "active_connections", atomic_load(&ctx->mgr->active_connections));
     jb_key_int(&jb, "total_connections", atomic_load(&ctx->mgr->total_connections));
     jb_key_int(&jb, "workers", ctx->mgr->worker_count);
 
-    /* OQS provider status */
-    jb_key_bool(&jb, "oqs_available", ctx->mgr->oqs_provider != NULL);
+    /* Post-quantum key exchange: native in OpenSSL >= 3.5, otherwise (or for
+     * groups OpenSSL lacks) from oqs-provider. */
+    int pq = atomic_load(&ctx->mgr->pq_available);
+    int oqs = ctx->mgr->oqs_provider != NULL;
+    int native = OpenSSL_version_num() >= 0x30500000L;
+    jb_key_bool(&jb, "pq_available", pq);
+    jb_key_str(&jb, "pq_source", !pq ? "none" : !oqs ? "native"
+                                 : native ? "native+oqs-provider" : "oqs-provider");
+    jb_key_bool(&jb, "oqs_provider_loaded", oqs);
+    jb_key_bool(&jb, "oqs_available", pq);   /* deprecated: same as pq_available */
+    jb_key_str(&jb, "openssl_version", OpenSSL_version(OPENSSL_VERSION));
 
     /* Uptime — use server start time */
     jb_key_int(&jb, "uptime_seconds", (long)(time(NULL) - ctx->mgr->start_time));
