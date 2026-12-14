@@ -924,9 +924,10 @@ int pq_registry_log_tls_handshake(pq_registry_t *reg, struct ssl_st *ssl,
                 size_t off = 0;
                 for (int i = 0; i < n; i++) {
                     char unk[16];
-                    const char *nm = NULL;
-                    if (!(ids[i] & TLSEXT_nid_unknown))
-                        nm = SSL_group_to_name(ssl, ids[i]);
+                    /* Provider groups (the ML-KEM hybrids, native or via
+                     * oqs-provider) come as TLSEXT_nid_unknown | id, which
+                     * SSL_group_to_name resolves; hex only for unknown ids. */
+                    const char *nm = SSL_group_to_name(ssl, ids[i]);
                     if (!nm) {
                         snprintf(unk, sizeof(unk), "0x%04x", (unsigned)(ids[i] & 0xffff));
                         nm = unk;

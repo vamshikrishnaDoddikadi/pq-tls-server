@@ -223,12 +223,14 @@ for g in want:
     ok = (e["client"].startswith("127.0.0.1:") and e["protocol"] == "TLSv1.3"
           and e["accepted"] and e["cipher"].startswith("TLS_")
           and e["pq"] == ("MLKEM" in g) and e["hybrid"] == ("MLKEM" in g)
-          and e["time"].endswith("Z") and e["client_groups"] != "")
+          and e["time"].endswith("Z")
+          # the client offered only g: its name, not a hex code (CB-02)
+          and e["client_groups"].lower() == alias.get(g, g).lower())
     print("entry", g, "ok" if ok else "bad:" + json.dumps(e))
 print("returned", d["returned"], "recorded", d["recorded"], "capacity", d["capacity"])
 PY
 for g in "${GROUPS_DONE[@]}"; do
-    check "handshake with $g recorded (client, group, pq flag, cipher, protocol, time)" \
+    check "handshake with $g recorded (client, group, pq flag, cipher, protocol, time, offered group names)" \
         'grep -q "^entry $g ok" "$WORK/neg.txt"'
 done
 curl -s "${AUTH[@]}" "$API/api/algorithms/negotiations?limit=2" >"$WORK/neg2.json"
@@ -245,8 +247,19 @@ if [ "$HAVE_PQ" = 1 ]; then
         python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("token",""))' 2>/dev/null)
     sleep 0.3
     curl -s -H "Authorization: Bearer $PQ_TOKEN" "$PQ_API/api/algorithms/negotiations" >"$WORK/neg-pq.json"
-    check "--require-pq server logged only PQ negotiations" \
-        'python3 -I -c "import json,sys; e=json.load(open(sys.argv[1]))[\"entries\"]; sys.exit(not e or not all(x[\"pq\"] and x[\"accepted\"] for x in e))" "$WORK/neg-pq.json"'
+    py "$WORK/neg-pq.json" >"$WORK/neg-pq.txt" <<'PY'
+import json, sys
+e = json.load(open(sys.argv[1]))["entries"]
+acc = [x for x in e if x["accepted"]]
+ref = [x for x in e if not x["accepted"]]
+print("accepted_pq", bool(acc) and all(x["pq"] and x["group"] == "X25519MLKEM768" for x in acc))
+print("refused", len(ref), all(x["group"] == "none" and not x["pq"] and not x["hybrid"]
+                               and x["client_groups"] == "x25519"
+                               and x["client"].startswith("127.0.0.1:") for x in ref))
+PY
+    check "--require-pq server: accepted handshakes are all PQ" 'grep -q "^accepted_pq True" "$WORK/neg-pq.txt"'
+    check "--require-pq refusal recorded (accepted false, group none, client offered x25519) (E9)" \
+        'grep -q "^refused 1 True" "$WORK/neg-pq.txt"'
 else
     skip "--require-pq audit checks (no PQ-capable openssl CLI)"
 fi

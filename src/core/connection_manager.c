@@ -987,6 +987,8 @@ static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
             atomic_fetch_add(&mgr->rejected_non_pq, 1);
             LOG_WARN(mgr, "Rejected %s:%u: no post-quantum key exchange offered (--require-pq)",
                      conn.client_addr, conn.client_port);
+            pq_registry_log_tls_handshake(mgr->crypto_registry, ssl, conn.client_addr,
+                                          conn.client_port, "none", false, false);   /* audit log */
         } else {
             LOG_INFO(mgr, "TLS handshake failed from %s:%u: %s",
                      conn.client_addr, conn.client_port, err_buf);
