@@ -193,6 +193,32 @@ else
 fi
 stop "$DL"
 
+# --- --require-pq refusals --------------------------------------------------
+echo "== --require-pq refusals"
+P=$((PORT + 2)) HP=$((PORT + 3))
+{ conf "$P" "require_pq = true"; health "$HP"; } >rpq.conf
+start rpq; RPQ=$SRV
+if wait_port "$P"; then
+    sclient "$P" -groups X25519 >/dev/null
+    sclient "$P" -groups P-256 >/dev/null
+    sleep 0.3
+    rej=$(metric "$HP" pqtls_pq_rejected_total)
+    check "classical clients refused under require_pq counted in pqtls_pq_rejected_total ($rej)" \
+        '[ "$rej" = 2 ]'
+    check "refusal logged with its reason" \
+        '[ "$(grep -c "no post-quantum key exchange offered (--require-pq)" rpq.log)" = 2 ]'
+    if [ "$HAVE_PQ" = 1 ]; then
+        got=$(sgroup "$P" -groups X25519:X25519MLKEM768)
+        check "require_pq: PQ-capable client with a classical key share ends on PQ ($got)" \
+            '[[ "$got" == *MLKEM* ]]'
+    else
+        skip "require_pq HelloRetryRequest to PQ (no PQ-capable openssl CLI)"
+    fi
+else
+    bad "server for the require_pq test did not start"; cat rpq.log
+fi
+stop "$RPQ"
+
 echo
 echo "e2e-tls: $PASS passed, $FAIL failed, $SKIP skipped"
 [ "$FAIL" -eq 0 ] || exit 1

@@ -820,6 +820,17 @@ static int accept_with_deadline(SSL *ssl, int fd, int timeout_ms) {
     return rc;
 }
 
+/* 1 if a failed handshake means the client offered no group we accept. */
+static int no_shared_group(unsigned long err) {
+    if (ERR_GET_LIB(err) != ERR_LIB_SSL) return 0;
+    int reason = ERR_GET_REASON(err);
+    return reason == SSL_R_NO_SUITABLE_KEY_SHARE
+#ifdef SSL_R_NO_SHARED_GROUPS
+        || reason == SSL_R_NO_SHARED_GROUPS
+#endif
+        ;
+}
+
 static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
                               const struct sockaddr_storage *peer, int slot) {
     pq_connection_t conn;
@@ -896,8 +907,16 @@ static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
         else if (err) ERR_error_string_n(err, err_buf, sizeof(err_buf));
         ERR_clear_error();
         atomic_fetch_add(&mgr->total_handshake_failures, 1);
-        LOG_INFO(mgr, "TLS handshake failed from %s:%u: %s",
-                 conn.client_addr, conn.client_port, err_buf);
+        /* Under --require-pq only PQ groups are offered, so a classical-only
+         * client fails here rather than in the policy check below. */
+        if (require_pq && hs == 0 && no_shared_group(err)) {
+            atomic_fetch_add(&mgr->rejected_non_pq, 1);
+            LOG_WARN(mgr, "Rejected %s:%u: no post-quantum key exchange offered (--require-pq)",
+                     conn.client_addr, conn.client_port);
+        } else {
+            LOG_INFO(mgr, "TLS handshake failed from %s:%u: %s",
+                     conn.client_addr, conn.client_port, err_buf);
+        }
         goto cleanup;
     }
     clock_gettime(CLOCK_MONOTONIC, &hs_end);
