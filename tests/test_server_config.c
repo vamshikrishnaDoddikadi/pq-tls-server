@@ -152,6 +152,9 @@ TEST(test_ini_and_validate) {
         "[tls] x\n",
         "[acl]\nentry = 10.0.0.0/33\n",
         "[acl]\nentry = bogus\n",
+        "require_pq = true\n[tls]\n",                 /* key before any section */
+        "[mgmt]\norigin = admin.example.com\n",       /* no scheme */
+        "[mgmt]\norigin = https://a.example/path\n",  /* not an Origin */
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         write_file(conf, bad[i]);
@@ -182,6 +185,32 @@ TEST(test_ini_and_validate) {
     fclose(es);
     ASSERT(strstr(msg, "s.conf:3: invalid value '10.0.0.1/33' for [acl] entry"));
     free(msg);
+
+    msg = NULL;
+    es = open_memstream(&msg, &msg_len);
+    ASSERT(es);
+    write_file(conf, "# comment\nrequire_pq = true\n[tls]\n");
+    pq_server_config_set_error_stream(es);
+    ASSERT(pq_server_config_load(&g_cfg, conf) == -1);
+    pq_server_config_set_error_stream(NULL);
+    fclose(es);
+    ASSERT(strstr(msg, "s.conf:2: key 'require_pq' outside any [section]"));
+    free(msg);
+
+    /* [mgmt] origin: repeatable, at most PQ_MAX_MGMT_ORIGIN */
+    write_file(conf, "[mgmt]\norigin = https://admin.example.com\n"
+                     "origin = http://[::1]:9090\n");
+    pq_server_config_defaults(&g_cfg);
+    ASSERT(pq_server_config_load(&g_cfg, conf) == 0);
+    ASSERT(g_cfg.mgmt_origin_count == 2);
+    ASSERT(!strcmp(g_cfg.mgmt_origin[0], "https://admin.example.com"));
+    ASSERT(!strcmp(g_cfg.mgmt_origin[1], "http://[::1]:9090"));
+    char many[1024] = "[mgmt]\n";
+    for (int i = 0; i <= PQ_MAX_MGMT_ORIGIN; i++)
+        snprintf(many + strlen(many), sizeof(many) - strlen(many), "origin = http://h%d:1\n", i);
+    write_file(conf, many);
+    pq_server_config_defaults(&g_cfg);
+    ASSERT(pq_server_config_load(&g_cfg, conf) == -1);
 
     unlink(conf);
     unlink(pem);
@@ -235,6 +264,18 @@ TEST(test_cli_config_file_and_lists) {
     longv[sizeof(longv) - 1] = '\0';
     ASSERT(PARSE("-g", longv) == -1);
     ASSERT(PARSE("--pid-file", "/run/x.pid") == 0 && !strcmp(g_cfg.pid_file, "/run/x.pid"));
+
+    /* CLI errors go where the caller collects them (SIGHUP: the log) */
+    char *msg = NULL;
+    size_t msg_len = 0;
+    FILE *es = open_memstream(&msg, &msg_len);
+    ASSERT(es);
+    pq_server_config_set_error_stream(es);
+    ASSERT(PARSE("--mgmt-bind", "localhost") == -1);
+    pq_server_config_set_error_stream(NULL);
+    fclose(es);
+    ASSERT(strstr(msg, "invalid value 'localhost' for --mgmt-bind"));
+    free(msg);
     PASS("test_cli_config_file_and_lists");
 }
 
@@ -253,6 +294,10 @@ TEST(test_absolute_paths) {
     ASSERT(!strcmp(g_cfg.upstreams[0].host, "unix:/srv/pq/run/app.sock"));
     ASSERT(!strcmp(g_cfg.upstreams[1].host, "10.0.0.1"));
     ASSERT(g_cfg.ca_file[0] == '\0');             /* empty stays empty */
+    ASSERT(!strcmp(g_cfg.cert_store_path, "/srv/pq/certs"));   /* the API's default */
+    snprintf(g_cfg.cert_store_path, sizeof(g_cfg.cert_store_path), "/var/lib/store");
+    ASSERT(pq_server_config_absolute_paths(&g_cfg, "/srv/pq") == 0);
+    ASSERT(!strcmp(g_cfg.cert_store_path, "/var/lib/store"));
     PASS("test_absolute_paths");
 }
 

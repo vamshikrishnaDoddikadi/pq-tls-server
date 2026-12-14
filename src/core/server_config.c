@@ -89,6 +89,16 @@ static int valid_server_name(const char *s) {
     return 1;
 }
 
+/* An Origin as browsers send it: http(s)://host[:port], no path. */
+static int valid_origin(const char *s) {
+    const char *h = strncmp(s, "https://", 8) == 0 ? s + 8
+                  : strncmp(s, "http://", 7) == 0 ? s + 7 : NULL;
+    if (!h || !*h) return 0;
+    for (; *h; h++)
+        if (!isalnum((unsigned char)*h) && !strchr("-.:[]", *h)) return 0;
+    return 1;
+}
+
 /**
  * Parse "host:port" into an upstream.  weight defaults to 1.
  * Supports "unix:/path/to/sock", "[v6addr]:port", "tls://" and "http://"
@@ -364,6 +374,13 @@ static key_result_t apply_key(pq_server_config_t *cfg, const char *section,
             safe_copy(cfg->mgmt_allow[cfg->mgmt_allow_count++], val, sizeof(cfg->mgmt_allow[0]));
             return KEY_OK;
         }
+        if (strcmp(key, "origin") == 0) {
+            if (cfg->mgmt_origin_count >= PQ_MAX_MGMT_ORIGIN ||
+                strlen(val) >= sizeof(cfg->mgmt_origin[0]) || !valid_origin(val))
+                return KEY_INVALID;
+            safe_copy(cfg->mgmt_origin[cfg->mgmt_origin_count++], val, sizeof(cfg->mgmt_origin[0]));
+            return KEY_OK;
+        }
         if (strcmp(key, "localhost_only") == 0) {   /* deprecated alias of bind */
             int b;
             if (parse_bool(val, &b) != 0) return KEY_INVALID;
@@ -451,6 +468,13 @@ int pq_server_config_load(pq_server_config_t *cfg, const char *path) {
         trim(key);
         trim(val);
 
+        if (!section[0]) {
+            /* e.g. "require_pq = true" above [tls]: it would be ignored */
+            fprintf(err_out(), "config: %s:%d: key '%s' outside any [section]\n",
+                    path, lineno, key);
+            errors++;
+            continue;
+        }
         if (!known_section(section)) continue;    /* already reported */
         key_result_t r = apply_key(cfg, section, key, val);
         if (r == KEY_INVALID) {
@@ -646,7 +670,7 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) 
             unsigned char a[sizeof(struct in6_addr)];
             if (strlen(optarg) >= sizeof(cfg->mgmt_bind) ||
                 (inet_pton(AF_INET, optarg, a) != 1 && inet_pton(AF_INET6, optarg, a) != 1)) {
-                fprintf(stderr, "invalid value '%s' for --mgmt-bind (expected an IPv4 or "
+                fprintf(err_out(), "invalid value '%s' for --mgmt-bind (expected an IPv4 or "
                         "IPv6 address)\n", optarg);
                 return -1;
             }
@@ -688,6 +712,8 @@ static int absolute_path(char *path, size_t size, size_t skip, const char *base,
 }
 
 int pq_server_config_absolute_paths(pq_server_config_t *cfg, const char *base) {
+    /* The API's default store is relative to the start directory as well. */
+    if (!cfg->cert_store_path[0]) safe_copy(cfg->cert_store_path, "certs", sizeof(cfg->cert_store_path));
     struct { char *p; size_t size; const char *what; } paths[] = {
         { cfg->cert_file, sizeof(cfg->cert_file), "certificate" },
         { cfg->key_file, sizeof(cfg->key_file), "key" },

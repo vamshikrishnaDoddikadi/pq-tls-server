@@ -477,6 +477,10 @@ cfgfail dash '[tls]\nrequire-pq = true\n'
 check "mistyped key require-pq refused with file:line" '[ $? != 0 ] && grep -q "dash.conf:[0-9]*: unknown key .require-pq. in \[tls\]" dash.log'
 cfgfail acl '[acl]\nmode = blocklist\nentry = 10.0.0.0/33\n'
 check "malformed [acl] entry refused with file:line" '[ $? != 0 ] && grep -q "acl.conf:[0-9]*: invalid value .10.0.0.0/33. for \[acl\] entry" acl.log'
+{ echo "require_pq = true"; conf $((PORT + 14)); } >nosec.conf
+timeout 10 "$BIN" -f nosec.conf >nosec.log 2>&1
+check "key before the first [section] refused with file:line" \
+    '[ $? != 0 ] && grep -q "nosec.conf:1: key .require_pq. outside any \[section\]" nosec.log'
 
 cat >unix_backend.py <<'PY'
 import socketserver, sys
