@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/vamshikrishnaDoddikadi?tab=repositories"><img src="https://img.shields.io/badge/Repositories-2-38bdf8?style=flat-square" alt="Repos"></a>
-  <a href="https://github.com/vamshikrishnaDoddikadi/pq-tls-server"><img src="https://img.shields.io/badge/Stars-4-34d399?style=flat-square" alt="Stars"></a>
+  <a href="https://github.com/vamshikrishnaDoddikadi/pq-tls-server"><img src="https://img.shields.io/github/stars/vamshikrishnaDoddikadi/pq-tls-server?style=flat-square&color=34d399" alt="Stars"></a>
   <a href="https://www.linkedin.com/in/vamshivivaan"><img src="https://img.shields.io/badge/LinkedIn-vamshivivaan-0a66c2?style=flat-square" alt="LinkedIn"></a>
   <a href="https://github.com/vamshikrishnaDoddikadi/pq-tls-server/blob/master/LICENSE"><img src="https://img.shields.io/badge/Open%20Source-MIT-6b7280?style=flat-square" alt="MIT"></a>
 </p>
@@ -34,7 +34,7 @@ I believe in single-binary deployments, auditable cryptographic code, and system
 ### [🛡️ PQ-TLS Server](https://github.com/vamshikrishnaDoddikadi/pq-tls-server)
 **Post-Quantum TLS 1.3 Termination Reverse Proxy** — C, liboqs, OpenSSL
 
-A production-ready reverse proxy that terminates TLS 1.3 using **ML-KEM-768 (FIPS 203)** — the NIST-standardized post-quantum key exchange — and proxies traffic to existing backends with zero application changes.
+A reverse proxy that terminates TLS 1.3 using hybrid **ML-KEM-768 (FIPS 203)** key exchange — the NIST-standardized post-quantum KEM, combined with X25519 or P-256 — and proxies traffic to existing backends without application changes.
 
 ```
 Clients         PQ-TLS Server (ML-KEM-768)      Your Backend
@@ -43,9 +43,9 @@ Clients         PQ-TLS Server (ML-KEM-768)      Your Backend
 ```
 
 - Hybrid X25519 + ML-KEM-768 key exchange with automatic fallback
-- Crypto-agility registry for runtime algorithm swapping
+- Configurable TLS groups, `--require-pq` enforcement and a negotiation audit log
 - Management dashboard with real-time PQ adoption metrics
-- Single binary, Docker, systemd — zero runtime dependencies
+- One binary (OpenSSL 3 + liboqs at run time), Docker, Helm, systemd
 - Hot certificate reload, rate limiting, ACLs, Prometheus metrics
 
 **Tech stack:** C11, OpenSSL 3, liboqs, CMake, Docker, Prometheus
@@ -70,7 +70,7 @@ A custom Arch Linux spin with deep AI integration across the desktop experience.
 ### Languages
 | Skill | Proficiency | Projects |
 |-------|-------------|----------|
-| **C (C11)** | Expert | PQ-TLS Server (92 source files, crypto, networking, threading) |
+| **C (C11)** | Expert | PQ-TLS Server (85 C source and header files in `src/`, crypto, networking, threading) |
 | **Bash** | Expert | Build scripts, CI/CD, system administration, installer automation |
 | **Python** | Proficient | AI integration, backend services, build tooling |
 | **TypeScript** | Proficient | Web dashboards, management UIs |

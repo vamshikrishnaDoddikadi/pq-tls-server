@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>PQ-TLS Server — Post-Quantum TLS Termination</title>
-  <meta name="description" content="Post-Quantum TLS 1.3 Termination Reverse Proxy with ML-KEM-768 / Kyber. Drop-in quantum-resistant TLS for any HTTP service.">
+  <meta name="description" content="Post-Quantum TLS 1.3 Termination Reverse Proxy with hybrid ML-KEM-768 key exchange, in front of any HTTP service.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -242,7 +242,7 @@
         Post-Quantum TLS for<br>
         <span class="highlight">Every Deployment</span>
       </h1>
-      <p>A single-binary TLS termination proxy with NIST-standard ML-KEM-768 key exchange. Drop-in quantum resistance for any HTTP service.</p>
+      <p>A TLS termination proxy with hybrid ML-KEM-768 (FIPS 203) key exchange. Post-quantum key exchange in front of any HTTP service, without changing the service.</p>
       <div class="cta-group">
         <a href="https://github.com/vamshikrishnaDoddikadi/pq-tls-server" class="cta-primary">GitHub →</a>
         <a href="https://github.com/vamshikrishnaDoddikadi/pq-tls-server/blob/master/INSTALL.md" class="cta-secondary">Install Guide</a>
@@ -258,22 +258,22 @@
 
   <section class="features" id="features">
     <div class="container">
-      <h2>Built for Production</h2>
+      <h2>What It Does</h2>
       <div class="grid">
         <div class="card">
           <div class="icon">🔐</div>
           <h3>ML-KEM-768 (FIPS 203)</h3>
-          <p>NIST-standard post-quantum key exchange in hybrid mode with X25519. Clients without PQ support fall back to classical X25519.</p>
+          <p>NIST-standard post-quantum key exchange in hybrid mode with X25519 or P-256. Clients without PQ support fall back to classical X25519, or are refused with --require-pq.</p>
         </div>
         <div class="card">
           <div class="icon">⚡</div>
-          <h3>Single Binary</h3>
-          <p>Zero runtime dependencies beyond OpenSSL + liboqs. Everything embedded — management UI, certificates, configuration.</p>
+          <h3>One Binary</h3>
+          <p>One server binary with the management UI embedded. Needs OpenSSL 3 and liboqs at run time (plus oqs-provider on OpenSSL 3.0–3.4).</p>
         </div>
         <div class="card">
           <div class="icon">🔄</div>
           <h3>Crypto-Agility</h3>
-          <p>Pluggable provider registry. Swap algorithms, add new KEMs, and update policies at runtime — no recompilation needed.</p>
+          <p>Choose the TLS key exchange groups (any group your OpenSSL providers implement) and the PQ policy in the config file; a reload applies them, no recompilation.</p>
         </div>
         <div class="card">
           <div class="icon">📊</div>
@@ -296,7 +296,7 @@
 
   <section class="demo">
     <div class="container">
-      <h2>Get Started in 60 Seconds</h2>
+      <h2>Get Started</h2>
       <div class="code-block">
         <span class="comment"># Build the image and make a test certificate</span><br>
         git clone https://github.com/vamshikrishnaDoddikadi/pq-tls-server.git &amp;&amp; cd pq-tls-server<br>
@@ -316,27 +316,27 @@
   <section class="pricing" id="pricing">
     <div class="container">
       <h2>Pricing</h2>
-      <p class="subtitle">Open-source core. Premium enterprise features for production deployments.</p>
+      <p class="subtitle">Everything in the repository is MIT-licensed. The paid tiers are planned offers: apart from support, their features are not built yet.</p>
       <div class="pricing-grid">
         <div class="pricing-card">
           <div class="tier">Community</div>
           <div class="price">$0 <span>/ forever</span></div>
-          <p class="desc">Core PQ-TLS engine, CLI, single backend, Prometheus metrics</p>
+          <p class="desc">Everything in the repository: PQ-TLS proxy, weighted load balancing, ACLs, rate limiting, dashboard and REST API, audit log, Prometheus metrics</p>
         </div>
         <div class="pricing-card featured">
           <div class="tier">Professional</div>
           <div class="price">$1,200 <span>/year</span></div>
-          <p class="desc">Multi-backend LB, ACLs, rate limiting, REST API, email support</p>
+          <p class="desc">Community plus email support (planned)</p>
         </div>
         <div class="pricing-card">
           <div class="tier">Business</div>
           <div class="price">$4,800 <span>/year</span></div>
-          <p class="desc">SSO (OIDC/SAML), RBAC, audit logging, compliance dashboards</p>
+          <p class="desc">Planned, not built yet: SSO (OIDC/SAML), RBAC, compliance dashboards</p>
         </div>
         <div class="pricing-card">
           <div class="tier">Enterprise</div>
           <div class="price">$12k+ <span>/year</span></div>
-          <p class="desc">Clustering, FIPS module, K8s operator, SLA, 24/7 support</p>
+          <p class="desc">Planned, not built yet: clustering, FIPS 140-3 validated module, Kubernetes operator, SLA, 24/7 support</p>
         </div>
       </div>
     </div>

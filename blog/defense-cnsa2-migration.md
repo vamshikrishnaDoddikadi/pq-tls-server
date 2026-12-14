@@ -1,21 +1,23 @@
 # CNSA 2.0 Migration: A Practical Guide to Post-Quantum TLS for Defense Contractors
 
-**TL;DR:** CNSA 2.0 mandates complete post-quantum migration for US federal contractors by 2030. Most on-prem defense systems still run classical TLS. Here's an actionable plan to start your PQ migration today.
+**TL;DR:** NSA's CNSA 2.0 sets 2030–2033 deadlines for quantum-resistant algorithms in US national security systems, with 2035 as the overall goal. Most on-prem defense systems still run classical TLS. Here's a plan to start piloting post-quantum TLS today — and what this project does not give you.
 
 ---
 
 ## What CNSA 2.0 Actually Requires
 
-The National Security Agency's Commercial National Security Algorithm Suite 2.0 (CNSA 2.0) lays out a phased timeline:
+The National Security Agency's Commercial National Security Algorithm Suite 2.0 (CNSA 2.0, announced September 2022) sets dates per product category (as summarised in this project's RESEARCH-FINDINGS.md; check NSA's current documents before quoting them):
 
-| Phase | Timeline | Requirement |
-|-------|----------|-------------|
-| **Phase 1: Preparation** | 2024-2026 | Inventory, risk assessment, pilot deployments |
-| **Phase 2: Hybrid Transition** | 2026-2028 | Hybrid PQ-classical algorithms in all new systems |
-| **Phase 3: PQ Native** | 2028-2030 | Full PQ-only algorithms, classical fallbacks removed |
-| **Deadline** | 2030+ | No classical-only crypto for national security systems |
+| Category | Support and prefer CNSA 2.0 by | Use exclusively by |
+|----------|-------------------------------|--------------------|
+| Software / firmware signing | 2025 | 2030 |
+| Web browsers, servers, cloud services | 2025 | 2033 |
+| Traditional networking equipment (VPNs, routers) | 2026 | 2030 |
+| Operating systems | 2027 | 2033 |
+| Niche equipment | 2030 | 2033 |
+| Custom applications, legacy equipment | update or replace by 2033 | |
 
-**We are in Phase 1 right now.** If you're a defense contractor, you should already have a PQ migration plan. If you don't, you're behind.
+NSM-10 sets 2035 as the goal for the whole migration. For key establishment CNSA 2.0 specifies **ML-KEM-1024**; ML-KEM-768 and the X25519 curve are not CNSA 2.0 algorithms. If you're a defense contractor, you should already have a PQ migration plan.
 
 ## The Air-Gap Problem
 
@@ -35,27 +37,28 @@ You need a **self-hosted post-quantum TLS termination proxy.**
 
 ### Key Features for Defense Contractors
 
-- **FIPS 203 compliant** — ML-KEM-768 is the NIST-standardized key encapsulation mechanism
-- **Air-gap ready** — Single binary, zero network dependencies at runtime
-- **No application changes** — Drop it in front of any HTTP service
+- **ML-KEM (FIPS 203)** — Hybrid groups X25519MLKEM768 and SecP256r1MLKEM768 by default; SecP384r1MLKEM1024 (ML-KEM-1024 with P-384) on OpenSSL 3.5+ with `-g SecP384r1MLKEM1024 --require-pq`. Neither this project nor its OpenSSL build is a FIPS 140-3 validated module
+- **Air-gap friendly** — No network access at run time besides clients and backends; OCSP responses are fetched out of band; the dashboard loads nothing from other origins
+- **No application changes** — Put it in front of any HTTP/1.x service
 - **Hot certificate reload** — Update certs via SIGHUP without dropping connections
-- **Crypto-agility** — Pluggable algorithm registry; swap providers without recompiling
+- **Crypto-agility** — Any TLS group the loaded OpenSSL providers implement, selected with `[tls] groups` and applied with a reload
+- **PQ enforcement** — `--require-pq` refuses classical-only clients and counts them in `pqtls_pq_rejected_total`
 - **Prometheus metrics** — Monitor PQ vs classical adoption across your infrastructure
-- **Structured JSON logging** — Feed into Splunk/Elastic for compliance audit
-- **systemd + Docker** — Production-ready deployment
-- **Hardened** — Non-root user, read-only filesystem, no privilege escalation
+- **Structured JSON logging** — Feed into Splunk/Elastic; every handshake is logged with its group
+- **systemd + Docker** — Hardened systemd unit, Docker image built from the repository, Helm chart
+- **Hardened** — Non-root user, no privilege escalation; read-only file system under the systemd unit (`ProtectSystem=strict`) and the Helm chart
 
 ### Architecture in Your Environment
 
 ```text
 [External Clients]
        │
-       │ TLS 1.3 (X25519 + ML-KEM-768)  ← CNSA 2.0 compliant
+       │ TLS 1.3, hybrid ML-KEM (SecP384r1MLKEM1024 for the CNSA 2.0 level)
        ▼
 ┌─────────────────┐
-│  PQ-TLS Server   │  ← Single binary, runs on RHEL 8+
+│  PQ-TLS Server   │  ← One binary + OpenSSL 3 + liboqs, RHEL 9+
 │  :8443           │
-│  :9090 (mgmt)   │  ← Dashboard accessible only from admin network
+│  :9090 (mgmt)   │  ← Binds 127.0.0.1 by default; [mgmt] bind + allow for an admin network
 └────────┬────────┘
          │
          │ Plain HTTP (or TLS re-encrypt)
@@ -70,24 +73,23 @@ You need a **self-hosted post-quantum TLS termination proxy.**
 - It does NOT manage your PKI — use your existing CA or DoD PKI infrastructure
 - It does NOT connect to external services — works 100% in air-gapped environments
 - It does NOT store secrets in a database — config is a simple INI file
-- It does NOT require internet access for runtime — all PQ algorithms are compiled in
+- It does NOT require internet access at run time
 
 ## Migration Plan: 90 Days
 
 ### Week 1: Pilot
 
 ```bash
-# On a RHEL 8+ test system:
+# On a RHEL 9+ test system (packages: see INSTALL.md):
 git clone https://github.com/vamshikrishnaDoddikadi/pq-tls-server.git
 cd pq-tls-server
 
-# Build with vendored liboqs
-mkdir build && cd build
-cmake -DCMAKE_BUILD_TYPE=Release ..
-make -j$(nproc)
+# Build the pinned liboqs (and oqs-provider for OpenSSL < 3.5), then the server
+scripts/build-deps.sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 
 # Generate test certs
-./scripts/gen-certs.sh
+scripts/gen-certs.sh
 
 # Run in front of a test service
 ./build/bin/pq-tls-server \
@@ -97,10 +99,10 @@ make -j$(nproc)
 
 ### Week 2-3: Validate
 
-- Run the built-in `mesh-load-test.sh` to benchmark PQ vs classical handshake performance
+- Run `pq-tls-server benchmark` for the CPU cost per handshake of each group, and `scripts/mesh-load-test.sh` for load through the proxy
 - Verify compatibility with existing CA certificates
 - Test hot certificate reload
-- Measure impact on latency (expect < 1ms overhead)
+- Measure impact on latency on your hardware (on one desktop CPU the X25519MLKEM768 handshake cost about 0.16 ms more CPU than X25519; SecP384r1MLKEM1024 is several times more expensive)
 
 ### Week 4: Deploy to Staging
 
@@ -126,17 +128,17 @@ make -j$(nproc)
 
 The MIT license is **key for defense adoption**:
 
-- No CLA friction for government contractors who can't sign commercial CLAs
+- Using and modifying the code needs no agreement (contributing more than 10 lines back needs the project's CLA, see CLA.md)
 - Legal review is straightforward — MIT is government-friendly
 - Can be built into hardened, custom builds (RHEL, SELinux, custom kernel)
 - No vendor lock-in — if the project disappears, the code lives on
 
 ## The Bottom Line
 
-CNSA 2.0 is not optional. It's a mandate with a hard deadline. PQ-TLS Server gives you a free, auditable, self-hosted path to CNSA 2.0 compliance for your TLS infrastructure — starting today.
+CNSA 2.0 is not optional for national security systems, and its deadlines are set. PQ-TLS Server gives you a free, auditable, self-hosted way to pilot hybrid post-quantum TLS today. It does not make a system CNSA 2.0 compliant on its own: that needs ML-KEM-1024 key establishment, CNSA 2.0 signatures (ML-DSA-87) on your certificates, validated cryptographic modules and your accreditor's approval.
 
-**Start your pilot deployment this week.** The timeline is 2030, but "harvest now, decrypt later" attacks started years ago.
+**Start your pilot deployment this week.** The first CNSA 2.0 deadlines are in 2030, but traffic recorded today can be decrypted later.
 
 ---
 
-*PQ-TLS Server — MIT-licensed, open-source, CNSA 2.0 ready. GitHub: vamshikrishnaDoddikadi/pq-tls-server*
+*PQ-TLS Server — MIT-licensed, open-source post-quantum TLS proxy. GitHub: vamshikrishnaDoddikadi/pq-tls-server*

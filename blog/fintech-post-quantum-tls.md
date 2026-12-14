@@ -1,17 +1,17 @@
 # Post-Quantum TLS for Fintech: Why Your Bank Needs ML-KEM Yesterday
 
-**TL;DR:** NIST standardized ML-KEM (FIPS 203) in 2024. CNSA 2.0 mandates migration by 2030. "Harvest now, decrypt later" attacks are happening right now. Here's how to set up post-quantum TLS for your fintech infrastructure — without touching your application code.
+**TL;DR:** NIST standardized ML-KEM (FIPS 203) in 2024. NSA's CNSA 2.0 sets 2030–2033 deadlines for US national security systems. "Harvest now, decrypt later" means traffic recorded today is at risk later. Here's how to set up post-quantum TLS for your fintech infrastructure — without touching your application code.
 
 ---
 
-## A $1.5 Trillion Problem
+## A Long-Lived Problem
 
-In 2023, financial services firms spent over $1.5 trillion on cybersecurity. Every dollar — every TLS connection — currently uses RSA or ECDH key exchange. Both algorithms are vulnerable to Shor's algorithm running on a sufficiently large quantum computer.
+Almost every TLS connection in finance today uses RSA or elliptic-curve (ECDH) key exchange. Both are broken by Shor's algorithm running on a sufficiently large quantum computer.
 
 The threat isn't theoretical:
 
 - **"Harvest now, decrypt later"** — Adversaries record encrypted traffic today, store it, and decrypt it once quantum computers arrive. Financial data has a shelf life of decades (think M&A records, trade secrets, patent filings).
-- **Regulatory mandates** — The US CNSA 2.0 requires federal contractors to complete quantum migration by 2030. The financial sector (FRB, OCC, NY DFS) is following closely behind.
+- **Regulatory pressure** — NSA's CNSA 2.0 asks web servers and cloud services in US national security systems to prefer quantum-resistant algorithms from 2025 and to use them exclusively by 2033 (see RESEARCH-FINDINGS.md in the repository for the schedule). Banks are not national security systems, but their regulators and auditors increasingly ask for a migration plan.
 - **NIST has spoken** — FIPS 203 (ML-KEM) and FIPS 204 (ML-DSA) were finalized in August 2024. The global standard is set.
 
 ## The Problem: Cloud-Only PQ
@@ -25,7 +25,7 @@ What about:
 - **Inter-service communication** inside your VPC?
 - **Legacy systems** that can't touch the public internet?
 
-For these, there is currently **no commercial, self-hosted post-quantum TLS solution available.**
+For these you terminate TLS yourself. Since OpenSSL 3.5 any OpenSSL-based proxy can offer the hybrid ML-KEM groups with a configuration change; what you still need is the policy, monitoring and deployment around it.
 
 ## The Solution: PQ-TLS Server
 
@@ -46,45 +46,47 @@ Clients                     PQ-TLS Server                    Your Backend
 
 ### Fintech-Ready Features
 
-- **PCI DSS-ready** — Per-IP rate limiting, CIDR-based ACLs, structured JSON logging for SIEM ingestion
-- **Hot cert reload** — Update TLS certificates via SIGHUP with zero connection drops
-- **Prometheus metrics** — `/metrics` endpoint for Grafana dashboards
+- **Access controls and logging** — Per-client rate limiting, CIDR-based ACLs, structured JSON logging for SIEM ingestion (this is not a PCI DSS certification)
+- **PQ policy** — `--require-pq` refuses clients that cannot negotiate a post-quantum group; every handshake is logged with its group
+- **Hot cert reload** — Update TLS certificates via SIGHUP without dropping connections
+- **Prometheus metrics** — `/metrics` endpoint for Grafana dashboards, including PQ vs classical handshake counters
 - **Management UI** — Real-time dashboard with PQ vs classical adoption tracking
-- **Single binary** — Deploy anywhere, no runtime dependencies beyond OpenSSL + liboqs
-- **Docker & systemd** — Production-ready deployment options
+- **One binary** — Needs OpenSSL 3 and liboqs at run time (plus oqs-provider on OpenSSL 3.0–3.4)
+- **Docker & systemd** — A Docker image you build from the repository, a Helm chart and a hardened systemd unit
 
 ### Benchmark: PQ vs Classical
 
-Running PQ-TLS Server with ML-KEM-768 adds approximately 50-100 microseconds to the TLS handshake compared to X25519 alone. In practice, this is invisible to end users — the handshake still completes in under 10ms.
+Measured with `pq-tls-server benchmark` on an AMD Ryzen 7 3700X (OpenSSL 3.6.3, Release build, CPU governor `powersave`, not pinned). A full TLS 1.3 handshake, client and server CPU together, in memory (no network):
 
-| Algorithm | Keygen | Encaps | Decaps |
-|-----------|--------|--------|--------|
-| X25519 (classical) | 0.08ms | 0.08ms | 0.12ms |
-| ML-KEM-768 | 0.06ms | 0.07ms | 0.10ms |
-| X25519MLKEM768 (hybrid) | 0.14ms | 0.15ms | 0.22ms |
+| Key exchange group | Median handshake CPU |
+|--------------------|----------------------|
+| X25519 (classical) | 0.43 ms |
+| X25519MLKEM768 (hybrid) | 0.59 ms |
 
-The hybrid mode (X25519 + ML-KEM-768) adds less than a millisecond — a rounding error compared to network latency.
+So the hybrid adds about 0.16 ms of CPU per handshake on this machine, and the handshake carries about 2.3 KB more data (the ML-KEM-768 key share in the ClientHello, 1184 bytes, and the ciphertext in the ServerHello, 1088 bytes). Network round trips usually cost more than that. These numbers come from one desktop machine (details in RESEARCH-FINDINGS.md in the repository); run `pq-tls-server benchmark` on your own hardware before you plan capacity.
 
 ## Getting Started (5 Minutes)
 
 ```bash
-# Run the Docker image
-docker run -d \
-  -p 8443:8443 -p 9090:9090 \
-  -v ./certs:/etc/pq-tls-server/certs:ro \
-  vamshikrishna/pq-tls-server \
-  --backend your-financial-backend:443 \
-  --health-port 9090
+# Build the image and make a test certificate (the image is not on a registry yet)
+git clone https://github.com/vamshikrishnaDoddikadi/pq-tls-server.git && cd pq-tls-server
+docker build -t pq-tls-server . && scripts/gen-certs.sh
 
-# Verify
-curl --cacert ca.crt https://localhost:8443/
+# Run it in front of your backend (dashboard on 127.0.0.1:9090 only)
+docker run -d --user "$(id -u):$(id -g)" \
+  -p 8443:8443 -p 127.0.0.1:9090:9090 \
+  -v ./certs:/etc/pq-tls-server/certs:ro \
+  pq-tls-server --backend your-backend:8080
+
+# Verify (curl built with OpenSSL 3.5+ negotiates X25519MLKEM768)
+curl --cacert certs/ca.crt https://localhost:8443/
 ```
 
 ## What's Next?
 
 Fintech is the canary in the quantum coal mine. The data is valuable, the timelines are shortening, and the clock is ticking. Post-quantum TLS isn't a "future" problem — it's a *today* problem for anyone with 5+ year data retention requirements.
 
-**PQ-TLS Server is free, open-source (MIT), and ready for production evaluation.** Start with one service, benchmark it, and build your migration roadmap from there.
+**PQ-TLS Server is free and open-source (MIT); version 2.3.0 is not released yet.** Start with one non-critical service, benchmark it, and build your migration roadmap from there.
 
 ---
 
