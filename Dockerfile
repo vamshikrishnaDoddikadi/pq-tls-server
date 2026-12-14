@@ -18,7 +18,11 @@
 #     -v ./certs:/etc/pq-tls-server/certs:ro \
 #     pq-tls-server --backend host.docker.internal:8080
 #
-# The image configuration is deploy/docker/pq-tls-server.conf.
+# The image configuration is deploy/docker/pq-tls-server.conf. The server
+# runs with a writable copy of it in the volume /var/lib/pq-tls-server (made
+# on the first start, see deploy/docker/entrypoint.sh), where the dashboard
+# saves the admin account and its settings; mount a named volume there to
+# keep them (-v pq-tls-state:/var/lib/pq-tls-server).
 # =========================================================================
 
 # --- Stage 1: build ------------------------------------------------------
@@ -26,7 +30,7 @@ FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af6
 
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential cmake ninja-build git ca-certificates curl xxd \
+        build-essential cmake ninja-build git ca-certificates curl \
         libssl-dev pkg-config python3 openssl \
     && rm -rf /var/lib/apt/lists/*
 
@@ -37,11 +41,11 @@ COPY scripts/deps.env scripts/build-deps.sh scripts/
 RUN VENDOR_DIR=/opt/pq-tls/vendor scripts/build-deps.sh --no-provider
 
 COPY . .
-# The dashboard's Chart.js is committed; refuse a modified copy.
+# The dashboard's Chart.js is committed; refuse a modified copy. The build
+# uses the committed src/mgmt/static_assets.c and fails if it is stale.
 RUN . scripts/deps.env \
     && f=src/mgmt/static/vendor/chart.min.js \
     && if [ -e "$f" ]; then echo "$CHARTJS_SHA256  $f" | sha256sum -c -; fi \
-    && bash tools/embed_assets.sh \
     && cmake -S . -B build -GNinja -DCMAKE_BUILD_TYPE=Release \
         -DOQS_INCLUDE_DIR=/opt/pq-tls/vendor/liboqs/include \
         -DOQS_LIBRARY=/opt/pq-tls/vendor/liboqs/lib/liboqs.so \
@@ -62,13 +66,19 @@ RUN echo "/app/vendor/liboqs/lib" > /etc/ld.so.conf.d/pq-tls.conf && ldconfig
 
 COPY --from=builder /src/build/bin/pq-tls-server /app/bin/pq-tls-server
 COPY deploy/docker/pq-tls-server.conf /etc/pq-tls-server/pq-tls-server.conf
+COPY deploy/docker/entrypoint.sh /app/bin/docker-entrypoint
+COPY deploy/docker/healthcheck.sh /app/bin/healthcheck
 
-# Fixed numeric UID/GID so Kubernetes runAsNonRoot can verify it.
+# Fixed numeric UID/GID so Kubernetes runAsNonRoot can verify it. The state
+# directory is writable for any --user (sticky, like /tmp); the entrypoint
+# creates the config copy there with mode 0600.
 RUN groupadd --system --gid 10001 pq-tls \
     && useradd --system --uid 10001 --gid 10001 --no-create-home \
                --shell /usr/sbin/nologin pq-tls \
-    && mkdir -p /etc/pq-tls-server/certs /var/log/pq-tls-server \
-    && chown pq-tls:pq-tls /var/log/pq-tls-server
+    && mkdir -p /etc/pq-tls-server/certs /var/log/pq-tls-server /var/lib/pq-tls-server \
+    && chown pq-tls:pq-tls /var/log/pq-tls-server /var/lib/pq-tls-server \
+    && chmod 1777 /var/lib/pq-tls-server \
+    && chmod 0755 /app/bin/docker-entrypoint /app/bin/healthcheck
 
 LABEL org.opencontainers.image.title="pq-tls-server" \
       org.opencontainers.image.description="Post-quantum TLS 1.3 termination reverse proxy (hybrid ML-KEM)" \
@@ -76,17 +86,18 @@ LABEL org.opencontainers.image.title="pq-tls-server" \
       org.opencontainers.image.licenses="MIT"
 
 EXPOSE 8443 9090
-# Relative paths in the configuration (e.g. [mgmt] cert_store) resolve here.
+VOLUME /var/lib/pq-tls-server
+# Relative paths in a configuration resolve here.
 WORKDIR /etc/pq-tls-server
 USER 10001:10001
 
-# GET /health on the management port ([health] port in the image config).
-# (A bare TCP connect to 8443 would be logged and counted as a failed TLS
-# handshake every interval.)
+# GET /health on the [health] port of the configuration the server runs with
+# (also a mounted one); a TCP connect to the TLS port only without one, as
+# that is logged and counted as a failed TLS handshake every interval.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9090 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && read -r s c _ <&3 && [ \"$c\" = 200 ]"]
+    CMD ["/app/bin/healthcheck"]
 
-# SIGTERM triggers a graceful drain (drain_timeout, default 10 s).
+# SIGTERM triggers a graceful drain (drain_timeout, default 10 s). The
+# entrypoint execs the server, so it is PID 1 and receives it.
 STOPSIGNAL SIGTERM
-ENTRYPOINT ["/app/bin/pq-tls-server"]
-CMD ["--config", "/etc/pq-tls-server/pq-tls-server.conf"]
+ENTRYPOINT ["/app/bin/docker-entrypoint"]

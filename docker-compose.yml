@@ -6,18 +6,21 @@
 #
 # The container runs as PQ_UID:PQ_GID (default 1000:1000) so it can read
 # ./certs/server.key. Variables can also go in a .env file (.env.example).
+# The dashboard's admin account and settings are saved in the volume "state"
+# (a copy of the image configuration made on the first start); `docker
+# compose down -v` removes it.
 services:
   pq-tls-server:
     build: .
     user: "${PQ_UID:-1000}:${PQ_GID:-1000}"
-    command: ["--config", "/etc/pq-tls-server/pq-tls-server.conf",
-              "--backend", "backend:80"]
+    command: ["--backend", "backend:80"]
     ports:
       - "${PQ_TLS_BIND:-0.0.0.0}:${PQ_TLS_PORT:-8443}:8443"
       # Plain-HTTP dashboard / metrics / health: local host only.
       - "127.0.0.1:${PQ_MGMT_PORT:-9090}:9090"
     volumes:
       - ./certs:/etc/pq-tls-server/certs:ro
+      - state:/var/lib/pq-tls-server
     restart: unless-stopped
     stop_grace_period: 15s   # > drain_timeout, lets in-flight requests finish
     depends_on:
@@ -27,3 +30,6 @@ services:
   # only through the proxy (no published port).
   backend:
     image: nginx:alpine
+
+volumes:
+  state:

@@ -28,8 +28,8 @@
 # E2E_BACKEND_PORT (default 25770), PKG_IMAGE (default pqfix-server:test),
 # PKG_BUILD=1 (docker build PKG_IMAGE first), PKG_HELM_IMAGE (used when no
 # helm binary is installed, default alpine/helm:3.16.3). Containers,
-# networks and compose projects are named pqfix-pkg-*; host ports are
-# published on 127.0.0.1 only.
+# volumes, networks and compose projects are named $PKG_PREFIX-* (default
+# pqfix-pkg); host ports are published on 127.0.0.1 only.
 # =========================================================================
 set -uo pipefail
 
@@ -41,13 +41,15 @@ P="${E2E_PORT:-25740}"
 BPORT="${E2E_BACKEND_PORT:-25770}"
 IMAGE="${PKG_IMAGE:-pqfix-server:test}"
 HELM_IMAGE="${PKG_HELM_IMAGE:-alpine/helm:3.16.3}"
-NET=pqfix-pkg-net
-PROJ=pqfix-pkg-compose
+N="${PKG_PREFIX:-pqfix-pkg}"
+NET=$N-net
+PROJ=$N-compose
 PASS=0
 FAIL=0
 SKIP=0
 PIDS=()
 CONTAINERS=()   # containers this run started (removed on exit)
+VOLUMES=()      # docker volumes this run created (removed on exit)
 NET_CREATED=0
 COMPOSE_UP=0
 
@@ -55,9 +57,10 @@ cleanup() {
     for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done
     wait 2>/dev/null
     if have docker; then
-        for c in "${CONTAINERS[@]}"; do docker rm -f "$c" >/dev/null 2>&1; done
+        for c in "${CONTAINERS[@]}"; do docker rm -f -v "$c" >/dev/null 2>&1; done
+        for v in "${VOLUMES[@]}"; do docker volume rm "$v" >/dev/null 2>&1; done
         if [ "$COMPOSE_UP" = 1 ]; then
-            compose down -t 15 >/dev/null 2>&1
+            compose down -v -t 15 >/dev/null 2>&1
             docker image rm "$PROJ-pq-tls-server" >/dev/null 2>&1
         fi
         [ "$NET_CREATED" = 1 ] && docker network rm "$NET" >/dev/null 2>&1
@@ -134,6 +137,35 @@ no_pq_client() {
     fi
 }
 http_code() { curl -s -m 10 -o /dev/null -w '%{http_code}' "$@"; }
+# dash_setup MGMT_PORT LOGTEXT: dashboard first-run setup with the token
+# from the server log -> HTTP status; dash_login MGMT_PORT -> HTTP status
+dash_setup() {
+    local tok; tok=$(grep -i "setup token" <<<"$2" | grep -oE '[0-9a-f]{32,}' | tail -1)
+    http_code -H 'Content-Type: application/json' "http://127.0.0.1:$1/api/auth/setup" --data-binary \
+        "{\"setup_token\":\"$tok\",\"username\":\"admin\",\"password\":\"pkg-Passw0rd-1\"}"
+}
+dash_login() {
+    http_code -H 'Content-Type: application/json' "http://127.0.0.1:$1/api/auth/login" \
+        --data-binary '{"username":"admin","password":"pkg-Passw0rd-1"}'
+}
+# wait_health PORT: until GET /health on PORT answers 200
+wait_health() {
+    for _ in $(seq 1 100); do
+        [ "$(http_code "http://127.0.0.1:$1/health")" = 200 ] && return 0
+        sleep 0.2
+    done
+    return 1
+}
+# health_of CONTAINER: Docker health status once it is no longer "starting"
+health_of() {
+    local st=""
+    for _ in $(seq 1 30); do
+        st=$(docker inspect -f "{{.State.Health.Status}}" "$1" 2>/dev/null)
+        [ "$st" = healthy ] && break
+        sleep 1
+    done
+    echo "$st"
+}
 metric() { curl -s -m 5 "http://127.0.0.1:$1/metrics" | awk -v m="$2" '$1==m {print $2}'; }
 
 echo "== packaging e2e (work dir $WORK)"
@@ -431,8 +463,8 @@ if want docker || want compose || want helm-pod; then
         if docker image inspect "$IMAGE" >/dev/null 2>&1; then
             DOCKER_OK=1
             docker network create "$NET" >/dev/null 2>&1 && NET_CREATED=1
-            CONTAINERS+=(pqfix-pkg-nginx)
-            docker run -d --name pqfix-pkg-nginx --network "$NET" --memory=256m nginx:alpine >/dev/null
+            CONTAINERS+=($N-nginx)
+            docker run -d --name $N-nginx --network "$NET" --memory=256m nginx:alpine >/dev/null
         fi
     fi
 fi
@@ -446,27 +478,25 @@ if want docker; then
         check "image runs as UID 10001" '[ "$(docker image inspect -f "{{.Config.User}}" "$IMAGE")" = 10001:10001 ]'
         check "no private keys in the image" \
             '[ -z "$(docker run --rm --memory=256m --entrypoint /bin/sh "$IMAGE" -c "find /app /etc/pq-tls-server -name \"*.key\" -o -name \"*key*.pem\"")" ]'
-        check "HEALTHCHECK uses GET /health, not a TLS-port probe" \
-            'docker image inspect -f "{{json .Config.Healthcheck.Test}}" "$IMAGE" | grep -q "/health"'
         check "--add-host=host.docker.internal:host-gateway resolves (Linux docker run)" \
             'docker run --rm --memory=256m --add-host=host.docker.internal:host-gateway --entrypoint getent "$IMAGE" hosts host.docker.internal >/dev/null'
 
-        CONTAINERS+=(pqfix-pkg-nobackend)
-        docker run -d --name pqfix-pkg-nobackend --memory=512m --user "$(id -u):$(id -g)" \
+        CONTAINERS+=($N-nobackend)
+        docker run -d --name $N-nobackend --memory=512m --user "$(id -u):$(id -g)" \
             -v "$CERTS:/etc/pq-tls-server/certs:ro" "$IMAGE" >/dev/null
-        timeout 30 docker wait pqfix-pkg-nobackend >/dev/null 2>&1
+        timeout 30 docker wait $N-nobackend >/dev/null 2>&1
         check "without --backend: exits with a clear message (no phantom default backend)" \
-            'docker logs pqfix-pkg-nobackend 2>&1 | grep -q "at least one upstream backend is required"'
+            'docker logs $N-nobackend 2>&1 | grep -q "at least one upstream backend is required"'
 
         # README docker run, with the certs gen-certs.sh wrote
-        CONTAINERS+=(pqfix-pkg-run)
-        docker run -d --name pqfix-pkg-run --network "$NET" --memory=1g --user "$(id -u):$(id -g)" \
+        CONTAINERS+=($N-run)
+        docker run -d --name $N-run --network "$NET" --memory=1g --user "$(id -u):$(id -g)" \
             --health-interval=2s --health-start-period=1s \
             -p "127.0.0.1:$((P + 1)):8443" -p "127.0.0.1:$((P + 2)):9090" \
-            -v "$CERTS:/etc/pq-tls-server/certs:ro" "$IMAGE" --backend pqfix-pkg-nginx:80 >/dev/null
+            -v "$CERTS:/etc/pq-tls-server/certs:ro" "$IMAGE" --backend $N-nginx:80 >/dev/null
         wait_port $((P + 1)); wait_port $((P + 2)); sleep 1
         check "README docker run with gen-certs.sh output and --user starts" \
-            '[ "$(docker inspect -f "{{.State.Running}}" pqfix-pkg-run)" = true ]'
+            '[ "$(docker inspect -f "{{.State.Running}}" $N-run)" = true ]'
         if client_pq; then
             check "X25519MLKEM768 negotiated through the published port" \
                 '[ "$(group_of $((P + 1)) X25519MLKEM768)" = X25519MLKEM768 ]'
@@ -480,22 +510,44 @@ if want docker; then
         check "dashboard port answers /health" \
             '[ "$(curl -s -m 5 http://127.0.0.1:$((P + 2))/health)" = "{\"status\":\"ok\"}" ]'
         check "only the --backend upstream is used (no 127.0.0.1:8080 from the image config)" \
-            '! docker logs pqfix-pkg-run 2>&1 | grep -q "127.0.0.1:8080"'
-        st=""
-        for _ in $(seq 1 20); do
-            st=$(docker inspect -f "{{.State.Health.Status}}" pqfix-pkg-run)
-            [ "$st" = healthy ] && break
-            sleep 1
-        done
+            '! docker logs $N-run 2>&1 | grep -q "127.0.0.1:8080"'
+        check "the image config is copied to the state volume on the first start" \
+            'docker logs $N-run 2>&1 | grep -q "copied /etc/pq-tls-server/pq-tls-server.conf to /var/lib/pq-tls-server/pq-tls-server.conf"'
+        code=$(dash_setup $((P + 2)) "$(docker logs $N-run 2>&1)")
+        check "dashboard first-run setup creates the admin account (HTTP $code)" '[ "$code" = 200 ]'
+        st=$(health_of $N-run)
         check "HEALTHCHECK reports healthy ($st)" '[ "$st" = healthy ]'
         f1=$(metric $((P + 2)) pqtls_handshake_failures_total)
         sleep 7   # >= 3 more health checks
         f2=$(metric $((P + 2)) pqtls_handshake_failures_total)
         check "health checks are not counted as failed TLS handshakes ($f1 -> $f2)" \
-            '[ -n "$f1" ] && [ "$f1" = "$f2" ] && ! docker logs pqfix-pkg-run 2>&1 | grep -qi "handshake failed"'
-        docker stop -t 15 pqfix-pkg-run >/dev/null
-        check "SIGTERM: graceful exit (code 0)" '[ "$(docker inspect -f "{{.State.ExitCode}}" pqfix-pkg-run)" = 0 ]'
-        docker rm -f pqfix-pkg-run >/dev/null 2>&1
+            '[ -n "$f1" ] && [ "$f1" = "$f2" ] && ! docker logs $N-run 2>&1 | grep -qi "handshake failed"'
+        docker restart -t 15 $N-run >/dev/null 2>&1
+        wait_health $((P + 2))
+        code=$(dash_login $((P + 2)))
+        check "the admin account survives a container restart (login HTTP $code)" '[ "$code" = 200 ]'
+
+        # HEALTHCHECK with mounted configurations: the shipped sample (no
+        # [health] port) and one whose dashboard port is not 9090
+        printf '[listen]\nport = 8443\n[tls]\ncert = %s\nkey = %s\n[upstream]\nbackend = %s\n[health]\nport = 9191 # dashboard\n' \
+            /etc/pq-tls-server/certs/server.crt /etc/pq-tls-server/certs/server.key "$N-nginx:80" >hc-9191.conf
+        cp "$ROOT/etc/pq-tls-server.conf" hc-sample.conf
+        for c in sample 9191; do
+            CONTAINERS+=("$N-hc-$c")
+            docker run -d --name "$N-hc-$c" --network "$NET" --memory=512m --user "$(id -u):$(id -g)" \
+                --health-interval=2s --health-start-period=1s \
+                -v "$WORK/hc-$c.conf:/etc/pq-tls-server/pq-tls-server.conf:ro" \
+                -v "$CERTS:/etc/pq-tls-server/certs:ro" "$IMAGE" >/dev/null
+        done
+        st=$(health_of $N-hc-sample)
+        check "HEALTHCHECK with the mounted sample config (no [health] port): $st" '[ "$st" = healthy ]'
+        st=$(health_of $N-hc-9191)
+        check "HEALTHCHECK with a mounted config's [health] port = 9191: $st, over HTTP" \
+            '[ "$st" = healthy ] && ! docker logs $N-hc-9191 2>&1 | grep -qi "handshake failed"'
+        docker rm -f -v "$N-hc-sample" "$N-hc-9191" >/dev/null 2>&1
+        docker stop -t 15 $N-run >/dev/null
+        check "SIGTERM: graceful exit (code 0)" '[ "$(docker inspect -f "{{.State.ExitCode}}" $N-run)" = 0 ]'
+        docker rm -f -v $N-run >/dev/null 2>&1
     fi
 fi
 
@@ -527,7 +579,15 @@ if want compose; then
             '! compose port backend 80 2>/dev/null | grep -q ":[1-9]"'
         check "compose: the server container is not restarting" \
             '[ "$(docker inspect -f "{{.RestartCount}}" "$(compose ps -q pq-tls-server)")" = 0 ]'
+        code=$(dash_setup $((P + 4)) "$(compose logs pq-tls-server 2>&1)")
+        check "compose: dashboard first-run setup creates the admin account (HTTP $code)" '[ "$code" = 200 ]'
         compose down -t 15 >/dev/null 2>&1
+        compose up -d --no-build >>compose.log 2>&1
+        wait_health $((P + 4))
+        code=$(dash_login $((P + 4)))
+        check "compose: the admin account survives down + up, in the state volume (login HTTP $code)" \
+            '[ "$code" = 200 ]'
+        compose down -v -t 15 >/dev/null 2>&1
         docker image rm "$PROJ-pq-tls-server" >/dev/null 2>&1
         COMPOSE_UP=0
     fi
@@ -539,15 +599,15 @@ if want helm-pod; then
     if [ "$DOCKER_OK" != 1 ] || [ ${#H[@]} -eq 0 ]; then
         docker_missing "Helm pod emulation"
     else
-        out=$(render --set "backends[0].address=pqfix-pkg-nginx:80")
+        out=$(render --set "backends[0].address=$N-nginx:80")
         awk '/pq-tls-server.conf: \|/{f=1; next} f && /^[^ ]/{f=0} f && /^---/{f=0} f {sub(/^    /, ""); print}' \
             <<<"$out" >pod.conf
         mkdir -p podcerts
         awk '/^kind: Secret/{s=1} s && /^  tls.crt:/{print $2; exit}' <<<"$out" | base64 -d >podcerts/tls.crt
         awk '/^kind: Secret/{s=1} s && /^  tls.key:/{print $2; exit}' <<<"$out" | base64 -d >podcerts/tls.key
         chmod 644 podcerts/tls.key   # a Secret volume's default mode
-        CONTAINERS+=(pqfix-pkg-pod)
-        docker run -d --name pqfix-pkg-pod --network "$NET" --memory=512m --read-only \
+        CONTAINERS+=($N-pod)
+        docker run -d --name $N-pod --network "$NET" --memory=512m --read-only \
             --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges \
             -p "127.0.0.1:$((P + 5)):8443" -p "127.0.0.1:$((P + 6)):9090" \
             -v "$WORK/pod.conf:/etc/pq-tls-server/pq-tls-server.conf:ro" \
@@ -562,7 +622,7 @@ if want helm-pod; then
         fi
         check "pod: request proxied with the chart's self-signed certificate (200)" \
             '[ "$(http_code --cacert podcerts/tls.crt https://localhost:$((P + 5))/)" = 200 ]'
-        docker rm -f pqfix-pkg-pod >/dev/null 2>&1
+        docker rm -f -v $N-pod >/dev/null 2>&1
     fi
 fi
 
@@ -573,8 +633,8 @@ fi
 # /home inaccessible (ProtectHome=yes), and must offer X25519MLKEM768.
 install_test() {  # install_test NAME IMAGE
     local name="$1" img="$2" log="$WORK/install-$1.log"
-    CONTAINERS+=("pqfix-pkg-install-$name")
-    docker run --rm --name "pqfix-pkg-install-$name" --memory=3g \
+    CONTAINERS+=("$N-install-$name")
+    docker run --rm --name "$N-install-$name" --memory=3g \
         -v "$ROOT:/src:ro" -v "$WORK/install.sh:/t/install.sh:ro" "$img" bash /t/install.sh >"$log" 2>&1
     sed -n 's/^RESULT //p' "$log" >"$WORK/install-$name.res"
     while read -r key val; do
