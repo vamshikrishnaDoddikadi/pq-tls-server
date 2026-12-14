@@ -92,7 +92,7 @@ The management dashboard is a vanilla JavaScript SPA at `src/mgmt/static/`:
 
 - **CSS:** `css/main.css` (global palette), `css/charts.css` (HUD grid)
 - **JS:** `js/pages/*.js`, `js/api.js` (REST client), `js/components/*.js`
-- **Embedding:** After frontend changes run `bash tools/embed_assets.sh` and commit `src/mgmt/static_assets.c` with them; the CMake build fails with "static_assets.c is out of date" otherwise.
+- **Embedding:** After frontend changes run `bash tools/embed_assets.sh` and commit `src/mgmt/static_assets.c` with them; the CMake build fails with "static_assets.c is out of date" otherwise. CI and the Docker build do not regenerate it (CI runs `embed_assets.sh --check`).
 - **Testing:** `tests/e2e/frontend.sh build/bin/pq-tls-server` (headless Chrome or Chromium runs the browser checks; set `CHROME=...` if it is not on PATH).
 
 ### Adding a New PQ Algorithm Provider
@@ -102,7 +102,7 @@ Registry providers are used by `/api/algorithms`, the `agility` subcommand and
 comes from an OpenSSL provider and is selected with `[tls] groups`.
 
 1. Implement the provider interface in `src/common/` (see `kem_mlkem.c` as a template)
-2. Register the provider in `src/common/crypto_builtins.c` (or ship it as a `bench_runner -p` plugin, plugin API version 2)
+2. Register the provider in `src/common/crypto_builtins.c` (or ship it as a plugin file for `bench_runner -p /absolute/path/plugin.so`, plugin API version 2)
 3. Add benchmark support in `src/benchmark/`
 4. Add the algorithm to the supported algorithms table in [README.md](README.md)
 
@@ -117,13 +117,19 @@ src/
 │   └── hpke.*                 — Hybrid Public Key Encryption
 ├── core/          — Server config, connection manager, TLS policy, OCSP
 ├── proxy/         — Bidirectional TCP/HTTP relay + HTTP/1.1 rewriter
-├── http/          — Library modules (parser, conn pool, HTTP/2 frames, HPACK) not used by the server
+├── http/          — Library modules (parser, conn pool, HTTP/2 frames, HPACK), built only into the unit tests
 ├── mgmt/          — Management dashboard (HTTP API + SPA)
 ├── metrics/       — Prometheus exporter
 ├── security/      — Rate limiter + ACL
 ├── benchmark/     — PQ algorithm benchmarking suite
 └── server/        — Entry point (main.c)
 ```
+
+New C sources and unit tests go into the `set(..._SOURCES)` lists in
+`CMakeLists.txt` (`TEST_SOURCES` / `TEST_MODULE_SOURCES` for `pq-tls-tests`,
+`LIBRARY_MODULE_SOURCES` for modules the server does not link). The Makefile
+reads its lists from there (`make`, `make test`, `make test-registry`,
+`make bench`).
 
 ## Code Style
 
@@ -198,7 +204,7 @@ security(mgmt): add CSRF protection to config API
 
 1. **Fork & Branch** — Create a feature branch from `master`
 2. **Build** — `cmake -S . -B build && cmake --build build -j`
-3. **Test** — `ctest --test-dir build` and the end-to-end suites your change touches (`tests/e2e/*.sh build/bin/pq-tls-server`)
+3. **Test** — `ctest --test-dir build` and the end-to-end suites (see [Testing](#testing); CI runs all of them)
 4. **Sign CLA** — The CLA Assistant will prompt you if you haven't signed
 5. **Open PR** — Against `master`. Use the PR template below
 6. **Review** — At least one maintainer review required
@@ -239,12 +245,19 @@ _Closes #XYZ_
 
 ## Testing
 
+### Build
+
+```bash
+scripts/build-deps.sh                     # once; --no-provider on OpenSSL >= 3.5
+cmake -S . -B build -GNinja -DCMAKE_BUILD_TYPE=Debug   # Debug = ASan + UBSan
+ninja -C build                            # or: cmake --build build -j
+```
+
 ### Unit Tests
 
 ```bash
-# Build and run (Debug = ASan + UBSan)
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug && cmake --build build -j
-./build/bin/pq-tls-tests            # or: ctest --test-dir build
+ctest --test-dir build --output-on-failure   # pq-tls-tests and pq-tls-registry-tests
+./build/bin/pq-tls-tests                      # the main suite on its own
 ```
 
 ### End-to-End Tests
@@ -259,11 +272,31 @@ tests/e2e/mgmt-api.sh build/bin/pq-tls-server    # certificates, config saves
 tests/e2e/frontend.sh build/bin/pq-tls-server    # dashboard (headless Chrome)
 tests/e2e/crypto-bench.sh build/bin/pq-tls-server  # crypto-agility, benchmarks
 tests/e2e/packaging.sh build/bin/pq-tls-server   # scripts, install, Docker, Helm
+
+# all of them, the way CI does (failures are listed at the end)
+failed=""; for t in tests/e2e/*.sh; do "$t" build/bin/pq-tls-server || failed="$failed $t"; done
+echo "failed:${failed:- none}"
 ```
 
-Each suite uses its own 127.0.0.1 port range (`E2E_PORT`, `E2E_BACKEND_PORT`).
-`packaging.sh` needs docker and helm for its container sections
-(`PKG_SECTIONS` selects sections).
+Each suite starts its own servers and backends on 127.0.0.1 and prints one
+`PASS`/`FAIL`/`SKIP` line per check and a `passed, failed, skipped` summary;
+it exits non-zero if a check failed. The port range of each suite is in its
+header; `E2E_PORT` and `E2E_BACKEND_PORT` move it (the defaults lie between
+25000 and 28500, below the kernel's ephemeral port range, and do not overlap).
+Other variables:
+
+| Variable | Effect |
+|----------|--------|
+| `E2E_REQUIRE_PQ=1` | A missing PQ-capable `openssl` CLI fails the checks that need it instead of skipping them (`tls.sh`, `mgmt-api.sh`, `packaging.sh`) |
+| `E2E_REQUIRE_BROWSER=1` | `frontend.sh` fails when no headless Chrome/Chromium starts instead of skipping its browser checks |
+| `CHROME=/path/to/chrome` | The browser `frontend.sh` uses (default: `google-chrome-stable`, `chromium`, ... on PATH) |
+| `OPENSSL_MODULES=$PWD/vendor/oqs-provider/build/lib` | On OpenSSL < 3.5: lets the `openssl` CLI of the suites negotiate the PQ groups through oqs-provider |
+| `PKG_SECTIONS="..."` | `packaging.sh` sections to run (`modes gencerts pq install-cmake systemd scripts helm docker compose helm-pod install`); a selected section whose tools are missing fails. `docker`, `compose` and `helm-pod` need docker, `helm` needs helm (or docker for `alpine/helm`), `install` needs docker and the network |
+
+`mgmt-api.sh` runs its "no configuration file" checks in an unprivileged
+network namespace (`unshare -rn`) and skips them where that is not available.
+Run the suites as a normal user: as root, the "unwritable configuration"
+checks of `mgmt-api.sh` are skipped.
 
 ### Load Testing
 
@@ -278,12 +311,15 @@ The load test runs 5 phases: Recon → Burst → Sustained → Ramp-Up → Mesh.
 ### CI
 
 Every PR triggers GitHub Actions CI:
-1. Build against the pinned liboqs on OpenSSL 3.0 + oqs-provider (Debug with ASan/UBSan, Release with `-Werror`) and OpenSSL 3.5 (Debian 13, Debug)
-2. Run the unit tests (`ctest`), `tests/e2e/e2e.sh` and `tests/e2e/packaging.sh` with `E2E_REQUIRE_PQ=1` (a missing PQ handshake fails the job), and a benchmark smoke test
+1. Build against the pinned liboqs on OpenSSL 3.0 + oqs-provider (Debug with ASan/UBSan, Release with `-Werror`) and OpenSSL 3.5 (Debian 13, Debug); check that the committed `static_assets.c` is current (`embed_assets.sh --check`)
+2. Run the unit tests (`ctest`), every `tests/e2e/*.sh` suite with `E2E_REQUIRE_PQ=1` and `E2E_REQUIRE_BROWSER=1` (a missing PQ handshake or headless browser fails the job), and a benchmark smoke test
 3. cppcheck and CodeQL
-4. Build the Docker image (its build runs the unit tests and `e2e.sh`) and test it, `docker-compose.yml` and the Helm chart
+4. Build the Docker image (its build runs the unit tests and `e2e.sh`) and test it, `docker-compose.yml` and the Helm chart (`PKG_SECTIONS="helm docker compose helm-pod" tests/e2e/packaging.sh`)
+5. On release tags and manual runs (`workflow_dispatch`): `scripts/install.sh` in Debian 13 and Ubuntu 24.04 containers (`PKG_SECTIONS=install tests/e2e/packaging.sh`)
 
-The other end-to-end suites are not run by CI yet; run the ones your change touches.
+There is no ThreadSanitizer job; for changes to locking, build with
+`-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_FLAGS=-fsanitize=thread` (not
+Debug, which adds ASan) and run the affected suites yourself.
 
 ## What to Contribute
 

@@ -4,7 +4,7 @@
 > **Methodology:** SAST (cppcheck 2.17.1) + pattern grep scans + manual code review + dependency CVE scan  
 > **Assessor:** Automated expert review via C/C++ vulnerability auditing framework  
 > **Scope:** 51 source files (43 src/, 8 tests/), 3 dependency trees  
-> **Updated:** Post-remediation from prior VULNERABILITY-REPORT.md (all 16 prior findings fixed); remediation status refreshed in December 2026 after the audit of the 2.3.0 pull request (see the second section)
+> **Updated:** Post-remediation from prior VULNERABILITY-REPORT.md (all 16 prior findings fixed); remediation status refreshed in December 2026 after the audit of the 2.3.0 pull request and the independent review of its fixes (see the next sections)
 
 ---
 
@@ -15,17 +15,17 @@
 
 | ID | Status | Resolution | Test |
 |----|--------|------------|------|
-| C-1 | Fixed (2.2.1, 2.3.0) | Login rate limiting. The 2.2.1 limiter (and the first 2.3.0 version) failed open past 64 rotating addresses and its 900 s escalation never triggered; it now tracks 256 addresses, shares one bucket when the table is full (fails closed) and locks out for 300 s, then 900 s | `tests/test_mgmt_auth.c` test_login_limiter_escalates, test_login_limiter_rotation; `tests/e2e/mgmt-server.sh` "repeated failures from one address are throttled" |
+| C-1 | Fixed (2.2.1, 2.3.0) | Login rate limiting. The 2.2.1 limiter (and the first 2.3.0 version) failed open past 64 rotating addresses and its 900 s escalation never triggered; the next version failed closed for everyone once its table was full (MS-2 below). It now tracks 256 sources (an IPv4 address or an IPv6 /64); a source with no recorded failures is never refused, and a full table replaces the least recently failed source (unblocked ones first), so a few hundred failing addresses cannot lock the admin out; lockouts are 300 s, then 900 s | `tests/test_mgmt_auth.c` test_login_limiter_escalates, test_login_limiter_rotation, test_login_limiter_full_table, test_login_limiter_ipv6_prefix; `tests/e2e/mgmt-server.sh` "repeated failures from one address are throttled (401 401 401 401 429 429 )", "failed logins from 300 addresses (401=300) do not lock out the admin at a new address" |
 | C-2 | Fixed (2.3.0) | Dead `oqs_tls_integration` removed; PQ policy implemented in `src/core/tls_policy.c` and used for startup and reload | `tests/test_tls_policy.c`; `tests/e2e/e2e.sh`, `tests/e2e/tls.sh` |
 | H-1 | Operational | Build on a distribution OpenSSL that receives security updates; the Docker image uses Debian 13 (OpenSSL 3.5). The version-number check was removed because distributions backport fixes | — |
 | H-2 | Fixed (2.3.0) | liboqs 0.15.0 (the release oqs-provider 0.11.0 is certified against) built with only ML-KEM/ML-DSA (`LIBOQS_ALGS` in `scripts/deps.env`), so the HQC and XMSS code named in the three advisories below is not compiled; pinned by commit. The server never registers HQC; `bench_runner` registers it only when the linked liboqs has it — do not use the HQC-enabled liboqs 0.11 (CVE-2024-54137, CVE-2025-52473) | `tests/test_crypto_registry.c` registry_register_builtins (no HQC in the server's set) |
-| H-3 | Fixed (2.3.0) | `--require-pq` / `[tls] require_pq`: PQ-only groups, TLS 1.3, per-connection check, refusals counted; the default config negotiates PQ again, also for clients that send a classical key share first | `tests/e2e/e2e.sh`; `tests/e2e/tls.sh` "classical clients refused under require_pq counted in pqtls_pq_rejected_total", "PQ-capable client sending an X25519 key share ends on PQ"; `tests/e2e/packaging.sh` (`E2E_REQUIRE_PQ=1`) |
-| H-4 | Fixed (2.2.1, changed in 2.3.0) | No passphrase compiled in; dashboard-generated keys are written unencrypted with mode 0600 in a 0700 store (the server loads keys without a passphrase); `PQ_KEY_PASSPHRASE` is no longer used; uploads with an encrypted key are refused | `tests/e2e/mgmt-api.sh` "generated key is unencrypted and mode 0600"; `tests/test_cert_manager.c` test_generate |
-| H-5 | Fixed (2.2.1, 2.3.0) | `strtol` everywhere; strict config parsing with `file:line` errors for invalid values, unknown sections, unknown keys and `[acl]` entries; overlong CLI values rejected | `tests/test_server_config.c` test_ini_and_validate, test_cli_config_file_and_lists; `tests/e2e/tls.sh` "[TLS] (wrong case) refused", "mistyped key require-pq refused" |
+| H-3 | Fixed (2.3.0) | `--require-pq` / `[tls] require_pq`: PQ-only groups, TLS 1.3, per-connection check, refusals counted; the default config negotiates PQ again, also for clients that send a classical key share first | `tests/e2e/e2e.sh`; `tests/e2e/tls.sh` "classical clients refused under require_pq counted in pqtls_pq_rejected_total (2)", "PQ-capable client sending an X25519 key share ends on PQ (X25519MLKEM768)"; `tests/e2e/packaging.sh` (`E2E_REQUIRE_PQ=1`) |
+| H-4 | Fixed (2.2.1, changed in 2.3.0) | No passphrase compiled in; dashboard-generated keys are written unencrypted with mode 0600 in a 0700 store (the server loads keys without a passphrase); `PQ_KEY_PASSPHRASE` is no longer used; uploads with an encrypted key are refused | `tests/e2e/mgmt-api.sh` "generate without PQ_KEY_PASSPHRASE succeeds", "generated key is unencrypted and mode 0600", "upload of an encrypted key -> 400 saying so"; `tests/test_cert_manager.c` test_generate |
+| H-5 | Fixed (2.2.1, 2.3.0) | `strtol` everywhere; strict config parsing with `file:line` errors for invalid values, unknown sections, unknown keys and `[acl]` entries; overlong CLI values rejected | `tests/test_server_config.c` test_ini_and_validate, test_cli_config_file_and_lists; `tests/e2e/tls.sh` "[TLS] (wrong case) refused with file:line", "mistyped key require-pq refused with file:line", "key before the first [section] refused with file:line" |
 | H-6 | Fixed (2.3.0) | TOTP replay protection. 2.2.1 forgot codes after 60 s while they stay valid 90 s; now the last accepted time step is kept (RFC 6238 5.2) | `tests/test_mgmt_auth.c` test_totp_replay_whole_window; `tests/e2e/mgmt-server.sh` "the same code cannot be used twice" |
 | H-7 | Fixed (2.3.0) | Table-based hex encoding | — |
 | H-8 | Fixed (2.2.1) | TOTP secret cleansed | — |
-| M-1 | Removed (2.3.0) | No session cookie at all; the API takes only Bearer tokens and refuses cross-origin writes. The dashboard speaks plain HTTP and binds 127.0.0.1 by default | `tests/e2e/mgmt-server.sh` CSRF checks ("a session cookie does not authenticate", "Bearer request from another origin is refused (403)") |
+| M-1 | Removed (2.3.0) | No session cookie at all; the API takes only Bearer tokens, which another origin cannot send; login and setup (the only state-changing requests without a token) refuse a browser Origin that matches neither Host, X-Forwarded-Host nor an `[mgmt] origin` entry. The dashboard speaks plain HTTP and binds 127.0.0.1 by default | `tests/e2e/mgmt-server.sh` CSRF checks ("a session cookie does not authenticate", "login from another origin is refused (403), naming Origin, Host and the fix", "a Bearer request is not refused for its Origin (no foreign page can send the header)") |
 | M-2 – M-5 | Fixed (2.2.1, 2.3.0) | `open(O_CREAT, 0600)` + `fdopen`, checked writes; since 2.3.0 store files are created `O_EXCL\|O_NOFOLLOW` under a temporary name and renamed | `tests/test_cert_manager.c` test_upload_and_store |
 | M-6 | Fixed (2.3.0) | Request buffer NUL-terminated after every `recv()`. The 5 s per-call timeouts added first did not stop one slow client from blocking the server; it is now a `poll()` loop with a 10 s deadline per request. The JSON tokenizer no longer reads past a trailing backslash | `tests/e2e/mgmt-server.sh` availability checks; `tests/test_mgmt_auth.c` test_json_lone_backslash |
 | M-7 | Fixed (2.3.0) | Benchmark allocations checked | — |
@@ -51,8 +51,8 @@ fixed.
 
 - **Critical** — PQ key exchange never negotiated with the default configuration (registry group list rejected by OpenSSL → classical fallback). Tests: `tests/e2e/e2e.sh`, `tests/e2e/tls.sh`, `tests/e2e/packaging.sh` with `E2E_REQUIRE_PQ=1`.
 - **Critical** — Unauthenticated first-run setup on a dashboard bound to all interfaces (admin account takeover); now requires a one-time token from the server log, and the port binds 127.0.0.1 by default. Tests: `tests/e2e/mgmt-server.sh` setup-token checks, `tests/e2e/frontend.sh` wizard checks.
-- **Critical** — No handshake/IO timeouts and concurrency capped at the CPU count: a handful of idle connections stalled the proxy. The September fix still allowed slowloris through a ClientHello trickled one byte at a time (`handshake_timeout` bounded each read only), TLS records trickled after the handshake and empty lines before a request head; since December `handshake_timeout` is an absolute deadline for the whole TLS handshake and the relay checks the head and idle timers on every pass. Tests: `tests/e2e/tls.sh` "handshake deadline", `tests/e2e/proxy.sh` "TLS record trickled byte by byte", "empty lines trickled".
-- **High** — `X-Forwarded-For` / `X-PQ-*` spoofing and request-smuggling gaps in header injection; `tls://` backends silently plaintext; `--require-pq` not enforced per connection; hot reload dropped the PQ policy. The September rewriter still had bypasses (non-HTTP / h2c passthrough, CL.0/TE.0 through `_` header names, pipelined CONNECT, `_` headers behind trusted load balancers), fixed in December. Tests: `tests/test_http_rewriter.c`, `tests/e2e/proxy.sh`, `tests/e2e/e2e.sh`.
+- **Critical** — No handshake/IO timeouts and concurrency capped at the CPU count: a handful of idle connections stalled the proxy. The September fix still allowed slowloris through a ClientHello trickled one byte at a time (`handshake_timeout` bounded each read only), TLS records trickled after the handshake and empty lines before a request head; since December `handshake_timeout` is an absolute deadline for the whole TLS handshake and the relay checks the head and idle timers on every pass. Since the second round a request body trickled after its head is also bounded: after `handshake_timeout` it must average 500 bytes/s. A slow but steady reader is no longer cut by the idle timeout (a write stall counts as idle only if the peer takes no queued byte for the whole timeout). Tests: `tests/e2e/tls.sh` section "handshake deadline", `tests/e2e/proxy.sh` "TLS record trickled byte by byte: closed by the idle timeout (closed=4.0 first=)", "empty lines trickled: cut by the head timeout with 408 (closed=2.5 first=HTTP/1.1 408 Request Timeout)", "request body trickled (1 byte per 0.5 s): 408 once it falls below 500 bytes/s (closed=2.5 first=HTTP/1.1 408 Request Timeout)", "http: client reading 40 KB/s for 4x the idle timeout gets the whole body (got=16777216)".
+- **High** — `X-Forwarded-For` / `X-PQ-*` spoofing and request-smuggling gaps in header injection; `tls://` backends silently plaintext; `--require-pq` not enforced per connection; hot reload dropped the PQ policy. The September rewriter still had bypasses (non-HTTP / h2c passthrough, CL.0/TE.0 through `_` header names, pipelined CONNECT (since the second round CONNECT is answered `405` by the proxy and never forwarded: a backend that answers 200 to CONNECT and keeps parsing HTTP, such as a Go catch-all handler, used to get every later byte unrewritten), `_` headers behind trusted load balancers (any separator, e.g. `X.Forwarded.For`, since the second round)), fixed in December. Tests: `tests/test_http_rewriter.c`, `tests/e2e/proxy.sh`, `tests/e2e/e2e.sh`.
 - **High** — HPACK out-of-bounds read and decoder desync; heap overflow in the HQC provider; hybrid HPKE ignored the ML-KEM secret. (HPACK and the HQC provider are library code the server does not use.) Tests: `tests/test_hpack.c`, `tests/test_crypto_hpke.c`, `tests/test_crypto_xcheck.c`.
 - **Medium** — ACL runtime updates destroyed a mutex in use and opened allow-all windows; management server blockable by one stalled client or an open log viewer; unbounded unauthenticated stream threads; config writer line injection and loss of `require_pq`; wildcard CORS on the admin API; response truncation and use-after-free on shutdown. The September fix for the management server (per-recv timeouts) did not hold; the final fix is the `poll()` loop with a per-request deadline plus reserved stream slots. Tests: `tests/test_acl.c`, `tests/e2e/mgmt-server.sh`, `tests/test_config_writer.c`.
 
@@ -100,6 +100,10 @@ does.
 | Documented only, code unchanged (CONN-10) | 1 | 0 | 0 | 1 | 0 |
 | Not fixed by design (AGI-01) / not a project bug (CONN-12) | 2 | 1 | 0 | 0 | 1 |
 
+This table is the outcome of the first fix round. In the second round (see
+[Independent review of the fixes](#independent-review-of-the-fixes-december-2026))
+FE-07, PKG-08 and CONN-10 were fixed as well.
+
 The high findings that were fixed include: slowloris on the TLS handshake and
 the relay (TLS-01, CONN-02); request smuggling and header-trust bypasses in
 http mode (HTTP-01, HTTP-02, CONN-01); in-flight requests dropped by the drain
@@ -120,13 +124,14 @@ it.
 
 Partly fixed or not fixed:
 
-- **FE-07 / PKG-08 (medium)** — In Docker and Kubernetes the configuration is
-  read-only (image file / ConfigMap), so an admin account created in the setup
-  wizard and settings saved in the dashboard do not survive a restart, and
-  differ per replica. The server now reports the failed save (setup fails with
-  an error, saves answer `500`), but there is no provisioning path (admin hash
-  from a Secret, or a writable state directory), and the dashboard does not
-  warn before a save that `config_writable` is false.
+- **FE-07 / PKG-08 (medium)** — fixed in the second round: the image
+  entrypoint, `docker-compose.yml` (volume `state`) and the Helm chart (init
+  container plus emptyDir or `persistence.existingClaim`) run the server with
+  a writable copy of the config at `/var/lib/pq-tls-server`, so first-run
+  setup and dashboard settings are saved, and the dashboard warns on every
+  page when `config_writable` is false. What remains: with the chart's default
+  emptyDir they last as long as the pod, they still differ per replica, and
+  there is no provisioning path for an admin hash from a Secret.
 - **MGMT-13 (medium)** — TOTP has no enrollment endpoint or screen; the admin
   must put a base32 `totp_secret` into the config file by hand.
 - **PKG-10 (medium)** — The Docker image is not published; the Helm default
@@ -138,30 +143,33 @@ Partly fixed or not fixed:
   the TLS path uses OpenSSL's ML-KEM.
 - **PKG-23 (info)** — The June report counted four liboqs advisories but named
   three; the fourth could not be identified, so H-2 below lists the three.
-- **CONN-10 (low)** — `src/core/master_worker.c`, `graceful_drain.c`,
-  `epoll_reactor.c` and `src/http/` (`conn_pool`, `h2_frame`, `hpack`,
-  `http_parser`) have no caller in the server but are compiled into it and
-  unit-tested; earlier changelog entries for them changed nothing users run.
-  Remove them or wire them in.
+- **CONN-10 (low)** — fixed in the second round: `src/core/master_worker.c`,
+  `graceful_drain.c`, `epoll_reactor.c` and `src/http/` (`conn_pool`,
+  `h2_frame`, `hpack`, `http_parser`) are no longer compiled into the server,
+  only into the unit tests; earlier changelog entries for them changed
+  nothing users run.
 
 Known limitations reported by the fixers (not filed as findings, or residual):
 
-- The `/` preference-tuple group code and the proxy fixes were tested only
-  with OpenSSL 3.6. An OpenSSL 3.0 + oqs-provider leg was emulated for
-  `e2e.sh` and `packaging.sh`, not for `tls.sh` or `proxy.sh`; CI runs only
-  `e2e.sh` and `packaging.sh` of the nine end-to-end suites.
+- The `/` preference-tuple group code needs OpenSSL 3.5+. Since the second
+  round CI runs all nine end-to-end suites on OpenSSL 3.0 + oqs-provider and
+  OpenSSL 3.5; that workflow was emulated in containers, not run on GitHub.
 - The reload race (TLS-10) has no deterministic test; it is covered by code
   review and an ASan stress run.
 - TLS session ticket keys rotate only at a reload more than 12 hours after
-  they were made (or when `client_auth` / the CA file changes); without
-  reloads they are never rotated. TLS 1.2 session-ID cache entries are lost on
-  a reload.
+  they were made (or when `client_auth`, the CA file path or the CA file
+  contents change); without reloads they are never rotated. TLS 1.2
+  session-ID cache entries are lost on a reload.
 - `SIGHUP` applies only the `[tls]` section; other sections need a restart.
   Booleans set in the config file cannot be switched off on the command line.
-  A `key = value` line before the first `[section]` is silently ignored.
 - A TLS record that never completes before any request byte is bounded by the
   idle timeout (`[upstream] timeout`), not by `handshake_timeout`. A client that
-  stalls mid-upload until the idle timeout gets `504`. `502` is sent only for
+  stalls mid-upload gets `408` once its body averages less than 500 bytes/s
+  after `handshake_timeout`, or `504` at the idle timeout if that comes first;
+  the 500 bytes/s minimum is fixed, so streaming uploads slower than that on
+  average are cut. A rejected request part of which already reached the
+  backend (a bad chunk after earlier chunks were forwarded) gets no answer;
+  the connection is closed. `502` is sent only for
   the first request on a connection. The response tracker follows at most 256
   unanswered pipelined requests; beyond that drain falls back to closing when
   idle. Draining connections that keep sending requests stay open until
@@ -169,26 +177,275 @@ Known limitations reported by the fixers (not filed as findings, or residual):
 - Refused clients (rate limit, ACL, overload) get a plain TCP close: no TLS
   alert or HTTP 429. The IPv6 rate-limit prefix is fixed at /64 and covered by
   unit tests only.
-- The login limiter keys on the TCP peer address: behind a reverse proxy or
-  ingress all users share that address, so one client can lock everyone out.
-  The Origin check compares Origin with Host, so a reverse proxy that rewrites
-  Host makes every dashboard write fail with `403`.
+- The login limiter keys on the TCP peer address (IPv6: its /64): behind a
+  reverse proxy or ingress all users share that address, so one client can
+  lock everyone out. Behind a reverse proxy that rewrites Host and sends no
+  X-Forwarded-Host (nginx `proxy_pass` and Apache defaults), login needs
+  `[mgmt] origin = https://<public name>`. Logins and API requests without a
+  valid session are answered only for a Host that is an IP address,
+  `localhost` or the host of an `[mgmt] origin` entry (`421` otherwise,
+  against DNS rebinding).
 - A client that does not read a large API response can hold one of the 4 API
   workers for up to 5 s per send.
-- The dashboard CSP still allows `'unsafe-inline'` scripts (inline event
-  handlers); the session token is kept in `localStorage`.
+- The dashboard CSP allows inline style attributes (`style-src
+  'unsafe-inline'`); scripts load only from the origin and inline script is
+  refused (`script-src 'self'`). The session token is kept in
+  `sessionStorage` (it ends with the tab).
 - A setting that applies live and cannot be saved stays active until the next
   restart (reported as `500` with `saved:false, applied:true`).
 - The negotiation audit log is in memory only (1024 entries).
-- Plugins loaded by `bench_runner -p` are trust-checked but not isolated: their
+- Plugins loaded by `bench_runner -p` are trust-checked (only files named
+  with `-p`; every path entry including symbolic links must be owned by root
+  or the user and not writable by others) but not isolated: their
   ELF constructors run inside `dlopen()` before the ABI check, and they bind to
   the host's liboqs and OpenSSL.
 - Kubernetes certificate rotation needs `kubectl rollout restart` (the server
   re-reads certificates only on `SIGHUP`). The real systemd service and the
   netem phase of `benchmark-suite.sh` were not run (both need root); the unit
   passes `systemd-analyze verify` and was emulated in containers.
-- ThreadSanitizer reports one race inside uninstrumented libcrypto (CONN-12);
-  no races were found in project code.
+- In the first round ThreadSanitizer reported one race, inside uninstrumented
+  libcrypto (CONN-12), and none in project code; the review below then found
+  races in project code (MS-1 / CM-1, CM-8, CM-9), fixed in the second round.
+
+---
+
+## Independent review of the fixes (December 2026)
+
+After the first round was merged, eight reviewers who had not written the
+fixes checked the merged tree, one area each: TLS core, proxy, management
+server, management API, frontend, crypto and benchmarks, packaging, and
+concurrency across the merge. They ran the merged Release and ASan/UBSan
+binaries, mutation runs against the new tests, ThreadSanitizer, the CI legs in
+containers (Ubuntu 24.04 with OpenSSL 3.0 + oqs-provider, Debian 13 with
+OpenSSL 3.5), headless Chrome, and real backends (Go `net/http`, Python
+`http.server`).
+
+**Findings: 93** — 5 high, 22 medium, 53 low, 13 informational. The fixers
+marked 14 of them as the same problem as another finding reported from a
+different area (for example MS-1, MA-01 and CM-1; the Makefile as TLS-R5,
+CB-08, PKG-R6 and CM-3), which leaves 79 distinct problems. By kind: 20 new
+bugs in the fixes, 17 incomplete fixes, 16 tests that could not fail, 14
+regressions, 13 pre-existing bugs, 10 errors from merging the branches, 3
+OpenSSL 3.0 compatibility problems.
+
+| Area | High | Medium | Low | Info |
+|------|------|--------|-----|------|
+| TLS core (TLS-R*) | 1 | 2 | 8 | 2 |
+| Proxy (PRX-R*) | 0 | 2 | 7 | 1 |
+| Management server (MS-*) | 1 | 4 | 4 | 0 |
+| Management API (MA-*) | 1 | 6 | 7 | 1 |
+| Frontend (FE-R*) | 0 | 3 | 5 | 1 |
+| Crypto and benchmarks (CB-*) | 0 | 1 | 9 | 1 |
+| Packaging and CI (PKG-R*) | 1 | 3 | 8 | 3 |
+| Concurrency and merge (CM-*) | 1 | 1 | 5 | 4 |
+
+**Outcome:** 90 fixed in a second round (one branch per area; a behaviour fix
+comes with a check that fails on the old code; the branches were merged and
+every suite was run again), 1 not fixed by decision (TLS-R6), 1 not
+reproduced (TLS-D1), 1 documentation only (MA-14, done with this update). The
+first-round open items FE-07, PKG-08 and CONN-10 were fixed in the same round.
+
+The high findings: the management API ran on 4 worker threads with state
+written for one (MS-1, MA-01, CM-1: concurrent saves failed, landed on disk
+after a "not saved" answer, or installed an ACL nobody sent); TLS session
+tickets survived a change of the trusted client-CA file (TLS-R1); and the
+OpenSSL 3.0 `-Werror` CI leg did not compile, so the container job never ran
+(PKG-R1).
+
+### High and medium findings and their tests
+
+Check names are quoted as the suites print them (`tests/e2e/*.sh`); unit
+tests are named by file and function.
+
+| ID | Problem | Test |
+|----|---------|------|
+| TLS-R1 (high) | Session tickets survived a change of the client-CA file; a client whose CA was removed still resumed | `tls.sh` "CA file contents replaced + SIGHUP: alice's session is not resumed, nor her new handshake", "client_auth turned on + SIGHUP: a session from before is not resumed" |
+| MS-1, MA-01, CM-1 (high), MA-02 (medium) | Concurrent API changes on 4 workers: shared temp file names, undo snapshot and ACL buffer | `mgmt-api.sh` "every concurrent change answered 200 (60)", "running configuration holds each thread's last change", "file holds each thread's last change, the ACL exactly one request's list", "no temporary file left next to the configuration", "concurrent unsaved changes: restart-only undone, live one kept (20 rounds)"; `tests/test_config_writer.c` test_concurrent_saves; `tests/test_cert_manager.c` test_concurrent_writes |
+| PKG-R1 (high) | OpenSSL 3.0 `-Werror` CI leg did not compile (`g_aeads` unused) | Build only: the fixer built the tree with `-Werror` in an ubuntu:24.04 container (OpenSSL 3.0.13, GCC 13); not part of the suites |
+| TLS-R2 | A value set back after a `SIGHUP` was answered `saved:true` but not saved | `mgmt-api.sh` "setting the startup value (2000) again is saved to the file", "... so the next reload keeps it" |
+| TLS-R3 | `SIGHUP` with any error in the config file skipped the certificate renewal | `tls.sh` "a renewed certificate is loaded on SIGHUP although the file cannot be used" |
+| PRX-R1 | Slow but steady readers and backends were cut mid-transfer (tcp mode: silently) | `proxy.sh` "http: client reading 40 KB/s for 4x the idle timeout gets the whole body (got=16777216)", "tcp: client reading 40 KB/s for 4x the idle timeout gets the whole stream (got=16777216)" |
+| PRX-R2 | CONNECT answered 2xx opened an unrewritten tunnel | `proxy.sh` "CONNECT: 405 with Allow from the proxy, nothing reaches the backend", "CONNECT pipelined behind a GET: 200, then 405; only the GET reaches the backend"; `tests/test_http_rewriter.c` test_connect_refused |
+| MS-2 | Login limiter locked the admin out once about 260 addresses had failed | `tests/test_mgmt_auth.c` test_login_limiter_full_table, test_login_limiter_ipv6_prefix; `mgmt-server.sh` "failed logins from 300 addresses (401=300) do not lock out the admin at a new address" |
+| MS-3, FE-R1 | Closed log streams kept their slots on a quiet server | `mgmt-server.sh` "10 log streams opened and closed on a quiet server: each served (200,200,200,200,200,200,200,200,200,200)", "...and the reserved slots are all back" |
+| MS-4, FE-R5 | The Origin check refused every login behind a reverse proxy that rewrites Host | `mgmt-server.sh` "behind a proxy that rewrites Host: an X-Forwarded-Host that matches Origin is accepted", "...and so is an [mgmt] origin entry (nginx default: no X-Forwarded-Host)" |
+| MS-5 | `mgmt-server.sh` passed on a server that leaked descriptors and stream slots | `mgmt-server.sh` "refused GET /api/logs/stream (no token, a bad token) leaks no descriptors (6 -> 6)" and the stream checks above |
+| MA-03 | The config writer's read-back comparison was untested | `tests/test_config_writer.c` test_refuses_unloadable_or_unsafe; `mgmt-api.sh` "cert path with ' #' (an inline comment in the file) -> 400 saying why" |
+| MA-04, CM-2 | With `-b`, a backend list saved from the dashboard was reported saved but lost | `mgmt-api.sh` "with -b: backend list applied, answered saved:false with a warning naming --backend", "... the file keeps its own backend; the timeout of the same request was saved" |
+| MA-05 | README Quick Start (no `--config`): setup failed with `500` | `mgmt-api.sh` "setup without a configuration file -> 200, saved:false, warning names --config" |
+| MA-06 | A private key inside `cert_pem` was stored 0644 and copied into the live certificate | `tests/test_cert_manager.c` test_check_pem; `mgmt-api.sh` "certificate PEM with a private key inside -> 400, nothing stored" |
+| MA-07 | Apply and rollback replaced symlinked cert/key (certbot `live/`) with regular files | `tests/test_cert_manager.c` test_apply_keeps_symlinks; `mgmt-api.sh` "the symlinked cert and key are still symlinks (certbot live/ layout)", "... restored through the symlinks, which stay symlinks" |
+| FE-R2 (with PKG-R13) | CI and the Dockerfile regenerated `static_assets.c`, so the stale-asset check could not fail | CI step `bash tools/embed_assets.sh --check` (not run here); `frontend.sh` "src/mgmt/static_assets.c is in sync with src/mgmt/static" checks the tree |
+| FE-R3, PKG-R3 | CI ran only `e2e.sh` and `packaging.sh`; `frontend.sh` passed without a browser | `.github/workflows/ci.yml` runs every suite with `E2E_REQUIRE_PQ=1` and `E2E_REQUIRE_BROWSER=1`; emulated in containers, not run on GitHub |
+| CB-01 | The Ed25519 registry provider signed with an unchecked public half (key recovery) | `tests/test_crypto_providers.c` test_sig_providers ("signature providers (Ed25519 sign with sig_len=0 input, mismatched public half refused)") |
+| PKG-R2 | No shipped container deployment could save the dashboard setup | `packaging.sh` "writable config: an init container copies it to an emptyDir, the server runs --config there", "persistence.existingClaim: that PersistentVolumeClaim instead of the emptyDir"; the `docker`, `compose` and `helm-pod` sections ("dashboard first-run setup creates the admin account (HTTP $code)", "the admin account survives a container restart (login HTTP $code)", ...) need Docker and passed in the fixer's run (56 passed), not in the final run |
+| PKG-R4 | `tls.sh` and `mgmt-api.sh` skipped every PQ check on OpenSSL 3.0 | With `E2E_REQUIRE_PQ=1` the skips are failures; run on OpenSSL 3.0 + oqs-provider by the fixer in a container (`tls.sh` 45 passed, 2 skipped); the final run is on OpenSSL 3.6 |
+
+### Low and informational findings
+
+All fixed except TLS-R6, TLS-D1 and MA-14 (below). The test for each, as
+printed:
+
+- **TLS core:** TLS-R4 pid file in the foreground ("foreground with an
+  unwritable pid_file: starts, with a warning"); TLS-R7 ("key before the
+  first [section] refused with file:line"); TLS-R8 / CM-4 ("a changed [mgmt]
+  setting is reported as needing a restart", "a changed [server] daemonize is
+  reported as needing a restart"); TLS-R9 ("groups = DEFAULT + require_pq:
+  DEFAULT's PQ group offered, classical refused", "require_pq: PQ client
+  without a PQ group in common refused, not counted as non-PQ (0)"; unit
+  test_resolve_removals_and_default); TLS-R10 (unit test_absolute_paths);
+  TLS-W1 ("'require_pq = true' with an unusable key + SIGHUP: refused as a
+  whole, classical client still served"); TLS-P1 ("trickling tls:// backend:
+  502 at connect_timeout 1 s (HTTP 502 after 1011 ms)"); CM-8 (a
+  ThreadSanitizer stress run outside the suites); CM-11 (unit
+  test_cli_config_file_and_lists).
+- **Proxy:** PRX-R3 ("empty line after a POST body, backend slower than the
+  head timeout: answered (HTTP/1.1 200 OK)"); PRX-R4 ("drain timeout closes a
+  request still waiting for the backend: logged as such, no 502 claimed");
+  PRX-R5 ("backend hangs mid-response: no 504 inside the partial body
+  (HTTP/1.1 200)", "300 pipelined requests (over the 256 followed) + /hang:
+  all answered, no 504 guessed"; unit test_inflight_bound,
+  test_retract_rejected); PRX-R6 ("keep-alive across HEAD (no body) and
+  chunked responses: still tracked, pipelined /hang gets 504"); PRX-R7
+  ("X.Forwarded.For, X~Real~IP, X.PQ.KEM dropped (CGI gateways read them as
+  X_FORWARDED_FOR ...)"; unit test_strips_spoofed_headers); PRX-R8 ("request
+  body trickled (1 byte per 0.5 s): 408 once it falls below 500 bytes/s
+  (closed=2.5 first=HTTP/1.1 408 Request Timeout)"; unit test_body_received);
+  PRX-R9 ("bad request pipelined in one TLS record behind a valid one: 200,
+  then 400 (HTTP/1.1 200 OK HTTP/1.1 400 Bad Request)"); PRX-R10 (unit
+  test_tiny_chunk_responses; the CPU cost was measured by the fixer).
+- **Management server:** MS-6 ("a flood of idle connections from 20
+  addresses does not cut off a slow upload (401,401,401)"); MS-7 ("a leftover
+  localhost_only line is reported at startup with how to replace it"); MS-8
+  ("a foreign Host is refused (421) for status, stats, streams and login",
+  "an invalid token does not lift the Host check"); MS-9 ("a request with
+  bare LF line ends is answered at once (200 15 0.0)", "HEAD /health: 200 with
+  the length and no body"); CM-9 (the stream checks under ASan; no
+  ThreadSanitizer run).
+- **Management API:** MA-08 ("read-only file in a writable directory:
+  config_writable true", "writable file in a read-only directory:
+  config_writable false"); MA-09 ("upload named like another entry's key file
+  (up1-key) -> 400, that key unchanged"); MA-10 / CB-02 (`crypto-bench.sh`
+  "handshake with X25519MLKEM768 recorded (client, group, pq flag, cipher,
+  protocol, time, offered group names)"); MA-11 / CB-03 / CM-7
+  (`crypto-bench.sh` "--require-pq refusal recorded (accepted false, group
+  none, client offered x25519) (E9)"); MA-12 ("a backend the file cannot hold
+  as entered (too long to read back) -> 400, not applied", "generate over the
+  certificate in use -> 409, its files unchanged"); MA-13 ("a replaced line
+  keeps its inline comment", "log file with a trailing space -> 400"; unit
+  test_inline_comments_kept); MA-15 ("without a session: no configured group
+  list (no more than /metrics shows)"); CM-5 ("[tls] changes during SIGHUP
+  reloads: live = file = the change (1576 changes)"); CM-6 and CM-10 (unit
+  test_refuses_unloadable_or_unsafe).
+- **Frontend:** FE-R4 ("ui: a save that could not be written (500, saved:
+  false) is shown as an error", "ui: ACL: IPv6 entries accepted, invalid ones
+  refused"); FE-R6 ("ui: Generate offers the server's key types, ECDSA first",
+  "ui: Apply is disabled for a certificate without its private key"); FE-R7
+  ("every CSS variable the dashboard uses is defined"); FE-R8 ("CSP allows no
+  inline script (script-src 'self';)", "ui: the CSP blocks inline event
+  handlers", "ui: the session token is kept in sessionStorage, not
+  localStorage"); FE-R9 ("ui: no request for /favicon.ico (the page names an
+  inline icon)").
+- **Crypto and benchmarks:** CB-04 / CB-05 ("symbolic link in a
+  group-writable directory refused", "plugin below a group-writable ancestor
+  refused", "a directory is refused (only named plugin files load)"; registry
+  test plugin_loader); CB-06 ("warm-up discards a cold start (max 44.76 us;
+  without warm-up 30134.08 us)"); CB-07 (RESEARCH-FINDINGS.md rewritten);
+  CB-09 / PKG-R5 ("PQ groups available to TLS: ML-KEM-768 / X25519MLKEM768
+  timed through OpenSSL EVP, provider named"; on OpenSSL 3.0 only in the
+  fixer's container run); CB-10 (registry test negotiation_log_concurrent;
+  "combiners (KDF-Concat known answers + transcript binding, X-Wing-style, XOR
+  flagged)"); CB-11 ("failed provider self tests logged at ERROR"; registry
+  test registry_unavailable).
+- **Packaging:** TLS-R5 / CB-08 / PKG-R6 / CM-3 ("Makefile: make (server +
+  unit tests) and make bench link (rc=0)", "Makefile: make test and make
+  test-registry pass, the plugin loader tests run (rc=0)"); PKG-R7 (sample
+  config comment, and the `tls.sh` pid file check); PKG-R8 (`packaging.sh`
+  docker "HEALTHCHECK with the mounted sample config (no [health] port): $st",
+  not in the final run); PKG-R9 ("bundles only the liboqs files, not the
+  directory tree around them"); PKG-R10 ("numbers from a values file render
+  as integers (max_connections = 1000000, no 1e+06)"); PKG-R11
+  ("serviceAccount.create=false: no ServiceAccount rendered (the pod uses
+  default)"); PKG-R12 ("core.autocrlf=true checkout: scripts keep LF (no
+  CRLF)", "core.autocrlf=true checkout: static_assets.c matches
+  src/mgmt/static (--check)"); PKG-R13 (see FE-R2); PKG-R14 (chart version
+  0.3.0; "helm lint (with a backend): 0 failed"); PKG-R15 (`tls.sh` finds
+  daemon pids through `/proc` without `ss`; "pid file names the running
+  daemon").
+
+Not fixed:
+
+- **TLS-R6 (low), by decision:** the parser keeps its inline-comment rule (a
+  `#` after whitespace starts a comment, `;` there does not), so a value
+  cannot contain ` #`. Instead the management API refuses values the file
+  cannot hold (MA-13).
+- **TLS-D1 (info), not reproduced:** the project trees already listed no
+  `src/dashboard`.
+- **MA-14 (low), documentation only:** `PQ_KEY_PASSPHRASE` is not read; the
+  H-4 entry of the June report below now says so.
+
+### Still open after the second round
+
+From the fixers' notes; none of these is covered by a test that would fail:
+
+- There is no ThreadSanitizer job in CI. The management API's change lock
+  is guarded only by a TSan run: without the lock the Release suites still
+  pass (the visible symptoms had other causes, fixed separately). No TSan run
+  was made on the merged final tree; on the management API branch the race
+  scenarios gave 0 reports.
+- Logins (PBKDF2, 600000 iterations, about 0.3 s) run under the same lock as
+  configuration changes, so a login flood from many addresses against an
+  exposed management port can slow saves. The port binds 127.0.0.1 by
+  default.
+- The minimum request-body rate is a fixed 500 bytes/s (not configurable);
+  slower streaming uploads are cut.
+- The check that a slow reader is still reading uses `TIOCOUTQ` (Linux);
+  without it the old per-stall timeout applies.
+- A rejected request part of which already reached the backend gets no
+  answer. If the bytes held during an Upgrade exceed 32 KiB (`431`) and the
+  backend then answers `101`, the relay passes backend bytes until idle
+  without an answer. If response tracking is lost while a rejection is held
+  back, the rejection is never sent (logged as "not sent").
+- `--require-pq` counting recognises only post-quantum groups the server's
+  providers know by name; a client that offers only unknown PQ code points is
+  counted as non-PQ.
+- The daemon-mode default pid file stays `/run/pq-tls-server.pid`, outside the
+  systemd unit's `RuntimeDirectory` (the unit runs in the foreground and uses
+  none).
+- The login limiter has no per-account budget, log streams have no
+  per-session cap, and a save does not remove a leftover `localhost_only`
+  line (startup only warns about it).
+- Plugin ELF constructors run inside `dlopen()` before the ABI check. The
+  plugin owner-check unit test needs a process of another user; without one it
+  prints that the owner check is untested.
+- Not built or run: OpenSSL 3.2–3.4; the GitHub Actions workflow itself
+  (Google Chrome's sandbox on the real runner and the Debian leg's container
+  options are untested).
+- A container emulation of the CI legs on this tree (Ubuntu 24.04 with
+  OpenSSL 3.0.13 + oqs-provider, Debian 13 with OpenSSL 3.5.10) passed every
+  suite except three checks, so the workflow would not pass yet: `tls.sh` "a
+  renewed certificate is loaded on SIGHUP although the file cannot be used"
+  on OpenSSL 3.0 (the check's own client offers no post-quantum group there
+  and could not connect to the `require_pq` server it tests, so it read no
+  certificate); `packaging.sh` "Makefile: make test and make test-registry
+  pass, the plugin loader tests run (rc=0)" on every leg (a direct `make test
+  test-registry` in the Ubuntu container passed); and once `mgmt-server.sh`
+  "...while the throttled address stays throttled" (Debug, OpenSSL 3.0). The
+  causes were not settled when this was written.
+- Helm with `persistence.existingClaim`: the chart's configuration seeds the
+  volume only on the first start; later value changes need the file on the
+  volume deleted.
+
+Final test run of the merged tree (Release build, OpenSSL 3.6.3): both unit
+test programs pass (19 suites in `pq-tls-tests`, and `pq-tls-registry-tests`),
+and the nine end-to-end suites report 525 checks passed, 0 failed, 0 skipped
+(`crypto-bench.sh` 78, `e2e.sh` 32, `frontend.sh` 70, `mgmt-api.sh` 79,
+`mgmt-server.sh` 86, `packaging.sh` 48, `proxy.sh` 53, `security.sh` 16,
+`tls.sh` 63). The ASan/UBSan Debug build gave the same counts with no
+sanitizer report. The `docker`, `compose`, `helm-pod` and `install` sections
+of `packaging.sh` need Docker and were not part of that run; a separate run of
+them on the same tree passed every container check. [docs/PROMISES.md](docs/PROMISES.md)
+maps each documented promise to these checks.
 
 ---
 
@@ -277,9 +534,9 @@ Known limitations reported by the fixers (not filed as findings, or residual):
 |-------|--------|
 | **File** | `src/mgmt/cert_manager.c:38` (.h) |
 | **Value** | `"pq-tls-default-key-encryption"` — compiled into binary, identical across all deployments |
-| **Discovery** | Trivial: `strings pq-tls-server | grep pq-tls-default` |
+| **Discovery** | Trivial: `strings pq-tls-server \| grep pq-tls-default` |
 | **Impact** | Private keys encrypted with this passphrase are effectively cleartext for any attacker with binary access |
-| **Mitigation** | Require `PQ_KEY_PASSPHRASE` environment variable. Refuse to write keys if not set. *(Final fix in 2.3.0: hardcoded passphrase removed. Generated keys are stored unencrypted with mode 0600 (store directory 0700), like the server's own key, because the server cannot load encrypted keys; uploads with an encrypted key are refused with a clear error.)* |
+| **Mitigation** | Hardcoded passphrase removed. `PQ_KEY_PASSPHRASE` (required in 2.2.1) is not read since 2.3.0: generated keys are stored unencrypted with mode 0600 (store directory 0700), like the server's own key, because the server cannot load encrypted keys; uploads with an encrypted key are refused with a clear error. *(The June report recommended requiring `PQ_KEY_PASSPHRASE` and refusing to write keys without it; that was done in 2.2.1 and dropped in 2.3.0.)* |
 
 ### H-5: 24 `atoi()` Calls — No Error Detection
 

@@ -83,7 +83,11 @@ python3 -m http.server 8080 &
 ```
 
 Open **http://localhost:9090** for the management dashboard (it binds
-127.0.0.1; the setup token is in the server log). Test with:
+127.0.0.1; the setup token is in the server log). Without `--config` (and
+without a default configuration file) the admin account and dashboard changes
+are kept in memory only (`saved:false` with a warning); to keep them, create a
+config file (`touch pq-tls-server.conf`, or copy `etc/pq-tls-server.conf`) and
+add `--config pq-tls-server.conf`. Test with:
 
 ```bash
 curl --cacert certs/ca.crt https://localhost:8443/
@@ -161,7 +165,8 @@ needed. `-DCMAKE_BUILD_TYPE=Debug` enables ASan and UBSan.
 
 Run the tests with `ctest --test-dir build` and, for real handshakes,
 `tests/e2e/e2e.sh build/bin/pq-tls-server` (the other suites are listed in
-[README.md](README.md#tests)).
+[README.md](README.md#tests); [CONTRIBUTING.md](CONTRIBUTING.md#testing) shows
+how to run all of them).
 
 #### Runtime OQS configuration (OpenSSL 3.0–3.4 only)
 
@@ -251,8 +256,21 @@ required (without one the container exits with "at least one upstream backend
 is required"). It enables the dashboard/health port 9090 and binds it to
 0.0.0.0 inside the container; publish it to 127.0.0.1 unless you mean to
 expose the dashboard. On Linux, `host.docker.internal` needs `--add-host`. The
-`HEALTHCHECK` sends `GET /health` to port 9090. Exposed ports: **8443** (TLS
-proxy), **9090** (dashboard/metrics).
+`HEALTHCHECK` sends `GET /health` to the `[health] port` of the configuration
+the server runs with; without one it only tests that the TLS port accepts
+connections (and the server logs each probe as a failed handshake). Exposed
+ports: **8443** (TLS proxy), **9090** (dashboard/metrics).
+
+The entrypoint (`deploy/docker/entrypoint.sh`) runs the server with a writable
+copy of the config, `/var/lib/pq-tls-server/pq-tls-server.conf`, made on the
+first start, unless you pass `--config`. The copy lives in the volume
+`/var/lib/pq-tls-server`, where the dashboard saves the admin account and
+settings (and the certificates it generates, `[mgmt] cert_store`). Mount a
+named volume there (`-v pq-tls-state:/var/lib/pq-tls-server`) to keep them
+across new containers; without one, a restart of the same container keeps
+them, and a new container starts again from the image config. If the
+directory is not writable the entrypoint warns and runs with the read-only
+file, and dashboard changes cannot be saved.
 
 **Custom config file:**
 
@@ -266,11 +284,13 @@ docker run -d --user "$(id -u):$(id -g)" \
 
 A mounted config replaces the image config: it must contain a `backend` line
 (or pass `--backend`, which then replaces the file's backends), and for a
-published dashboard port it must set `[health] port = 9090` and
-`[mgmt] bind = 0.0.0.0`. The config is read-only in the container, so an admin
-account created in the setup wizard and settings saved in the dashboard last
-only until the container restarts; put `admin_user` / `admin_pass_hash` into
-the mounted config to keep an account.
+published dashboard port it must set `[health] port` (the HEALTHCHECK uses it)
+and `[mgmt] bind = 0.0.0.0`. On the first start of a container the entrypoint
+copies the mounted file to `/var/lib/pq-tls-server/pq-tls-server.conf` and runs
+the server with that copy, where the dashboard saves the admin account and
+settings. With a named volume on `/var/lib/pq-tls-server`, later edits of the
+mounted file apply only after you delete that copy. To run with your own
+writable file directly, pass `--config /path/to/file`.
 
 ---
 
@@ -290,11 +310,15 @@ docker compose logs -f pq-tls-server
 docker compose down
 ```
 
+The admin account and dashboard settings are kept in the named volume `state`
+(`/var/lib/pq-tls-server`); `docker compose down -v` deletes it.
+
 What the shipped file does:
 
 - runs the server as `${PQ_UID}:${PQ_GID}` (default 1000:1000), so it can read
   `./certs/server.key`;
-- uses the image config plus `--backend backend:80` (the nginx service);
+- uses (a writable copy of) the image config plus `--backend backend:80` (the
+  nginx service);
 - publishes TLS on `${PQ_TLS_BIND:-0.0.0.0}:${PQ_TLS_PORT:-8443}` and the
   dashboard only on `127.0.0.1:${PQ_MGMT_PORT:-9090}`;
 - does not publish the nginx backend: it is reachable only through the proxy.
@@ -423,11 +447,14 @@ pq-tls-server --config /etc/pq-tls-server/pq-tls-server.conf
 
 Without `--config`, `/etc/pq-tls-server/pq-tls-server.conf` (or else
 `/etc/pq-tls-server.conf`) is loaded if it exists. The parser is strict: an
-invalid value, an unknown section (names are lower-case) or an unknown key
-stops the server with a `file:line` message. Lines starting with `#` or `;`
-are comments, and a `#` after whitespace starts an inline comment. `SIGHUP`
-re-reads the `[tls]` section; changes in other sections need a restart (the
-log says which section changed).
+invalid value, an unknown section (names are lower-case), an unknown key or a
+key above the first `[section]` stops the server with a `file:line` message.
+Lines starting with `#` or `;` are comments, and a `#` after whitespace starts
+an inline comment (so a value cannot contain ` #`). `SIGHUP` re-reads the
+`[tls]` section; changes in other sections, `[mgmt]` and `[server] daemonize`
+included, need a restart (the log says which section changed). If the file
+cannot be used, its errors are logged and the certificate, key, CA and OCSP
+files are still re-read with the running settings.
 
 ### Every key
 
@@ -451,7 +478,8 @@ require_pq = false             # -Q; refuse classical-only clients (TLS 1.3 only
 min_version = 1.3              # 1.2 or 1.3
 session_cache_size = 20000     # -S; 0 = no session cache and no tickets
 handshake_timeout = 10000      # ms: deadline for the whole TLS handshake and
-                               # for each HTTP request head
+                               # for each HTTP request head; after it a request
+                               # body must average 500 bytes/s
 
 [upstream]
 backend = 127.0.0.1:8080       # (example) required, repeatable (max 16); -b
@@ -462,7 +490,9 @@ backend = 127.0.0.1:8080       # (example) required, repeatable (max 16); -b
 # tls_key  = /etc/pq-tls-server/certs/proxy-client.key   # --backend-key
 tls_verify = true              # --backend-no-verify turns it off (testing only)
 connect_timeout = 5000         # ms
-timeout = 30000                # ms idle timeout; also when a 504 is sent
+timeout = 30000                # ms idle timeout (no byte moved either way; a
+                               # slow but steady reader or backend is not idle);
+                               # also when a 504 is sent
 mode = http                    # -m; http (rewrite headers) or tcp (opaque relay)
 
 [server]
@@ -473,8 +503,9 @@ max_connections = 1024         # lowering it from the dashboard applies at once;
                                # raising it above the startup value needs a restart
 drain_timeout = 10000          # ms to let in-flight requests finish on SIGTERM
 daemonize = false              # -d; keep it off under systemd
-# pid_file = /run/pq-tls-server.pid   # -P; written whenever set
-                               # (default /run/pq-tls-server.pid with -d)
+# pid_file = /run/pq-tls-server/pq-tls-server.pid   # -P; written whenever set
+                               # (default /run/pq-tls-server.pid with -d); in the
+                               # foreground a failure only warns
 
 [logging]
 # file = /var/log/pq-tls-server/pq-tls-server.log   # -l (default: stderr)
@@ -498,18 +529,30 @@ enabled = true                 # false = the port serves only /health and /metri
 bind = 127.0.0.1               # --mgmt-bind; address of the [health] port
 # allow = 10.0.0.0/8           # repeatable (max 32); clients allowed on that port,
                                # every path; none = any client
-# localhost_only = true        # deprecated: true = bind 127.0.0.1, false = 0.0.0.0
+# origin = https://admin.example.com  # repeatable (max 8), scheme://host[:port];
+                               # further Origins accepted for browser login and
+                               # first-run setup besides the Host / X-Forwarded-Host
+                               # they were sent to (e.g. a reverse proxy that
+                               # rewrites Host); its host is also accepted as Host
+                               # for logins and anonymous API requests (otherwise
+                               # only IP addresses and localhost, else 421)
+# localhost_only = true        # deprecated: true = bind 127.0.0.1, false = 0.0.0.0;
+                               # a leftover line still decides the address and
+                               # startup warns
 # admin_user = admin           # written by first-run setup
 # admin_pass_hash = ...        # PBKDF2-SHA256 (600000 iterations), written by setup
 # totp_secret = ...            # base32; enables 2FA for the dashboard login
 cert_store = certs             # directory for certificates managed from the
-                               # dashboard; relative to the working directory
-                               # (/etc/pq-tls-server under the shipped unit),
-                               # created 0700 on first use
+                               # dashboard; relative to the start directory
+                               # (also in daemon mode; /etc/pq-tls-server under
+                               # the shipped unit), created 0700 on first use
 ```
 
 Applying a certificate from the dashboard needs write access to the directory
-of `[tls] cert`/`key` (it writes `<file>.bak` and temporary files there).
+of `[tls] cert`/`key` (it writes `<file>.bak` there, and temporary files next
+to the file it replaces). If cert/key are symlinks (certbot's `live/` layout),
+the link targets are replaced and the symlinks stay, so their directory needs
+write access too.
 
 ---
 
@@ -522,7 +565,7 @@ of `[tls] cert`/`key` (it writes `<file>.bak` and temporary files there).
 | `-k, --key FILE` | TLS private key (PEM format, unencrypted) | *required* |
 | `-a, --ca FILE` | CA for client certificates (enable with `[tls] client_auth = true`) | none |
 | `-O, --ocsp-response FILE` | DER OCSP response to staple | none |
-| `-b, --backend ADDR` | Upstream backend address (repeatable; the first replaces the file's list) | *required* |
+| `-b, --backend ADDR` | Upstream backend address (repeatable; the first replaces the file's list; a backend list changed in the dashboard is then live until the next restart and not saved) | *required* |
 | `--backend-ca FILE` | CA bundle for `tls://` backends | system store |
 | `--backend-cert FILE`, `--backend-key FILE` | Client certificate for `tls://` backends | none |
 | `--backend-no-verify` | Do not verify backend certificates (insecure) | off |
@@ -536,7 +579,7 @@ of `[tls] cert`/`key` (it writes `<file>.bak` and temporary files there).
 | `-j, --json-log` | Enable structured JSON logging | off |
 | `-v, --verbose` | Enable debug-level logging and print the configuration | off |
 | `-d, --daemon` | Run as background daemon. Exits 0 once the server listens, 1 if startup fails (errors are printed); relative paths are resolved against the start directory | off |
-| `-P, --pid-file FILE` | Write the process id to FILE (written whenever set; locked while running) | `/run/pq-tls-server.pid` with `-d`, else none |
+| `-P, --pid-file FILE` | Write the process id to FILE (written whenever set; locked while running). In the foreground a pid file that cannot be written or is held by another instance only warns; in daemon mode it stops startup | `/run/pq-tls-server.pid` with `-d`, else none |
 | `-H, --health-port N` | Dashboard + metrics + health port (0 = off) | off |
 | `--mgmt-bind ADDR` | Address of the dashboard/metrics port | `127.0.0.1` |
 | `-R, --rate-limit N` | Max new connections/sec per IPv4 address or IPv6 /64 | off |
@@ -625,8 +668,7 @@ services:
       - "8443:8443"
     volumes:
       - ./certs:/etc/pq-tls-server/certs:ro
-    command: ["--config", "/etc/pq-tls-server/pq-tls-server.conf",
-              "--backend", "app:3000"]
+    command: ["--backend", "app:3000"]
 
   app:
     image: your-app:latest
@@ -701,8 +743,13 @@ pq-tls-server --health-port 9090 ...
 The port speaks plain HTTP and binds 127.0.0.1 unless `[mgmt] bind` /
 `--mgmt-bind` says otherwise. If you expose it, restrict it with
 `[mgmt] allow` or a firewall, or put it behind an authenticating TLS reverse
-proxy that keeps the Host header. `[mgmt] enabled = false` leaves only
-`/health` and `/metrics` on the port.
+proxy. A dashboard reached by a host name (directly, or through a reverse
+proxy or ingress) needs `[mgmt] origin = https://that-name`: logins and API
+requests without a session are answered only for an IP address, `localhost`
+or an `[mgmt] origin` host (`421` otherwise), and behind a proxy that rewrites
+Host and sends no X-Forwarded-Host (nginx `proxy_pass` and Apache defaults)
+login needs that entry to pass the Origin check. `[mgmt] enabled = false`
+leaves only `/health` and `/metrics` on the port.
 
 ### First-Run Setup
 
@@ -713,8 +760,10 @@ also in the `-l` file, in JSON logs and in daemon mode, at any log level).
 The wizard only creates the admin account; TLS and upstream settings stay as
 configured and are changed on the TLS / SSL and Upstreams pages. Credentials
 are stored in the config file as a PBKDF2-SHA256 hash (600000 iterations); if
-the file cannot be written, setup fails with an error naming the file and no
-account is created.
+the file cannot be written, setup fails with an error naming the file and its
+directory, and no account is created. Without any configuration file, setup
+succeeds, but the account is kept in memory only and the answer carries a
+warning (the wizard shows it).
 
 **2FA:** with `[mgmt] totp_secret = <base32 secret>` set, the login form asks
 for the 6-digit authenticator code (RFC 6238, SHA-1, 30 s, ±1 step; each code
@@ -730,13 +779,19 @@ the config, and add it to an authenticator app.
 | **Upstreams** | Add/edit/remove backend servers (changes apply live), view health check status |
 | **Security** | Rate limiting and ACL management (IPv4 and IPv6) — changes apply instantly, no restart |
 | **Settings** | Listen address, worker threads, max connections, logging configuration |
-| **Certificates** | Upload PEM certificates, generate self-signed certs (ECDSA P-256 / RSA-2048 / ML-DSA-65), apply with validation, backup and automatic rollback |
+| **Certificates** | Upload PEM certificates, generate self-signed certs (the key types the server reports: ECDSA P-256 / RSA-2048 / ML-DSA-65), apply with validation, backup and automatic rollback; Apply is disabled for an entry without its private key |
 | **Logs** | Real-time log viewer with level filters and search (they apply to lines already shown) and log download |
 
-Settings are saved to the `--config` file (without one:
-`/etc/pq-tls-server/pq-tls-server.conf`). Only the settings changed in the
-dashboard are written; comments and command-line options are kept out of the
-file. A failed save is reported as an error.
+Settings are saved to the `--config` file (or the default file loaded at
+startup). Without a configuration file nothing is written: changes and the
+admin account last until the next restart, and the answer says so
+(`saved:false`, `warning`); a change that takes effect only after a restart is
+then refused with `409`. Only the settings changed in the dashboard are
+written; comments, including the inline comment of a changed line, are kept,
+and command-line options stay out of the file (with `--backend`, a backend
+list changed in the dashboard is live but not saved). A failed save is
+reported as an error, and when `config_writable` is false the dashboard warns
+on every page before any change. API changes are handled one at a time.
 
 ### Dashboard Layout (v2.1.0)
 
@@ -800,8 +855,12 @@ Authenticated management endpoints (`Authorization: Bearer <token>`):
 | `/api/algorithms/negotiations` | Recent TLS negotiations (`?limit=1..1024`) |
 
 Authenticated endpoints take only `Authorization: Bearer <token>` (no cookie);
-cross-origin writes get 403; unknown `/api/` paths get a JSON 404. See
-[README.md](README.md#management-dashboard) for the full route list.
+login and setup from a foreign browser Origin get 403 (see `[mgmt] origin`),
+requests without a session for an unknown Host name get 421 (the public
+endpoints above under `/api/` included; `/`, `/health` and `/metrics` do not
+depend on Host); unknown `/api/` paths get a JSON 404. See
+[README.md](README.md#management-dashboard) for the full route list and the
+answers of saves.
 
 ---
 
@@ -909,13 +968,13 @@ scrape_configs:
 | `pqtls_bytes_sent_total` | counter | Bytes sent to clients |
 | `pqtls_pq_negotiations_total` | counter | Post-quantum key exchanges negotiated |
 | `pqtls_classical_negotiations_total` | counter | Classical key exchanges negotiated (any non-PQ group: X25519, P-256, ...) |
-| `pqtls_pq_rejected_total` | counter | Connections refused because they could not negotiate PQ (`--require-pq`) |
+| `pqtls_pq_rejected_total` | counter | Clients refused by `--require-pq` that offered no post-quantum group (a client whose PQ groups are all unsupported here is refused but not counted) |
 | `pqtls_acl_denied_total` | counter | Connections refused by the `[acl]` allowlist or blocklist |
-| `pqtls_rate_limited_total` | counter | Connections refused by the per-client rate limiter |
+| `pqtls_rate_limited_total` | counter | Connections refused by the rate limiter (per IPv4 address or IPv6 /64) |
 | `pqtls_rate_limiter_tracked_ips` | gauge | Clients the rate limiter tracks (IPv4 addresses, IPv6 /64s; at most 65536) |
 | `pqtls_rate_limiter_evictions_total` | counter | Tracked clients forgotten early because the rate limiter table was full |
 | `pqtls_overload_rejected_total` | counter | Connections refused because `max_connections` was reached |
-| `pqtls_bad_requests_total` | counter | Requests rejected by the proxy (400/408/431) |
+| `pqtls_bad_requests_total` | counter | Requests the proxy rejected and answered (400/405/408/431); rejections it could not answer because a response was owed or in flight are only logged ("HTTP N not sent") |
 | `pqtls_backend_tls_failures_total` | counter | Failed TLS handshakes to `tls://` backends |
 | `pqtls_pq_available` | gauge | 1 if a post-quantum key exchange group is offered |
 | `pqtls_pq_required` | gauge | 1 if clients must negotiate post-quantum key exchange |
@@ -1073,9 +1132,11 @@ offer it by default.
 
 ### Dashboard shows "Setup wizard" repeatedly
 
-**Cause:** the server cannot write its config file (the `--config` file, or
-`/etc/pq-tls-server/pq-tls-server.conf` without `--config`). Setup then fails
-with an error that names the file.
+**Cause:** the server cannot write its config file (the `--config` file or
+the default file loaded at startup). Setup then fails with an error that names
+the file and its directory. Without any configuration file, setup succeeds,
+but the account is kept in memory only (a warning in the answer), so the
+wizard comes back after every restart: start the server with `--config FILE`.
 
 **Fix:** make the file and its directory writable by the service user (the
 server writes a temporary file next to it and renames it) and keep the file
@@ -1088,13 +1149,32 @@ sudo chmod 0600 /etc/pq-tls-server/pq-tls-server.conf
 ```
 
 `scripts/install.sh` makes the directory root:pq-tls 0770 (and the config
-root:pq-tls 0640, which is enough for saving but makes the dashboard report the
-file as not writable until the first save), and the shipped unit has
-`ReadWritePaths=/etc/pq-tls-server` (a unit with `ProtectSystem=strict` needs
-the directory in `ReadWritePaths=`). In Docker and Kubernetes the config is
-read-only (image file / ConfigMap), so an account created in the wizard lasts
-only until the container restarts: provide `admin_user` / `admin_pass_hash` in
-the mounted config.
+root:pq-tls 0640, which is enough for saving: a save needs a writable directory
+and a readable file, and `config_writable` reports exactly that), and the
+shipped unit has `ReadWritePaths=/etc/pq-tls-server` (a unit with
+`ProtectSystem=strict` needs the directory in `ReadWritePaths=`). In Docker the
+server runs with a writable copy in the volume `/var/lib/pq-tls-server`, made
+on the first start from the image or mounted config. The Helm chart's init
+container copies the ConfigMap to the same path, in an emptyDir or
+`persistence.existingClaim`.
+
+### Dashboard login refused with 403 or 421
+
+**Cause:** the dashboard is reached by a host name, or through a reverse proxy
+that rewrites Host. `403 "Cross-origin request refused: Origin ... does not
+match the Host header ..."` means the browser's Origin matches neither Host,
+X-Forwarded-Host nor an `[mgmt] origin` entry; `421 "Unknown Host ..."` means
+the Host is not an IP address, `localhost` or the host of an `[mgmt] origin`
+entry (DNS rebinding protection). Both messages name the line to add:
+
+```ini
+[mgmt]
+origin = https://admin.example.com
+```
+
+Or make the proxy pass the original Host (nginx `proxy_set_header Host $host;`,
+Apache `ProxyPreserveHost On`) or an X-Forwarded-Host. `[mgmt]` changes need a
+restart.
 
 ### Server won't start in Docker
 
@@ -1149,9 +1229,17 @@ pq-tls-server benchmark --impl all
 | Ed25519, ECDSA P-256 | Classical signatures | keygen, sign, verify |
 | TLS 1.3 handshake | per group (X25519, P-256, the three hybrids) | full handshake, client + server CPU in one process, in-memory transport, ECDSA P-256 certificate |
 
+On OpenSSL 3.0–3.4 `pq-tls-server benchmark` loads oqs-provider the way the
+server does (`OPENSSL_MODULES`, or next to the binary) and times the PQ groups,
+ML-DSA and the PQ handshakes through it; rows are labelled `oqs-provider`
+(handshakes `openssl+oqs-provider`). Without oqs-provider the PQ rows come from
+the registry (`registry:liboqs`) and the PQ handshakes are skipped.
+
 `pq-tls-server agility` and `build/bin/bench_runner` benchmark the registry
 providers instead (liboqs ML-KEM/ML-DSA, OpenSSL X25519/P-256/P-384/Ed25519;
-`agility -r N` reports the spread of the per-run medians).
+`agility -r N` reports the spread of the per-run medians). A registry Ed25519
+signature includes one public-key derivation (the provider checks the stored
+public half against the seed).
 
 ### Interpreting Results
 
@@ -1182,16 +1270,22 @@ providers instead (liboqs ML-KEM/ML-DSA, OpenSSL X25519/P-256/P-384/Ed25519;
 - **OpenSSL 3.5 native ML-KEM** is used when available; oqs-provider is only
   loaded when needed. The Docker image is now based on Debian 13.
 - **Header rewriting on every request**, request-smuggling protection, a
-  deadline for the whole handshake, per-request head timeouts,
+  deadline for the whole handshake, per-request head timeouts, a minimum
+  request-body rate,
   per-connection threads bounded by `max_connections`, graceful drain on
   shutdown, `502`/`504` answers, IPv6 listen addresses.
 - **Management server** rewritten as an event loop with API worker threads;
   it binds 127.0.0.1 by default, authenticates with Bearer tokens only, and
   logs the setup token and audit events through the server log.
 - **SIGHUP re-reads the `[tls]` section** of the config file, not only the
-  certificate files.
+  certificate files; with an unusable file it still re-reads the certificate
+  files.
+- **Containers keep the dashboard setup**: the Docker entrypoint, compose and
+  the Helm chart run the server with a writable copy of the config in
+  `/var/lib/pq-tls-server`.
 - New settings: `[tls] handshake_timeout`, `[upstream] mode = http|tcp`,
-  `[server] drain_timeout`, `[mgmt] bind`, `[mgmt] allow`; new options
+  `[server] drain_timeout`, `[mgmt] bind`, `[mgmt] allow`, `[mgmt] origin`;
+  new options
   `--mgmt-bind`, `-P/--pid-file`, `-V/--version`; new metrics
   (`pqtls_pq_available`, `pqtls_pq_rejected_total`, `pqtls_acl_denied_total`,
   `pqtls_upstream_up`, ...); the negotiation audit log at
@@ -1208,15 +1302,20 @@ providers instead (liboqs ML-KEM/ML-DSA, OpenSSL X25519/P-256/P-384/Ed25519;
    `port = abc`, a malformed ACL entry), an unknown section (`[TLS]`) or an
    unknown key (`require-pq`) now stops the server with a `file:line` message
    instead of being ignored. A `#` preceded by whitespace starts an inline
-   comment, so a value can no longer contain ` #`.
+   comment, so a value can no longer contain ` #`. A `key = value` line above
+   the first `[section]` is now an error as well (it used to be ignored).
 3. Client-supplied `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto`,
    `Forwarded` and `X-PQ-*` headers are removed. If this proxy sits behind
    a load balancer or another proxy, list it with `[listen] trusted_proxy`
    (or `--trusted-proxy`) so its forwarding headers are kept; otherwise they
-   carry the address of that proxy. `_` spellings (`X_Forwarded_For`) are
-   dropped even from trusted proxies. In http mode, input that is not HTTP/1.x
-   (including h2c prior knowledge) is answered with `400`; use `--mode tcp`
-   for other protocols.
+   carry the address of that proxy. Spellings with another separator
+   (`X_Forwarded_For`, `X.Forwarded.For`) are dropped even from trusted
+   proxies. In http mode, input that is not HTTP/1.x (including h2c prior
+   knowledge) is answered with `400`, and `CONNECT` with `405` (it is never
+   forwarded; only a `101` answer to an Upgrade opens a tunnel); use
+   `--mode tcp` for other protocols. A request body must average at least
+   500 bytes/s once `handshake_timeout` has passed (fixed, not configurable),
+   so slower streaming uploads are cut with `408`.
 4. `workers` now sets the number of acceptor threads (0 = one per CPU core, at
    most 4); concurrency is bounded by `max_connections` instead of by the
    worker count.
@@ -1226,20 +1325,34 @@ providers instead (liboqs ML-KEM/ML-DSA, OpenSSL X25519/P-256/P-384/Ed25519;
    `[mgmt] bind = 0.0.0.0` or `--mgmt-bind 0.0.0.0` to reach it from other
    hosts, and restrict it with `[mgmt] allow`. `[mgmt] localhost_only` is a
    deprecated alias (true = 127.0.0.1, false = 0.0.0.0) and is no longer
-   written by the dashboard. A management port that cannot be bound now stops
+   written by the dashboard. Configurations saved by earlier versions contain
+   `localhost_only = false`, so an upgraded server keeps listening on 0.0.0.0;
+   startup now logs a warning naming that line. Replace it with
+   `bind = 127.0.0.1` (or `bind = 0.0.0.0` to keep all interfaces). A
+   management port that cannot be bound now stops
    startup. `[mgmt] enabled` defaults to true and `enabled = false` now really
    leaves only `/health` and `/metrics`.
 7. The management API authenticates only with `Authorization: Bearer
-   <token>`; the `mgmt_token` cookie is no longer set or accepted. Requests
-   other than GET from another browser origin get `403`, unknown `/api/` paths
-   a JSON `404`. Scripts that used the cookie must send the header.
+   <token>`; the `mgmt_token` cookie is no longer set or accepted. Login and
+   setup from a browser Origin that matches neither Host, X-Forwarded-Host nor
+   an `[mgmt] origin` entry get `403`, and logins and requests without a
+   session for a Host that is not an IP address, `localhost` or an
+   `[mgmt] origin` host get `421`: a dashboard reached by a host name
+   (directly or through a reverse proxy) needs
+   `[mgmt] origin = https://that-name`. Unknown `/api/` paths get a JSON
+   `404`. Scripts that used the cookie must send the header.
    `/api/mgmt/status` reports the real version and `pq_available` /
    `pq_source` (`oqs_available` is a deprecated alias). Failed saves answer
-   `500` with `saved:false`.
+   `500` with `saved:false`. Saves without a configuration file, and backend
+   lists changed while `--backend` is given, answer `200` with `saved:false`
+   and a warning; values the INI file cannot hold and unknown logging levels
+   answer `400`. Anonymous `GET /api/algorithms` no longer lists the
+   configured groups, and its `policy.min_nist_level` is gone.
 8. `-b`/`--backend` and `-T`/`--trusted-proxy` on the command line replace the
    config file's lists (before: they were added to them). Repeat the option to
    give several. Booleans set in the file still cannot be switched off from
-   the command line.
+   the command line. A backend list changed in the dashboard while `-b` is
+   given is no longer written over the file's list.
 9. The default TLS groups are `X25519MLKEM768:SecP256r1MLKEM768/X25519:P-256`:
    the `/` makes the PQ hybrids a preference tuple of their own (OpenSSL 3.5+).
    An empty `groups =` now means this default (before: a list generated by the
@@ -1247,18 +1360,27 @@ providers instead (liboqs ML-KEM/ML-DSA, OpenSSL X25519/P-256/P-384/Ed25519;
 10. `SIGHUP` / `systemctl reload` re-reads the `[tls]` section of the config
     file (before: only the certificate, key, CA and OCSP files). `[tls]`
     edits that used to be ignored until a restart now take effect on reload;
-    an invalid file is logged with `file:line` and the running configuration
-    stays. Other sections still need a restart.
+    an invalid file is logged with `file:line`, its `[tls]` changes are not
+    applied, and the certificate, key, CA and OCSP files are still re-read.
+    Other sections still need a restart (`[mgmt]` and `daemonize` changes are
+    now reported). TLS session tickets end when `client_auth`, the CA file path
+    or the CA file contents change.
 11. Daemon mode (`-d`) exits 1 when startup fails (before: 0), resolves
     relative paths against the start directory, and writes a pid file
     (`/run/pq-tls-server.pid` unless `--pid-file` / `[server] pid_file` names
     one) once the port is bound. A configured pid file is now also written in
-    the foreground and held locked; a second instance with the same pid file
-    refuses to start.
+    the foreground and held locked. In the foreground a pid file that cannot
+    be written or is held by another instance only warns; in daemon mode a
+    configured one that cannot be written stops startup (a second daemon with
+    the same pid file exits 1). Under the systemd unit use
+    `/run/pq-tls-server/pq-tls-server.pid`; the old sample
+    `/run/pq-tls-server.pid` is not writable there.
 12. Certificates generated in the dashboard are written unencrypted with mode
     0600 (the server cannot load encrypted keys); `PQ_KEY_PASSPHRASE` is no
     longer read. `[mgmt] cert_store` (default `certs`) is relative to the
-    working directory and may be outside `/etc/pq-tls-server`.
+    directory the server was started in (also in daemon mode) and may be
+    outside `/etc/pq-tls-server`. A certificate PEM with a private key inside
+    and store names ending in `-key` are refused.
 13. Dashboard saves write only the settings changed in the dashboard. Earlier
     versions also wrote command-line values into the file, so a config saved
     by 2.2.x may hold duplicated `backend` or `trusted_proxy` lines; check it
@@ -1275,12 +1397,27 @@ providers instead (liboqs ML-KEM/ML-DSA, OpenSSL X25519/P-256/P-384/Ed25519;
     `dlopen`); the KDF-Concat combiner label is v3 with a length-prefixed
     context (derived keys change); registry X25519/P-256/P-384/Ed25519 secret
     keys include the public key; `pq_crypto_policy_t.prefer_hybrid` is gone.
+    `pq_registry_load_plugins()` (directory scan) is removed: load each file
+    with `pq_registry_load_plugin()`, and `bench_runner -p` takes plugin files,
+    not a directory. New `pq_registry_unavailable()`. The Ed25519 provider's
+    sign() refuses a secret key whose public half does not match the seed (a
+    registry Ed25519 signature now includes one public-key derivation, so
+    `agility`/`bench_runner` Ed25519 sign times are higher).
 17. Docker: the image has its own config with no backend (pass `--backend`),
-    runs as UID 10001 (use `--user` for keys made by `gen-certs.sh`) and checks
-    `GET /health` on port 9090. `docker-compose.yml` no longer mounts
-    `etc/pq-tls-server.conf` and needs `PQ_UID`/`PQ_GID`. Helm: `backends` is
-    required, the image tag defaults to the chart's appVersion, an ingress
-    needs `ingress.tls` (or `ingress.allowInsecureHttp=true`).
+    runs as UID 10001 (use `--user` for keys made by `gen-certs.sh`) and its
+    HEALTHCHECK sends `GET /health` to the configured `[health] port`. The
+    image has an entrypoint (no CMD): without `--config` it runs the server
+    with a writable copy of the config in the volume `/var/lib/pq-tls-server`.
+    `docker-compose.yml` no longer mounts `etc/pq-tls-server.conf`, needs
+    `PQ_UID`/`PQ_GID` and keeps its state in the volume `state`. Helm chart
+    0.3.0: an init container plus the volume `state` (emptyDir or
+    `persistence.existingClaim`) hold a writable config; `service.type` applies
+    to the TLS Service only and the management Service uses `service.mgmtType`
+    (default `ClusterIP`); `mgmtAllow`; the ingress hosts are written as
+    `[mgmt] origin`; `serviceAccount.automount` defaults to false; numbers
+    render as integers. Helm: `backends` is required, the image tag defaults to
+    the chart's appVersion, an ingress needs `ingress.tls` (or
+    `ingress.allowInsecureHttp=true`).
 18. Removed: the legacy read-only dashboard (`src/dashboard`), and the unused
     `src/server/tls_server_pq.c` and `src/common/pq_config.c`.
 
@@ -1292,11 +1429,16 @@ providers instead (liboqs ML-KEM/ML-DSA, OpenSSL X25519/P-256/P-384/Ed25519;
 2. For a system install, run `sudo scripts/install.sh` again: it installs
    liboqs next to the binary and the new unit (writable config directory).
 3. If you reach the dashboard or `/metrics` from another host, set
-   `[mgmt] bind` and `[mgmt] allow`.
+   `[mgmt] bind` and `[mgmt] allow`; if you reach the dashboard by a host
+   name, add `[mgmt] origin = https://that-name`. Replace a leftover
+   `localhost_only` line with `bind = ...` (startup names it).
 4. Replace `kill -HUP $(cat /var/run/...)` with `systemctl reload` or a pid
    file you set with `--pid-file`.
 5. Check configs saved by the 2.2.x dashboard for duplicated `backend` /
    `trusted_proxy` lines.
+6. Docker: mount a named volume on `/var/lib/pq-tls-server` to keep the
+   dashboard account across new containers. Helm: a management Service that
+   was published through `service.type` now needs `service.mgmtType`.
 
 ---
 
@@ -1304,7 +1446,7 @@ providers instead (liboqs ML-KEM/ML-DSA, OpenSSL X25519/P-256/P-384/Ed25519;
 
 **What's New:**
 
-- **Crypto-Agility Layer** — algorithm registry (catalogue for `/api/algorithms` and the benchmarks), plugin loading for `bench_runner`, registry policy for the generated group list; the negotiation audit log is fed by the handshake path since 2.3.0
+- **Crypto-Agility Layer** — algorithm registry (catalogue for `/api/algorithms` and the benchmarks), plugin loading for `bench_runner -p FILE`; the registry policy only shapes `pq_registry_generate_groups_string()` for library users (the server does not use it); the negotiation audit log is fed by the handshake path since 2.3.0
 - **ML-KEM Hybrid Benchmark Suite** — `bench_agility.c`, `bench_runner.c`, `benchmark-suite.sh`, `benchmark-analyze.py`
 - **New Providers** — HQC-128/192/256 (code-based KEM, only with an HQC-enabled liboqs), ML-DSA-87, P-256, plus hybrid combiners (KDF-Concat, XOR)
 - **New API Endpoint** — `/api/algorithms` returns the crypto-agility registry as JSON
@@ -1319,7 +1461,7 @@ providers instead (liboqs ML-KEM/ML-DSA, OpenSSL X25519/P-256/P-384/Ed25519;
 
 2. **No config changes required** — v2.2.0 is backward-compatible. The crypto-agility registry auto-initializes with built-in providers.
 
-3. **Plugins** — the server does not load plugins. `bench_runner -p /absolute/dir` loads registry plugins for benchmarking. Plugin API version 2: export `const int pq_plugin_api_version = PQ_PLUGIN_API_VERSION;` and `pq_plugin_init()`. Directory and files must be owned by root or the current user and not group- or world-writable. Plugins resolve liboqs/OpenSSL symbols from the host process.
+3. **Plugins** — the server does not load plugins. `bench_runner -p /absolute/path/plugin.so` (repeatable, one file per `-p`; a directory is refused) loads registry plugins for benchmarking. Plugin API version 2: export `const int pq_plugin_api_version = PQ_PLUGIN_API_VERSION;` and `pq_plugin_init()`. Every directory entry on the path, symbolic links included, must be owned by root or the current user and sit in a directory no other user can write (world-writable only with the sticky bit); the plugin file and its directory must not be group- or world-writable. Plugins resolve liboqs/OpenSSL symbols from the host process.
 
 4. **CMakeLists.txt users** — If you use CMake directly, note that `pq_common` now links `-ldl`. Ensure your system has `libdl` available (standard on Linux).
 
@@ -1421,8 +1563,8 @@ sudo userdel pq-tls
 ### Docker
 
 ```bash
-# Stop and remove containers
-docker compose down
+# Stop and remove containers (-v also deletes the volume with the dashboard state)
+docker compose down -v
 
 # Remove the image
 docker rmi pq-tls-server
