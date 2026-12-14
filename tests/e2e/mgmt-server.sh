@@ -4,7 +4,7 @@
 #
 # Usage: tests/e2e/mgmt-server.sh [path/to/pq-tls-server]
 #
-# Ports: E2E_PORT .. E2E_PORT+13 (default 25340) and E2E_BACKEND_PORT
+# Ports: E2E_PORT .. E2E_PORT+15 (default 25340) and E2E_BACKEND_PORT
 # (default 25390), all on 127.0.0.1. Requires openssl, python3.
 # Client sockets use source addresses 127.0.0.x to act as several clients.
 # =========================================================================
@@ -22,6 +22,7 @@ D_TLS=$((PORT + 6));  D_MGMT=$((PORT + 7))     # [mgmt] allow
 E_TLS=$((PORT + 8));  E_MGMT=$((PORT + 9))     # management port already taken
 F_TLS=$((PORT + 10)); F_MGMT=$((PORT + 11))    # daemon mode
 G_TLS=$((PORT + 12)); G_MGMT=$((PORT + 13))    # -H only: default bind
+H_TLS=$((PORT + 14)); H_MGMT=$((PORT + 15))    # leftover localhost_only line
 PASS=0
 FAIL=0
 SKIP=0
@@ -95,6 +96,7 @@ json = true
 [mgmt]
 bind = 127.0.0.1
 allow = 127.0.0.0/8
+origin = https://admin.example.com
 cert_store = $WORK/certs"
 mkdir -p "$WORK/certs"
 start a --config "$WORK/a.conf"
@@ -128,6 +130,17 @@ rc=$?
 check "management port in use: server exits with an error" "[ $rc -ne 0 ] && [ $rc -ne 124 ]"
 check "...and says why" "grep -q 'Cannot listen on management port 127.0.0.1:$E_MGMT' '$WORK/e.out'"
 kill "$HOLDER" 2>/dev/null; wait "$HOLDER" 2>/dev/null
+
+# 2.3.0 saved 'localhost_only = false' everywhere; the line still decides
+# (false would mean 0.0.0.0, so the test uses true over a bind line)
+conf h "$H_TLS" "$H_MGMT" "[mgmt]
+bind = 0.0.0.0
+localhost_only = true"
+start h --config "$WORK/h.conf"
+wait_port "$H_MGMT"
+check "a leftover localhost_only line is reported at startup with how to replace it" \
+    "grep -q \"from the deprecated line 'localhost_only = true' in \\[mgmt\\] of $WORK/h.conf (it overrides the 'bind' line above it).*Replace it with 'bind = 127.0.0.1'\" '$WORK/h.out'"
+kill "$LAST_PID" 2>/dev/null; wait "$LAST_PID" 2>/dev/null
 
 # --- D3: setup token and audit through the logger ---------------------------
 echo "== setup token and audit events in the configured log (file, JSON, any level)"
@@ -182,21 +195,48 @@ sys.exit(0 if ok else 1)
 EOF"
 
 # --- D2: CSRF ----------------------------------------------------------------
-echo "== CSRF: Bearer only, cross-origin writes refused"
+echo "== CSRF: Bearer only; login and setup refuse foreign origins"
 check "a session cookie does not authenticate" \
     "[ \"\$(status $A_MGMT GET /api/config -H 'Cookie: mgmt_token=$T')\" = 401 ]"
 check "cross-origin text/plain POST with the cookie is refused" \
     "[ \"\$(status $A_MGMT POST /api/config/tls/reload -H 'Cookie: mgmt_token=$T' -H 'Content-Type: text/plain' -H 'Origin: http://127.0.0.1:9999' -d '{}')\" != 200 ]"
-check "Bearer request from another origin is refused (403)" \
-    "[ \"\$(status $A_MGMT PUT /api/config/rate_limit -H 'Authorization: Bearer $T' -H 'Origin: http://127.0.0.1:9999' -d '{}')\" = 403 ]"
-check "Sec-Fetch-Site: same-site is refused (403)" \
-    "[ \"\$(status $A_MGMT PUT /api/config/rate_limit -H 'Authorization: Bearer $T' -H 'Sec-Fetch-Site: same-site' -d '{}')\" = 403 ]"
-check "same-origin request is accepted" \
-    "[ \"\$(status $A_MGMT PUT /api/config/rate_limit -H 'Authorization: Bearer $T' -H 'Origin: http://127.0.0.1:$A_MGMT' -H 'Sec-Fetch-Site: same-origin' -d '{}')\" = 200 ]"
+check "a Bearer request is not refused for its Origin (no foreign page can send the header)" \
+    "[ \"\$(status $A_MGMT PUT /api/config/rate_limit -H 'Authorization: Bearer $T' -H 'Origin: http://127.0.0.1:9999' -H 'Sec-Fetch-Site: same-site' -d '{}')\" = 200 ]"
 check "scripts without Origin still work with the token" \
     "[ \"\$(status $A_MGMT PUT /api/config/rate_limit -H 'Authorization: Bearer $T' -d '{}')\" = 200 ]"
+GOOD='{"username":"admin","password":"password123"}'
+r="$(req "$A_MGMT" POST /api/auth/login -s 127.0.0.40 -H 'Origin: http://127.0.0.1:9999' -d "$GOOD")"
+check "login from another origin is refused (403), naming Origin, Host and the fix" \
+    '[ "$(head -1 <<<"$r")" = 403 ] && grep -q "Origin http://127.0.0.1:9999 does not match the Host header (127.0.0.1:$A_MGMT)" <<<"$r" && grep -q "proxy_set_header Host" <<<"$r" && grep -q "\[mgmt\] origin = http://127.0.0.1:9999" <<<"$r"'
+check "setup from another origin (or Origin: null) is refused (403)" \
+    "[ \"\$(status $A_MGMT POST /api/auth/setup -s 127.0.0.41 -H 'Origin: http://evil.example' -d '{}')\" = 403 ] && [ \"\$(status $A_MGMT POST /api/auth/login -s 127.0.0.41 -H 'Origin: null' -d '$GOOD')\" = 403 ]"
+check "login with Origin = Host is accepted" \
+    "[ \"\$(status $A_MGMT POST /api/auth/login -s 127.0.0.42 -H 'Origin: http://127.0.0.1:$A_MGMT' -H 'Sec-Fetch-Site: same-origin' -d '$GOOD')\" = 200 ]"
+check "behind a proxy that rewrites Host: an X-Forwarded-Host that matches Origin is accepted" \
+    "[ \"\$(status $A_MGMT POST /api/auth/login -s 127.0.0.43 -H 'Origin: https://proxy.example' -H 'X-Forwarded-Host: proxy.example' -d '$GOOD')\" = 200 ]"
+check "...and so is an [mgmt] origin entry (nginx default: no X-Forwarded-Host)" \
+    "[ \"\$(status $A_MGMT POST /api/auth/login -s 127.0.0.44 -H 'Origin: https://admin.example.com' -H 'Sec-Fetch-Site: same-origin' -d '$GOOD')\" = 200 ]"
 h="$(req "$A_MGMT" OPTIONS /api/config -H 'Origin: http://evil.example' -H 'Access-Control-Request-Method: PUT')"
 check "CORS preflight grants nothing" "! grep -qi '^access-control-allow' <<<\"\$h\""
+
+# --- Host names ------------------------------------------------------------------
+echo "== Host names (DNS rebinding)"
+hosts_ok() {   # every Host given is served for an anonymous request
+    for h in "$@"; do
+        [ "$(status "$A_MGMT" GET /api/auth/status -H "Host: $h")" = 200 ] || return 1
+    done
+}
+FOREIGN="Host: rebind.example:$A_MGMT"
+check "a foreign Host is refused (421) for status, stats, streams and login" \
+    "[ \"\$(status $A_MGMT GET /api/auth/status -H '$FOREIGN')\" = 421 ] && [ \"\$(status $A_MGMT GET /api/stats -H '$FOREIGN')\" = 421 ] && [ \"\$(status $A_MGMT GET /api/stream -t 2 -H '$FOREIGN')\" = 421 ] && [ \"\$(status $A_MGMT POST /api/auth/login -s 127.0.0.45 -H '$FOREIGN' -d '$GOOD')\" = 421 ]"
+check "...with a message that says how to allow a name" \
+    "body $A_MGMT GET /api/stats -H '$FOREIGN' | grep -q \"Unknown Host 'rebind.example:$A_MGMT'.*\\[mgmt\\] origin\""
+check "IP literals, localhost and [mgmt] origin hosts are served" \
+    "hosts_ok 127.0.0.1:$A_MGMT 127.0.0.1 localhost:$A_MGMT '[::1]:$A_MGMT' ADMIN.example.com admin.example.com:443"
+check "probes, the dashboard and a valid session do not depend on Host" \
+    "[ \"\$(status $A_MGMT GET /health -H '$FOREIGN')\" = 200 ] && [ \"\$(status $A_MGMT GET /metrics -H '$FOREIGN')\" = 200 ] && [ \"\$(status $A_MGMT GET / -H '$FOREIGN')\" = 200 ] && [ \"\$(status $A_MGMT GET /api/config -H '$FOREIGN' -H 'Authorization: Bearer $T')\" = 200 ]"
+check "an invalid token does not lift the Host check" \
+    "[ \"\$(status $A_MGMT GET /api/stats -H '$FOREIGN' -H 'Authorization: Bearer $(printf '%064d' 7)')\" = 421 ]"
 
 # --- HTTP parsing ------------------------------------------------------------
 echo "== request parsing (header case, query strings, limits)"
@@ -219,6 +259,21 @@ big="$(head -c 70000 /dev/zero | tr '\0' a)"
 check "request over 64 KiB refused (413)" "[ \"\$(status $A_MGMT POST /api/auth/login -d '$big')\" = 413 ]"
 check "Transfer-Encoding refused (501)" \
     "[ \"\$(status $A_MGMT POST /api/auth/login -H 'Transfer-Encoding: chunked')\" = 501 ]"
+r="$("${MC[@]}" rawreq "$A_MGMT" 'GET /health HTTP/1.1\nHost: x\n\n')"
+check "a request with bare LF line ends is answered at once ($r)" '[[ "$r" == "200 15 "* ]] && lt "${r##* }" 2'
+r1="$("${MC[@]}" rawreq "$A_MGMT" 'POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length : 2\r\n\r\n{}')"
+r2="$("${MC[@]}" rawreq "$A_MGMT" 'POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding : chunked\r\n\r\n0\r\n\r\n')"
+r3="$("${MC[@]}" rawreq "$A_MGMT" 'GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n folded\r\n\r\n')"
+check "whitespace before a colon or a folded line is refused (400: $r1 / $r2 / $r3)" \
+    '[[ "$r1" == "400 33 "* && "$r2" == "400 33 "* && "$r3" == "400 33 "* ]]'
+r="$(req "$A_MGMT" HEAD /health)"
+check "HEAD /health: 200 with the length and no body" \
+    '[ "$(head -1 <<<"$r")" = 200 ] && grep -q "^content-length: 15" <<<"$r" && [ -z "$(sed "1,/^$/d" <<<"$r")" ]'
+check "HEAD / and HEAD /metrics are answered too" \
+    "[ \"\$(status $A_MGMT HEAD /)\" = 200 ] && [ \"\$(status $A_MGMT HEAD /metrics)\" = 200 ]"
+r="$(req "$A_MGMT" GET "http://127.0.0.1:$A_MGMT/api/auth/status")"
+check "an absolute-form target is routed on its path" \
+    "[ \"\$(head -1 <<<\"\$r\")\" = 200 ] && grep -q '^content-type: application/json' <<<\"\$r\""
 
 # --- availability --------------------------------------------------------------
 echo "== availability (slow or silent clients, PBKDF2 work)"
@@ -238,6 +293,13 @@ before="$("${MC[@]}" fds "$A_PID")"
 sleep 0.3
 after="$("${MC[@]}" fds "$A_PID")"
 check "OPTIONS /api/logs/stream leaks no descriptors ($before -> $after)" '[ $((after - before)) -lt 5 ]'
+before="$("${MC[@]}" fds "$A_PID")"
+"${MC[@]}" gets "$A_MGMT" /api/logs/stream 50
+"${MC[@]}" gets "$A_MGMT" /api/logs/stream 50 "$(printf '%064d' 7)"
+sleep 0.3
+after="$("${MC[@]}" fds "$A_PID")"
+check "refused GET /api/logs/stream (no token, a bad token) leaks no descriptors ($before -> $after)" \
+    '[ $((after - before)) -lt 5 ]'
 
 res="$("${MC[@]}" streams "$A_MGMT" "$T")"
 check "anonymous streams: 4 per client address ($res)" '[[ "$res" == *"same_addr=200,200,200,200,503"* ]]'
@@ -246,6 +308,20 @@ check "admin log stream still served while anonymous streams fill their pool" '[
 check "authenticated /api/stream uses the reserved slots" '[[ "$res" == *"admin_metrics=200"* ]]'
 sleep 3   # stream threads notice the closed clients
 check "anonymous /api/stream still works" "[ \"\$(\"\${MC[@]}\" req $A_MGMT GET /api/stream -t 2 | head -1)\" = 200 ]"
+# level=error and nothing logged meanwhile: a closed stream must still free its slot
+res="$("${MC[@]}" cycle "$A_MGMT" "$T" /api/logs/stream 10)"
+check "10 log streams opened and closed on a quiet server: each served ($res)" \
+    '[ "$res" = "200,200,200,200,200,200,200,200,200,200" ]'
+res="$("${MC[@]}" cycle "$A_MGMT" "$T" /api/stream 10)"
+check "10 authenticated metrics streams opened and closed: each served ($res)" \
+    '[ "$res" = "200,200,200,200,200,200,200,200,200,200" ]'
+res="$("${MC[@]}" streams "$A_MGMT" "$T")"
+check "...and the reserved slots are all back" '[[ "$res" == *"admin_logs=200"* && "$res" == *"admin_metrics=200"* ]]'
+sleep 3
+
+res="$("${MC[@]}" evict "$A_MGMT")"
+check "a flood of idle connections from 20 addresses does not cut off a slow upload ($res)" \
+    '[ "$res" = "401,401,401" ]'
 
 # --- login limiter --------------------------------------------------------------
 echo "== login limiter"
@@ -258,6 +334,13 @@ check "throttled address cannot log in with the right password" \
     "[ \"\$(status $A_MGMT POST /api/auth/login -s 127.0.0.2 -d '{\"username\":\"admin\",\"password\":\"password123\"}')\" = 429 ]"
 check "other addresses are unaffected" \
     "[ \"\$(status $A_MGMT POST /api/auth/login -s 127.0.0.3 -d '{\"username\":\"admin\",\"password\":\"password123\"}')\" = 200 ]"
+res="$("${MC[@]}" fill "$A_MGMT" 300)"
+check "failed logins from 300 addresses ($res) do not lock out the admin at a new address" \
+    "[ \"\$(status $A_MGMT POST /api/auth/login -s 127.0.40.7 -d '$GOOD')\" = 200 ]"
+check "...nor at an address that has failed once" \
+    "[ \"\$(status $A_MGMT POST /api/auth/login -s 127.0.10.5 -d '$GOOD')\" = 200 ]"
+check "...while the throttled address stays throttled" \
+    "[ \"\$(status $A_MGMT POST /api/auth/login -s 127.0.0.2 -d '$GOOD')\" = 429 ]"
 
 # --- TOTP ----------------------------------------------------------------------
 echo "== TOTP 2FA (second instance)"
