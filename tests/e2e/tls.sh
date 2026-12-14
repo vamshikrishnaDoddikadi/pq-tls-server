@@ -109,7 +109,8 @@ no_pq() {
 # metric HEALTH_PORT NAME: value of one Prometheus sample
 metric() { curl -s --max-time 5 "http://127.0.0.1:$1/metrics" | awk -v n="$2" '$1 == n { print $2 }'; }
 # serial PORT: serial number of the certificate the server presents
-serial() { sclient "$1" | openssl x509 -noout -serial 2>/dev/null | cut -d= -f2; }
+# serial PORT [s_client args]: serial number of the certificate the server sends
+serial() { local p=$1; shift; sclient "$p" "$@" | openssl x509 -noout -serial 2>/dev/null | cut -d= -f2; }
 
 # conf PORT [extra [tls] lines] [extra sections]: a server configuration
 conf() {
@@ -229,7 +230,7 @@ if wait_port "$P"; then
     worst=$(sort -n tr*.out | tail -1)
     check "trickled ClientHello cut off at handshake_timeout 1.5 s (longest ${worst}s)" \
         'awk -v w="$worst" "BEGIN { exit !(w < 3.0) }"'
-    check "legit client served while max_connections slow handshakes were open (HTTP $code)" \
+    check "slots freed at the deadline: a normal client is served once the slow handshakes are cut (HTTP $code)" \
         '[ "$code" = 200 ]'
     check "timeout logged as such" 'grep -q "not completed within 1500 ms" deadline.log'
 else
@@ -473,17 +474,24 @@ if wait_port "$P"; then
 
     # An unusable file (here an invalid value) while the certificate is
     # renewed: the renewal is still applied, the file's [tls] changes are not.
-    old=$(serial "$P")
+    # Read the certificate with a group the tightened server accepts: OpenSSL
+    # 3.0's default client groups are classical even with oqs-provider loaded.
+    if [ "$SERVER_PQ" = 1 ]; then cgroups=X25519MLKEM768; else cgroups=P-256; fi
+    old=$(serial "$P" -groups "$cgroups")
     cp renewed-chain.pem chain.pem && cp renewed.key server.key
     sed -i 's/^\[tls\]/[tls]\nmin_version = 1.1/' reload.conf
     hup 3
     check "invalid value: reported with file:line, running configuration kept" \
         'grep -q "Reload: cannot use" reload.log && grep -q "reload.conf:[0-9]*: invalid value .1.1. for \[tls\] min_version" reload.log &&
          [ -z "$(sgroup "$P" -groups X25519)" ] && [ "$(metric "$HP" pqtls_pq_required)" = $required ]'
-    new=$(serial "$P")
-    check "a renewed certificate is loaded on SIGHUP although the file cannot be used" \
-        '[ -n "$new" ] && [ "$new" != "$old" ] && [ "$new" = "$(openssl x509 -in renewed.pem -noout -serial | cut -d= -f2)" ] &&
-         since "\[tls\] changes in .*reload.conf not applied; re-reading the certificate"'
+    new=$(serial "$P" -groups "$cgroups")
+    if [ "$SERVER_PQ" = 1 ] && [ "$HAVE_PQ" != 1 ]; then
+        no_pq "renewed certificate read back from a require_pq server"
+    else
+        check "a renewed certificate is loaded on SIGHUP although the file cannot be used" \
+            '[ -n "$new" ] && [ "$new" != "$old" ] && [ "$new" = "$(openssl x509 -in renewed.pem -noout -serial | cut -d= -f2)" ] &&
+             since "\[tls\] changes in .*reload.conf not applied; re-reading the certificate"'
+    fi
     cp leaf-chain.pem chain.pem && cp leaf.key server.key
     if [ "$HAVE_PQ" = 1 ] && [ "$SERVER_PQ" = 1 ]; then
         check "PQ client still served" '[ "$(sgroup "$P" -groups X25519MLKEM768)" = X25519MLKEM768 ]'

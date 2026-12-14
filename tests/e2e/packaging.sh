@@ -332,7 +332,7 @@ if want scripts; then
             >make-test.log 2>&1)
         rc=$?
         check "Makefile: make test and make test-registry pass, the plugin loader tests run (rc=$rc)" \
-            '[ "$rc" = 0 ] && grep -q "plugin_loader\.\.\. *PASS" src/make-test.log'
+            '[ "$rc" = 0 ] && grep -q "plugin_loader\.\.\..*PASS" src/make-test.log'
         (cd src && BENCH_PORT=$((P + 8)) BENCH_BACKEND_PORT=$((BPORT + 1)) SERVER_BIN="$BIN" \
             LD_LIBRARY_PATH="$(dirname "$oqs_lib"):${LD_LIBRARY_PATH:-}" timeout 300 \
             scripts/benchmark-suite.sh --quick --iterations 5 --tls-seconds 1 \

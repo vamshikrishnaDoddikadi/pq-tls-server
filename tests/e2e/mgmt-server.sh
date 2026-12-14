@@ -308,6 +308,8 @@ check "admin log stream still served while anonymous streams fill their pool" '[
 check "authenticated /api/stream uses the reserved slots" '[[ "$res" == *"admin_metrics=200"* ]]'
 sleep 3   # stream threads notice the closed clients
 check "anonymous /api/stream still works" "[ \"\$(\"\${MC[@]}\" req $A_MGMT GET /api/stream -t 2 | head -1)\" = 200 ]"
+check "anonymous /api/stats answers without a token (README: no auth)" \
+    "[ \"\$(status $A_MGMT GET /api/stats)\" = 200 ] && body $A_MGMT GET /api/stats | grep -q '\"pq_negotiations\"'"
 # level=error and nothing logged meanwhile: a closed stream must still free its slot
 res="$("${MC[@]}" cycle "$A_MGMT" "$T" /api/logs/stream 10)"
 check "10 log streams opened and closed on a quiet server: each served ($res)" \
@@ -330,6 +332,7 @@ for _ in 1 2 3 4 5 6; do
     codes+="$(status "$A_MGMT" POST /api/auth/login -s 127.0.0.2 -d '{"username":"admin","password":"bad"}') "
 done
 check "repeated failures from one address are throttled ($codes)" '[[ "$codes" == *429* ]]'
+t_block=$(date +%s)          # the first lockout lasts 300 s (MGMT_LOGIN_LOCKOUT_SEC)
 check "throttled address cannot log in with the right password" \
     "[ \"\$(status $A_MGMT POST /api/auth/login -s 127.0.0.2 -d '{\"username\":\"admin\",\"password\":\"password123\"}')\" = 429 ]"
 check "other addresses are unaffected" \
@@ -339,8 +342,16 @@ check "failed logins from 300 addresses ($res) do not lock out the admin at a ne
     "[ \"\$(status $A_MGMT POST /api/auth/login -s 127.0.40.7 -d '$GOOD')\" = 200 ]"
 check "...nor at an address that has failed once" \
     "[ \"\$(status $A_MGMT POST /api/auth/login -s 127.0.10.5 -d '$GOOD')\" = 200 ]"
-check "...while the throttled address stays throttled" \
-    "[ \"\$(status $A_MGMT POST /api/auth/login -s 127.0.0.2 -d '$GOOD')\" = 429 ]"
+# On a slow build (Debug, ASan, small container) the 300 logins, each with the
+# deliberately slow password hash, can outlast the 300 s lockout; then the
+# lockout has simply ended and the check proves nothing.
+el=$(( $(date +%s) - t_block ))
+if [ "$el" -lt 280 ]; then
+    check "...while the throttled address stays throttled (${el}s after the lockout began)" \
+        "[ \"\$(status $A_MGMT POST /api/auth/login -s 127.0.0.2 -d '$GOOD')\" = 429 ]"
+else
+    skip "...while the throttled address stays throttled: the flood took ${el}s, longer than the 300 s lockout"
+fi
 
 # --- TOTP ----------------------------------------------------------------------
 echo "== TOTP 2FA (second instance)"
