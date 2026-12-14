@@ -171,6 +171,10 @@ int pq_conn_manager_metrics_json(pq_conn_manager_t *mgr, char *buf, size_t len);
 /** Copy the TLS groups currently offered to clients into buf. */
 void pq_conn_manager_tls_groups(pq_conn_manager_t *mgr, char *buf, size_t len);
 
+/** Connection limit in force: max_connections as changed at runtime,
+ *  capped at the number of slots allocated at startup. */
+int pq_conn_manager_max_connections(const pq_conn_manager_t *mgr);
+
 /** 1 while a valid (unexpired) OCSP response is being stapled. */
 int pq_conn_manager_ocsp_stapling(const pq_conn_manager_t *mgr);
 

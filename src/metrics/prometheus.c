@@ -5,6 +5,7 @@
  */
 
 #include "prometheus.h"
+#include "../security/rate_limiter.h"
 #include <stdio.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -50,9 +51,21 @@ int pq_prometheus_format(const pq_conn_manager_t *mgr, char *buf, size_t len) {
         "# TYPE pqtls_pq_rejected_total counter\n"
         "pqtls_pq_rejected_total %ld\n"
         "\n"
+        "# HELP pqtls_acl_denied_total Connections refused by the [acl] allowlist or blocklist\n"
+        "# TYPE pqtls_acl_denied_total counter\n"
+        "pqtls_acl_denied_total %ld\n"
+        "\n"
         "# HELP pqtls_rate_limited_total Connections refused by the per-IP rate limiter\n"
         "# TYPE pqtls_rate_limited_total counter\n"
         "pqtls_rate_limited_total %ld\n"
+        "\n"
+        "# HELP pqtls_rate_limiter_tracked_ips Clients the rate limiter tracks (IPv4 addresses, IPv6 /64s; at most 65536)\n"
+        "# TYPE pqtls_rate_limiter_tracked_ips gauge\n"
+        "pqtls_rate_limiter_tracked_ips %d\n"
+        "\n"
+        "# HELP pqtls_rate_limiter_evictions_total Tracked clients forgotten early because the rate limiter table was full\n"
+        "# TYPE pqtls_rate_limiter_evictions_total counter\n"
+        "pqtls_rate_limiter_evictions_total %llu\n"
         "\n"
         "# HELP pqtls_overload_rejected_total Connections refused because max_connections was reached\n"
         "# TYPE pqtls_overload_rejected_total counter\n"
@@ -82,7 +95,7 @@ int pq_prometheus_format(const pq_conn_manager_t *mgr, char *buf, size_t len) {
         "# TYPE pqtls_ocsp_next_update_timestamp_seconds gauge\n"
         "pqtls_ocsp_next_update_timestamp_seconds %ld\n"
         "\n"
-        "# HELP pqtls_max_connections Configured connection limit\n"
+        "# HELP pqtls_max_connections Connection limit in force\n"
         "# TYPE pqtls_max_connections gauge\n"
         "pqtls_max_connections %d\n"
         "\n"
@@ -105,7 +118,10 @@ int pq_prometheus_format(const pq_conn_manager_t *mgr, char *buf, size_t len) {
         atomic_load(&mgr->pq_negotiations),
         atomic_load(&mgr->classical_negotiations),
         atomic_load(&mgr->rejected_non_pq),
+        atomic_load(&mgr->acl_denied),
         atomic_load(&mgr->rate_limited_connections),
+        pq_rate_limiter_tracked_ips(),
+        (unsigned long long)pq_rate_limiter_evictions(),
         atomic_load(&mgr->rejected_overload),
         atomic_load(&mgr->bad_requests),
         atomic_load(&mgr->backend_tls_failures),
@@ -113,7 +129,7 @@ int pq_prometheus_format(const pq_conn_manager_t *mgr, char *buf, size_t len) {
         mgr->config->require_pq ? 1 : 0,
         pq_conn_manager_ocsp_stapling(mgr),
         ocsp_next > 0 ? ocsp_next : 0L,
-        mgr->slot_count,
+        pq_conn_manager_max_connections(mgr),
         mgr->worker_count,
         (long)(time(NULL) - mgr->start_time),
         PQ_TLS_SERVER_VERSION,

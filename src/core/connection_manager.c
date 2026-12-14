@@ -574,8 +574,16 @@ unknown:
 /* Connection slots (lets shutdown unblock threads stuck in I/O)            */
 /* ======================================================================== */
 
-static int slot_acquire(pq_conn_manager_t *mgr) {
+int pq_conn_manager_max_connections(const pq_conn_manager_t *mgr) {
+    pq_conn_manager_t *m = (pq_conn_manager_t *)mgr;   /* only for the lock */
+    pq_conn_manager_config_rdlock(m);
     int limit = mgr->config->max_connections;
+    pq_conn_manager_config_unlock(m);
+    return limit < mgr->slot_count ? limit : mgr->slot_count;
+}
+
+static int slot_acquire(pq_conn_manager_t *mgr) {
+    int limit = pq_conn_manager_max_connections(mgr);
     pthread_mutex_lock(&mgr->slot_lock);
     int in_use = mgr->slot_count - mgr->free_top;
     int slot = -1;
@@ -1073,7 +1081,7 @@ static void* acceptor_thread(void *arg) {
         if (slot < 0) {
             atomic_fetch_add(&mgr->rejected_overload, 1);
             LOG_THROTTLED(mgr, 2, "Connection limit reached (max_connections=%d); "
-                          "rejecting new connections", mgr->config->max_connections);
+                          "rejecting new connections", pq_conn_manager_max_connections(mgr));
             close(fd);
             continue;
         }
@@ -1410,6 +1418,7 @@ int pq_conn_manager_metrics_json(pq_conn_manager_t *mgr, char *buf, size_t len) 
         "\"tls_groups\":\"%s\","
         "\"ocsp_stapling\":%s,"
         "\"ocsp_next_update\":%ld,"
+        "\"acl_denied\":%ld,"
         "\"rate_limited\":%ld,"
         "\"overload_rejected\":%ld,"
         "\"bad_requests\":%ld,"
@@ -1431,12 +1440,13 @@ int pq_conn_manager_metrics_json(pq_conn_manager_t *mgr, char *buf, size_t len) 
         groups,
         pq_conn_manager_ocsp_stapling(mgr) ? "true" : "false",
         ocsp_next > 0 ? ocsp_next : 0L,
+        atomic_load(&mgr->acl_denied),
         atomic_load(&mgr->rate_limited_connections),
         atomic_load(&mgr->rejected_overload),
         atomic_load(&mgr->bad_requests),
         atomic_load(&mgr->backend_tls_failures),
         mgr->worker_count,
-        mgr->slot_count,
+        pq_conn_manager_max_connections(mgr),
         uptime);
 }
 
