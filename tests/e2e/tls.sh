@@ -432,6 +432,16 @@ if wait_port "$P"; then
         'since "the \[tls\] settings of .*reload.conf cannot be used" && since "TLS configuration reloaded" &&
          grep -q "200 OK" <<<"$out" && [ "$(metric "$HP" pqtls_pq_required)" = 0 ]'
     sed -i -e "/^$tighten\$/d" -e "s|^key = .*|key = $WORK/server.key|" reload.conf
+
+    # [mgmt] and [server] daemonize are read at startup only: say so.
+    echo "enabled = false" >>reload.conf
+    hup 6
+    check "a changed [mgmt] setting is reported as needing a restart" \
+        'since "settings in \[mgmt\] .* changed; they take effect after a restart"'
+    sed -i -e '/^enabled = false$/d' -e 's/^\[server\]/[server]\ndaemonize = true/' reload.conf
+    hup 7
+    check "a changed [server] daemonize is reported as needing a restart" \
+        'since "settings in \[server\] .* changed; they take effect after a restart"'
 else
     bad "server for the reload test did not start"; cat reload.log
 fi

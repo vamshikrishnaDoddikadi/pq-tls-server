@@ -1694,7 +1694,7 @@ static const char *restart_only_change(const pq_server_config_t *a, const pq_ser
             x->use_tls != y->use_tls || strcmp(x->sni, y->sni)) return "[upstream]";
     }
     if (DIFF(worker_threads) || DIFF(max_connections) || DIFF(drain_timeout_ms) ||
-        DIFF_STR(pid_file)) return "[server]";
+        DIFF(daemonize) || DIFF_STR(pid_file)) return "[server]";
     if (DIFF_STR(log_file) || DIFF(log_level) || DIFF(access_log) || DIFF(json_logging))
         return "[logging]";
     if (DIFF(health_port)) return "[health]";
@@ -1702,6 +1702,14 @@ static const char *restart_only_change(const pq_server_config_t *a, const pq_ser
     if (DIFF(acl_mode) || DIFF(acl_count)) return "[acl]";
     for (int i = 0; i < a->acl_count && i < PQ_MAX_ACL; i++)
         if (DIFF_STR(acl_entries[i])) return "[acl]";
+    if (DIFF(mgmt_enabled) || DIFF_STR(mgmt_bind) || DIFF_STR(mgmt_admin_user) ||
+        DIFF_STR(mgmt_admin_pass_hash) || DIFF_STR(mgmt_totp_secret) ||
+        DIFF_STR(cert_store_path) || DIFF(mgmt_allow_count) || DIFF(mgmt_origin_count))
+        return "[mgmt]";
+    for (int i = 0; i < a->mgmt_allow_count && i < PQ_MAX_MGMT_ALLOW; i++)
+        if (DIFF_STR(mgmt_allow[i])) return "[mgmt]";
+    for (int i = 0; i < a->mgmt_origin_count && i < PQ_MAX_MGMT_ORIGIN; i++)
+        if (DIFF_STR(mgmt_origin[i])) return "[mgmt]";
     return NULL;
 #undef DIFF_STR
 #undef DIFF
