@@ -7,9 +7,10 @@
 # Usage: tests/e2e/tls.sh [path/to/pq-tls-server]
 # Ports: E2E_PORT (default 25020) .. E2E_PORT+14, E2E_BACKEND_PORT (25060);
 # all servers bind 127.0.0.1.
-# Requires: openssl CLI, curl, python3. Checks that need a PQ-capable
-# openssl CLI (OpenSSL >= 3.5 or oqs-provider via OPENSSL_MODULES) are
-# skipped without one.
+# Requires: openssl CLI, curl, python3 (and ss from iproute2, else /proc is
+# read). Checks that need a PQ-capable openssl CLI (OpenSSL >= 3.5 or
+# oqs-provider via OPENSSL_MODULES) are skipped without one, and fail with
+# E2E_REQUIRE_PQ=1.
 # =========================================================================
 set -uo pipefail
 
@@ -24,7 +25,20 @@ SKIP=0
 PIDS=()
 
 # port_pid PORT: pid of the process listening on 127.0.0.1:PORT (daemons)
-port_pid() { ss -Hltnp "sport = :$1" 2>/dev/null | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1; }
+port_pid() {
+    if command -v ss >/dev/null; then
+        ss -Hltnp "sport = :$1" 2>/dev/null | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1
+        return
+    fi
+    # without iproute2: the listening socket's inode, then the fd naming it
+    local inode fd
+    inode=$(awk -v p="$(printf ':%04X' "$1")" '$4 == "0A" && substr($2, length($2) - 4) == p { print $10; exit }' \
+        /proc/net/tcp /proc/net/tcp6 2>/dev/null)
+    [ -n "$inode" ] || return 0
+    for fd in /proc/[0-9]*/fd/*; do
+        [ "$(readlink "$fd" 2>/dev/null)" = "socket:[$inode]" ] && { fd=${fd#/proc/}; echo "${fd%%/*}"; return; }
+    done
+}
 DAEMON_PORTS=()
 cleanup() {
     for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done
@@ -70,11 +84,25 @@ sclient() {
 }
 # sgroup PORT ARGS...: negotiated group, empty if the handshake failed
 sgroup() {
-    local out g; out=$(sclient "$@")
+    local out g groups=""; out=$(sclient "$@")
     grep -q "^New, TLSv1\|^Reused, TLSv1" <<<"$out" || return 0
     g=$(sed -n 's/^Negotiated TLS1.3 group: //p' <<<"$out" | head -1)
     if [ -n "$g" ] && [ "$g" != "<NULL>" ]; then echo "$g"; return; fi
-    sed -n 's/^\(Peer\|Server\) Temp Key: \(ECDH, \)\{0,1\}\([^,]*\),.*/\3/p' <<<"$out" | head -1
+    g=$(sed -n 's/^\(Peer\|Server\) Temp Key: \(ECDH, \)\{0,1\}\([^,]*\),.*/\3/p' <<<"$out" | head -1)
+    if [ -n "$g" ]; then echo "$g"; return; fi
+    # OpenSSL 3.0 names no group for an oqs-provider KEM: then it was the
+    # only ML-KEM group the client offered (classical ones are named).
+    while [ $# -gt 0 ]; do [ "$1" = -groups ] && groups=${2:-}; shift; done
+    g=$(tr ':' '\n' <<<"$groups" | grep MLKEM)
+    [ "$(grep -c . <<<"$g")" = 1 ] && echo "$g"
+}
+# no_pq WHAT: the openssl CLI cannot do PQ: SKIP, or FAIL with E2E_REQUIRE_PQ=1
+no_pq() {
+    if [ "${E2E_REQUIRE_PQ:-0}" = 1 ]; then
+        bad "$1: no post-quantum handshake possible (E2E_REQUIRE_PQ=1; OpenSSL >= 3.5 or OPENSSL_MODULES)"
+    else
+        skip "$1 (no PQ-capable openssl CLI)"
+    fi
 }
 # metric HEALTH_PORT NAME: value of one Prometheus sample
 metric() { curl -s --max-time 5 "http://127.0.0.1:$1/metrics" | awk -v n="$2" '$1 == n { print $2 }'; }
@@ -212,7 +240,7 @@ echo "== --require-pq refusals"
 P=$((PORT + 2)) HP=$((PORT + 3))
 { conf "$P" "require_pq = true"; health "$HP"; } >rpq.conf
 if [ "$SERVER_PQ" = 0 ]; then
-    skip "--require-pq refusals (this server build offers no post-quantum group)"
+    no_pq "--require-pq refusals (this server offers no post-quantum group)"
 else
 start rpq; RPQ=$SRV
 if wait_port "$P"; then
@@ -229,7 +257,7 @@ if wait_port "$P"; then
         check "require_pq: PQ-capable client with a classical key share ends on PQ ($got)" \
             '[[ "$got" == *MLKEM* ]]'
     else
-        skip "require_pq HelloRetryRequest to PQ (no PQ-capable openssl CLI)"
+        no_pq "require_pq HelloRetryRequest to PQ"
     fi
 else
     bad "server for the require_pq test did not start"; cat rpq.log
@@ -250,13 +278,15 @@ if wait_port "$P"; then
         'grep -q "TLS key exchange groups: $want\$" groups.log'
     got=$(sgroup "$P" -groups X25519)
     check "classical-only client still served ($got)" '[ "$got" = X25519 ]'
-    if [ "$HAVE_PQ" = 1 ] && openssl_ge_35; then
+    if [ "$HAVE_PQ" != 1 ]; then
+        no_pq "key-share preference checks"
+    elif openssl_ge_35; then
         got=$(sgroup "$P" -groups X25519:X25519MLKEM768)
         check "PQ-capable client sending an X25519 key share ends on PQ ($got)" '[ "$got" = X25519MLKEM768 ]'
         got=$(sgroup "$P" -groups P-256:SecP256r1MLKEM768)
         check "PQ-capable client sending a P-256 key share ends on PQ ($got)" '[ "$got" = SecP256r1MLKEM768 ]'
     else
-        skip "key-share preference checks (need OpenSSL >= 3.5 tuples and a PQ-capable openssl CLI)"
+        skip "key-share preference checks (preference tuples need OpenSSL >= 3.5)"
     fi
 else
     bad "server with the default groups did not start"; cat groups.log
@@ -303,8 +333,10 @@ if [ "$HAVE_PQ" = 1 ] && openssl_ge_35; then
         bad "server with groups = DEFAULT did not start"; cat gdef.log
     fi
     stop "$SRV"
+elif [ "$HAVE_PQ" != 1 ]; then
+    no_pq "groups = DEFAULT"
 else
-    skip "groups = DEFAULT (needs OpenSSL >= 3.5 and a PQ-capable openssl CLI)"
+    skip "groups = DEFAULT (PQ in OpenSSL's DEFAULT list needs OpenSSL >= 3.5)"
 fi
 
 conf $((PORT + 6)) "groups = X25519:P-256
@@ -398,7 +430,7 @@ if wait_port "$P"; then
     if [ "$HAVE_PQ" = 1 ] && [ "$SERVER_PQ" = 1 ]; then
         check "PQ client still served" '[ "$(sgroup "$P" -groups X25519MLKEM768)" = X25519MLKEM768 ]'
     else
-        skip "PQ client still served (needs PQ in the openssl CLI and the server)"
+        no_pq "PQ client still served after the reload"
     fi
 
     sed -i -e '/^min_version = 1.1/d' -e "/^$tighten\$/d" -e "s/^port = $P/port = $((P + 50))/" reload.conf
