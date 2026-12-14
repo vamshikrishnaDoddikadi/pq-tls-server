@@ -1010,7 +1010,7 @@ void mgmt_api_config_put_acl(mgmt_api_ctx_t *ctx) {
     /* Parse entries into a scratch table; nothing changes unless the whole
      * list is valid. */
     static char entries[PQ_MAX_ACL][64];   /* mgmt requests are handled serially */
-    int count = 0, too_many = 0;
+    int count = 0, too_many = 0, has_entries = 0, bad_entries = 0;
     json_parser_t jp;
     jp_init(&jp, ctx->body, ctx->body_len);
 
@@ -1025,13 +1025,15 @@ void mgmt_api_config_put_acl(mgmt_api_ctx_t *ctx) {
             jp_next(&jp); /* colon */
 
             if (strcmp(kbuf, "entries") == 0) {
+                has_entries = 1;
                 t = jp_next(&jp);
-                if (t != JSON_TOK_ARRAY_START) break;
+                if (t != JSON_TOK_ARRAY_START) { bad_entries = 1; break; }
 
                 while (1) {
                     t = jp_next(&jp);
-                    if (t == JSON_TOK_ARRAY_END || t == JSON_TOK_END || t == JSON_TOK_ERROR) break;
-                    if (t != JSON_TOK_STRING) continue;
+                    if (t == JSON_TOK_ARRAY_END) break;
+                    if (t == JSON_TOK_COMMA) continue;
+                    if (t != JSON_TOK_STRING || jp.val_len >= 64) { bad_entries = 1; break; }
                     if (count >= PQ_MAX_ACL) { too_many = 1; break; }
                     jp_string_value(&jp, entries[count], 64);
                     count++;
@@ -1051,6 +1053,19 @@ void mgmt_api_config_put_acl(mgmt_api_ctx_t *ctx) {
                 }
             }
         }
+    }
+
+    if (bad_entries) {
+        send_error(ctx->client_fd, "400 Bad Request",
+                   "entries must be an array of IP addresses or CIDR ranges (strings)");
+        return;
+    }
+    /* Only the mode given: keep the current entries. */
+    if (!has_entries) {
+        pq_conn_manager_config_rdlock(ctx->mgr);
+        count = ctx->config->acl_count;
+        memcpy(entries, ctx->config->acl_entries, sizeof(entries[0]) * (size_t)count);
+        pq_conn_manager_config_unlock(ctx->mgr);
     }
 
     /* Swap the live ACL atomically; an invalid entry leaves it untouched. */
