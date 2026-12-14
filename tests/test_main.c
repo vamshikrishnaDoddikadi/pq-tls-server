@@ -25,6 +25,7 @@ int run_crypto_hpke_tests(void);
 int run_crypto_provider_tests(void);
 int run_server_config_tests(void);
 int run_config_writer_tests(void);
+int run_cert_manager_tests(void);
 
 typedef struct {
     const char *name;
@@ -47,6 +48,7 @@ static const test_suite_t suites[] = {
     { "Crypto: Providers",  run_crypto_provider_tests },
     { "Server Config",      run_server_config_tests },
     { "Config Writer",      run_config_writer_tests },
+    { "Cert Manager",       run_cert_manager_tests },
 };
 
 int main(void) {

@@ -1023,28 +1023,95 @@ void mgmt_api_config_put_acl(mgmt_api_ctx_t *ctx) {
 /* Certificate endpoints                                                     */
 /* ======================================================================== */
 
+static const char *cert_store(const mgmt_api_ctx_t *ctx) {
+    /* set from the config file only; never changed at runtime */
+    return ctx->config->cert_store_path[0] ? ctx->config->cert_store_path : "certs";
+}
+
+/* Files of store entry <name>: <name>.pem (or .crt) and <name>-key.pem
+ * (or <name>.key). The first spelling is used when neither exists. */
+static void store_entry(const char *store, const char *name,
+                        char *cert, size_t clen, char *key, size_t klen) {
+    snprintf(cert, clen, "%s/%s.pem", store, name);
+    if (access(cert, F_OK) != 0) {
+        snprintf(cert, clen, "%s/%s.crt", store, name);
+        if (access(cert, F_OK) != 0) snprintf(cert, clen, "%s/%s.pem", store, name);
+    }
+    snprintf(key, klen, "%s/%s-key.pem", store, name);
+    if (access(key, F_OK) != 0) {
+        snprintf(key, klen, "%s/%s.key", store, name);
+        if (access(key, F_OK) != 0) snprintf(key, klen, "%s/%s-key.pem", store, name);
+    }
+}
+
+static int same_file(const char *a, const char *b) {
+    struct stat sa, sb;
+    return a[0] && b[0] && stat(a, &sa) == 0 && stat(b, &sb) == 0 &&
+           sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+
+/* Would writing these store files overwrite the certificate or key the
+ * server uses (when they live inside the store)? */
+static int clobbers_active(mgmt_api_ctx_t *ctx, const char *cert, const char *key) {
+    pq_conn_manager_config_rdlock(ctx->mgr);
+    const char *ac = ctx->config->cert_file, *ak = ctx->config->key_file;
+    int r = same_file(cert, ac) || same_file(cert, ak) || same_file(key, ac) || same_file(key, ak);
+    pq_conn_manager_config_unlock(ctx->mgr);
+    return r;
+}
+
+/* Name of a store entry from /api/certs/{name}/<action>; 0 if invalid. */
+static int path_cert_name(const mgmt_api_ctx_t *ctx, char *name, size_t cap) {
+    const char *p = ctx->path + strlen("/api/certs/");
+    const char *slash = strchr(p, '/');
+    size_t len = slash ? (size_t)(slash - p) : 0;
+    if (!slash || len == 0 || len > 64 || len >= cap) return 0;
+    memcpy(name, p, len);
+    name[len] = '\0';
+    return validate_path_name(name) && name[0] != '.';
+}
+
+static int mldsa_available(void) {
+    const char *names[] = { "ML-DSA-65", "mldsa65" };
+    for (size_t i = 0; i < 2; i++) {
+        EVP_KEYMGMT *km = EVP_KEYMGMT_fetch(NULL, names[i], NULL);
+        if (km) { EVP_KEYMGMT_free(km); return 1; }
+    }
+    ERR_clear_error();
+    return 0;
+}
+
 void mgmt_api_certs_list(mgmt_api_ctx_t *ctx) {
     if (!require_auth(ctx)) return;
 
-    const char *store = ctx->config->cert_store_path;
-    if (!store[0]) store = "certs";
-
-    cert_info_t certs[CERT_MAX_STORE];
+    const char *store = cert_store(ctx);
+    size_t cap = (size_t)(CERT_MAX_STORE + 1) * 4096;
+    cert_info_t *certs = calloc(CERT_MAX_STORE, sizeof(*certs));
+    char *buf = malloc(cap);
+    if (!certs || !buf) {
+        free(certs);
+        free(buf);
+        send_error(ctx->client_fd, "503 Service Unavailable", "Out of memory");
+        return;
+    }
     int count = cert_list_store(store, certs, CERT_MAX_STORE);
 
     /* Also include the active server cert */
+    char cert_file[PQ_MAX_PATH];
+    pq_conn_manager_config_rdlock(ctx->mgr);
+    snprintf(cert_file, sizeof(cert_file), "%s", ctx->config->cert_file);
+    pq_conn_manager_config_unlock(ctx->mgr);
     cert_info_t active;
-    int has_active = (cert_parse_pem_file(ctx->config->cert_file, &active) == 0);
+    int has_active = (cert_parse_pem_file(cert_file, &active) == 0);
 
-    char buf[16384];
     json_builder_t jb;
-    jb_init(&jb, buf, sizeof(buf));
+    jb_init(&jb, buf, cap);
     jb_object_start(&jb);
 
     if (has_active) {
         jb_key(&jb, "active");
         jb_object_start(&jb);
-        jb_key_str(&jb, "file", ctx->config->cert_file);
+        jb_key_str(&jb, "file", cert_file);
         jb_key_str(&jb, "subject", active.subject);
         jb_key_str(&jb, "issuer", active.issuer);
         jb_key_str(&jb, "not_after", active.not_after);
@@ -1056,15 +1123,32 @@ void mgmt_api_certs_list(mgmt_api_ctx_t *ctx) {
         jb_object_end(&jb);
     }
 
+    jb_key_str(&jb, "store_dir", store);
+    jb_key(&jb, "key_types");          /* accepted by /api/certs/generate */
+    jb_array_start(&jb);
+    jb_val_str(&jb, "ecdsa");
+    jb_val_str(&jb, "rsa");
+    if (mldsa_available()) jb_val_str(&jb, "mldsa65");
+    jb_array_end(&jb);
+
     jb_key(&jb, "store");
     jb_array_start(&jb);
     for (int i = 0; i < count; i++) {
+        char name[256], cpath[PATH_MAX], kpath[PATH_MAX];
+        snprintf(name, sizeof(name), "%s", certs[i].filename);
+        char *dot = strrchr(name, '.');
+        if (dot) *dot = '\0';
+        store_entry(store, name, cpath, sizeof(cpath), kpath, sizeof(kpath));
+
         jb_object_start(&jb);
         jb_key_str(&jb, "filename", certs[i].filename);
+        jb_key_str(&jb, "name", name);
+        jb_key_bool(&jb, "has_key", access(kpath, F_OK) == 0);
         jb_key_str(&jb, "subject", certs[i].subject);
         jb_key_str(&jb, "issuer", certs[i].issuer);
         jb_key_str(&jb, "not_after", certs[i].not_after);
         jb_key_str(&jb, "key_type", certs[i].key_type);
+        jb_key_str(&jb, "sig_algo", certs[i].sig_algo);
         jb_key_str(&jb, "fingerprint", certs[i].fingerprint);
         jb_key_int(&jb, "days_remaining", certs[i].days_remaining);
         jb_key_bool(&jb, "self_signed", certs[i].is_self_signed);
@@ -1073,16 +1157,19 @@ void mgmt_api_certs_list(mgmt_api_ctx_t *ctx) {
     jb_array_end(&jb);
 
     jb_object_end(&jb);
-    jb_finish(&jb);
-
-    send_json(ctx->client_fd, "200 OK", buf);
+    if (jb_finish(&jb) == 0)
+        send_error(ctx->client_fd, "500 Internal Server Error", "Certificate list too large");
+    else
+        send_json(ctx->client_fd, "200 OK", buf);
+    free(buf);
+    free(certs);
 }
 
 void mgmt_api_certs_generate(mgmt_api_ctx_t *ctx) {
     if (!require_auth(ctx)) return;
 
     char cn[128] = {0}, org[128] = {0}, country[8] = {0};
-    char key_type[16] = "rsa", sans[512] = {0};
+    char key_type[16] = "ecdsa", sans[1024] = {0};
     long days = 365;
 
     json_extract_string(ctx->body, "cn", cn, sizeof(cn));
@@ -1096,34 +1183,54 @@ void mgmt_api_certs_generate(mgmt_api_ctx_t *ctx) {
         send_error(ctx->client_fd, "400 Bad Request", "Common Name (cn) is required");
         return;
     }
-    if (!validate_path_name(cn)) {
-        send_error(ctx->client_fd, "400 Bad Request", "Invalid common name for filename");
+    /* The CN names the files in the store. */
+    if (strlen(cn) > 64 || !validate_path_name(cn) || cn[0] == '.') {
+        send_error(ctx->client_fd, "400 Bad Request",
+                   "Invalid common name: 1-64 letters, digits, '-', '_' or '.' (it names the files)");
+        return;
+    }
+    if (!valid_text(org) || !valid_text(sans) || days < 1 || days > 3650) {
+        send_error(ctx->client_fd, "400 Bad Request",
+                   days < 1 || days > 3650 ? "days must be 1-3650" : "Invalid characters");
         return;
     }
 
-    const char *store = ctx->config->cert_store_path;
-    if (!store[0]) store = "certs";
-
-    char cert_path[2048], key_path[2048];
+    const char *store = cert_store(ctx);
+    char cert_path[PATH_MAX], key_path[PATH_MAX], err[1024];
     snprintf(cert_path, sizeof(cert_path), "%s/%s.pem", store, cn);
     snprintf(key_path, sizeof(key_path), "%s/%s-key.pem", store, cn);
-
-    if (cert_generate_self_signed(cn, org[0] ? org : NULL,
-                                   country[0] ? country : NULL,
-                                   key_type, (int)days,
-                                   sans[0] ? sans : NULL,
-                                   cert_path, key_path) != 0) {
-        send_error(ctx->client_fd, "500 Internal Server Error", "Certificate generation failed");
+    if (clobbers_active(ctx, cert_path, key_path)) {
+        send_error(ctx->client_fd, "409 Conflict",
+                   "That name is the certificate the server is using; choose another name");
+        return;
+    }
+    if (cert_store_ensure(store, err, sizeof(err)) != CERT_OK) {
+        send_error_fmt(ctx->client_fd, "500 Internal Server Error", "Not generated: %s", err);
         return;
     }
 
-    char buf[512];
+    int rc = cert_generate_self_signed(cn, org, country, key_type, (int)days,
+                                       sans[0] ? sans : NULL, cert_path, key_path,
+                                       err, sizeof(err));
+    if (rc != CERT_OK) {
+        send_error_fmt(ctx->client_fd, rc == CERT_ERR_INPUT ? "400 Bad Request"
+                                                             : "500 Internal Server Error",
+                       "Not generated: %s", err);
+        return;
+    }
+
+    cert_info_t info;
+    if (cert_parse_pem_file(cert_path, &info) != 0) memset(&info, 0, sizeof(info));
+    char buf[4096];
     json_builder_t jb;
     jb_init(&jb, buf, sizeof(buf));
     jb_object_start(&jb);
     jb_key_str(&jb, "status", "ok");
+    jb_key_str(&jb, "name", cn);
     jb_key_str(&jb, "cert_file", cert_path);
     jb_key_str(&jb, "key_file", key_path);
+    jb_key_str(&jb, "key_type", info.key_type);
+    jb_key_str(&jb, "sig_algo", info.sig_algo);
     jb_object_end(&jb);
     jb_finish(&jb);
     send_json(ctx->client_fd, "200 OK", buf);
@@ -1132,107 +1239,173 @@ void mgmt_api_certs_generate(mgmt_api_ctx_t *ctx) {
 void mgmt_api_certs_upload(mgmt_api_ctx_t *ctx) {
     if (!require_auth(ctx)) return;
 
-    /* For simplicity, accept JSON with base64/PEM content */
     char name[128] = {0};
     json_extract_string(ctx->body, "name", name, sizeof(name));
     if (!name[0]) {
         send_error(ctx->client_fd, "400 Bad Request", "Certificate name is required");
         return;
     }
-    if (!validate_path_name(name)) {
-        send_error(ctx->client_fd, "400 Bad Request", "Invalid certificate name");
+    if (strlen(name) > 64 || !validate_path_name(name) || name[0] == '.') {
+        send_error(ctx->client_fd, "400 Bad Request",
+                   "Invalid certificate name: 1-64 letters, digits, '-', '_' or '.'");
         return;
     }
 
-    /* Find cert_pem and key_pem in body */
-    char cert_pem[8192] = {0}, key_pem[8192] = {0};
-    json_extract_string(ctx->body, "cert_pem", cert_pem, sizeof(cert_pem));
-    json_extract_string(ctx->body, "key_pem", key_pem, sizeof(key_pem));
+    /* A string in the body is never longer than the body, so these buffers
+     * cannot truncate a PEM (post-quantum certificates exceed 8 KB). */
+    size_t cap = ctx->body_len + 1;
+    char *cert_pem = calloc(1, cap), *key_pem = calloc(1, cap);
+    if (!cert_pem || !key_pem) {
+        free(cert_pem);
+        free(key_pem);
+        send_error(ctx->client_fd, "503 Service Unavailable", "Out of memory");
+        return;
+    }
+    json_extract_string(ctx->body, "cert_pem", cert_pem, cap);
+    json_extract_string(ctx->body, "key_pem", key_pem, cap);
+    size_t cert_len = strlen(cert_pem), key_len = strlen(key_pem);
 
-    if (!cert_pem[0]) {
+    const char *store = cert_store(ctx);
+    char cert_path[PATH_MAX], key_path[PATH_MAX], err[1024];
+    snprintf(cert_path, sizeof(cert_path), "%s/%s.pem", store, name);
+    snprintf(key_path, sizeof(key_path), "%s/%s-key.pem", store, name);
+
+    if (!cert_len) {
         send_error(ctx->client_fd, "400 Bad Request", "cert_pem is required");
-        return;
+    } else if (cert_check_pem(cert_pem, cert_len, key_len ? key_pem : NULL, key_len,
+                              err, sizeof(err)) != CERT_OK) {
+        send_error_fmt(ctx->client_fd, "400 Bad Request", "Not uploaded: %s", err);
+    } else if (clobbers_active(ctx, cert_path, key_path)) {
+        send_error(ctx->client_fd, "409 Conflict",
+                   "That name is the certificate the server is using; choose another name");
+    } else {
+        int rc = cert_save_upload(store, name, cert_pem, cert_len,
+                                  key_len ? key_pem : NULL, key_len, err, sizeof(err));
+        if (rc != CERT_OK) {
+            send_error_fmt(ctx->client_fd, rc == CERT_ERR_INPUT ? "400 Bad Request"
+                                                                 : "500 Internal Server Error",
+                           "Not uploaded: %s", err);
+        } else {
+            char buf[4096];
+            json_builder_t jb;
+            jb_init(&jb, buf, sizeof(buf));
+            jb_object_start(&jb);
+            jb_key_str(&jb, "status", "ok");
+            jb_key_str(&jb, "name", name);
+            jb_key_str(&jb, "cert_file", cert_path);
+            jb_key_str(&jb, "key_file", key_len ? key_path : "");
+            jb_object_end(&jb);
+            jb_finish(&jb);
+            send_json(ctx->client_fd, "200 OK", buf);
+        }
     }
-
-    const char *store = ctx->config->cert_store_path;
-    if (!store[0]) store = "certs";
-
-    if (cert_save_upload(store, name, cert_pem, strlen(cert_pem),
-                         key_pem[0] ? key_pem : NULL,
-                         key_pem[0] ? strlen(key_pem) : 0) != 0) {
-        send_error(ctx->client_fd, "500 Internal Server Error", "Upload failed");
-        return;
-    }
-
-    send_json(ctx->client_fd, "200 OK", "{\"status\":\"ok\"}");
+    OPENSSL_cleanse(key_pem, cap);
+    free(cert_pem);
+    free(key_pem);
 }
 
+/* Install a store certificate as the server certificate: validate the pair,
+ * back up the files in use, replace them, reload TLS, and put the backups
+ * back if the reload fails. The answer says what really happened. */
 void mgmt_api_certs_apply(mgmt_api_ctx_t *ctx) {
     if (!require_auth(ctx)) return;
 
-    /* Extract cert name from path: /api/certs/{name}/apply */
-    const char *p = ctx->path + strlen("/api/certs/");
     char name[256];
-    const char *slash = strchr(p, '/');
-    if (slash) {
-        size_t len = (size_t)(slash - p);
-        if (len >= sizeof(name)) len = sizeof(name) - 1;
-        memcpy(name, p, len);
-        name[len] = '\0';
-    } else {
-        send_error(ctx->client_fd, "400 Bad Request", "Invalid path");
-        return;
-    }
-    if (!validate_path_name(name)) {
+    if (!path_cert_name(ctx, name, sizeof(name))) {
         send_error(ctx->client_fd, "400 Bad Request", "Invalid certificate name");
         return;
     }
 
-    const char *store = ctx->config->cert_store_path;
-    if (!store[0]) store = "certs";
+    const char *store = cert_store(ctx);
+    char cert_src[PATH_MAX], key_src[PATH_MAX], err[1024];
+    char cert_dst[PQ_MAX_PATH], key_dst[PQ_MAX_PATH];
+    store_entry(store, name, cert_src, sizeof(cert_src), key_src, sizeof(key_src));
+    pq_conn_manager_config_rdlock(ctx->mgr);
+    snprintf(cert_dst, sizeof(cert_dst), "%s", ctx->config->cert_file);
+    snprintf(key_dst, sizeof(key_dst), "%s", ctx->config->key_file);
+    pq_conn_manager_config_unlock(ctx->mgr);
 
-    char cert_src[2048], key_src[2048];
-    snprintf(cert_src, sizeof(cert_src), "%s/%s.pem", store, name);
-    snprintf(key_src, sizeof(key_src), "%s/%s-key.pem", store, name);
-
-    if (cert_apply(cert_src, key_src,
-                   ctx->config->cert_file, ctx->config->key_file) != 0) {
-        send_error(ctx->client_fd, "500 Internal Server Error", "Certificate apply failed");
+    if (access(cert_src, F_OK) != 0) {
+        send_error_fmt(ctx->client_fd, "404 Not Found",
+                       "No certificate %s.pem in the certificate store %s", name, store);
+        return;
+    }
+    if (access(key_src, F_OK) != 0) {
+        send_error_fmt(ctx->client_fd, "400 Bad Request",
+                       "Not applied: no private key %s-key.pem in the certificate store %s "
+                       "(upload the key together with the certificate)", name, store);
+        return;
+    }
+    if (strcmp(cert_dst, key_dst) == 0 || same_file(cert_dst, key_dst)) {
+        send_error(ctx->client_fd, "409 Conflict",
+                   "Not applied: the server's certificate and key are one file; configure "
+                   "separate [tls] cert and key files to use this");
+        return;
+    }
+    int rc = cert_check_files(cert_src, key_src, err, sizeof(err));
+    if (rc != CERT_OK) {
+        send_error_fmt(ctx->client_fd, rc == CERT_ERR_INPUT ? "400 Bad Request"
+                                                             : "500 Internal Server Error",
+                       "Not applied: %s", err);
+        return;
+    }
+    if (cert_apply(cert_src, key_src, cert_dst, key_dst, err, sizeof(err)) != CERT_OK) {
+        send_error_fmt(ctx->client_fd, "500 Internal Server Error",
+                       "Not applied: %s (the certificate in use was not changed)", err);
         return;
     }
 
-    /* Trigger TLS reload */
-    pq_conn_manager_reload(ctx->mgr);
+    char buf[8192];
+    json_builder_t jb;
+    jb_init(&jb, buf, sizeof(buf));
+    jb_object_start(&jb);
+    if (pq_conn_manager_reload(ctx->mgr) != 0) {
+        int restored = cert_restore_backup(cert_dst, key_dst, err, sizeof(err)) == CERT_OK;
+        char msg[6144];
+        if (restored)
+            snprintf(msg, sizeof(msg), "Not applied: the TLS configuration rejected the new "
+                     "certificate (details in the server log); the previous certificate was "
+                     "restored and is still in use");
+        else
+            snprintf(msg, sizeof(msg), "The TLS configuration rejected the new certificate, "
+                     "and restoring the previous files failed (%s). The server still uses the "
+                     "previous certificate, but %s and %s now hold the new one; the previous "
+                     "files are %s.bak and %s.bak", err, cert_dst, key_dst, cert_dst, key_dst);
+        jb_key_str(&jb, "error", msg);
+        jb_key_bool(&jb, "reloaded", 0);
+        jb_key_bool(&jb, "restored", restored);
+        jb_object_end(&jb);
+        jb_finish(&jb);
+        send_json(ctx->client_fd, restored ? "422 Unprocessable Entity"
+                                           : "500 Internal Server Error", buf);
+        return;
+    }
 
-    send_json(ctx->client_fd, "200 OK", "{\"status\":\"ok\",\"reloaded\":true}");
+    char bak[PQ_MAX_PATH + 8];
+    jb_key_str(&jb, "status", "ok");
+    jb_key_bool(&jb, "reloaded", 1);
+    jb_key_str(&jb, "cert_file", cert_dst);
+    jb_key_str(&jb, "key_file", key_dst);
+    snprintf(bak, sizeof(bak), "%s.bak", cert_dst);
+    jb_key_str(&jb, "backup_cert", bak);
+    snprintf(bak, sizeof(bak), "%s.bak", key_dst);
+    jb_key_str(&jb, "backup_key", bak);
+    jb_object_end(&jb);
+    jb_finish(&jb);
+    send_json(ctx->client_fd, "200 OK", buf);
 }
 
 void mgmt_api_certs_details(mgmt_api_ctx_t *ctx) {
     if (!require_auth(ctx)) return;
 
-    /* Extract cert name from path: /api/certs/{name}/details */
-    const char *p = ctx->path + strlen("/api/certs/");
     char name[256];
-    const char *slash = strchr(p, '/');
-    if (slash) {
-        size_t len = (size_t)(slash - p);
-        if (len >= sizeof(name)) len = sizeof(name) - 1;
-        memcpy(name, p, len);
-        name[len] = '\0';
-    } else {
-        send_error(ctx->client_fd, "400 Bad Request", "Invalid path");
-        return;
-    }
-    if (!validate_path_name(name)) {
+    if (!path_cert_name(ctx, name, sizeof(name))) {
         send_error(ctx->client_fd, "400 Bad Request", "Invalid certificate name");
         return;
     }
 
-    const char *store = ctx->config->cert_store_path;
-    if (!store[0]) store = "certs";
-
-    char cert_path[2048];
-    snprintf(cert_path, sizeof(cert_path), "%s/%s.pem", store, name);
+    char cert_path[PATH_MAX], key_path[PATH_MAX];
+    store_entry(cert_store(ctx), name, cert_path, sizeof(cert_path), key_path, sizeof(key_path));
 
     cert_info_t info;
     if (cert_parse_pem_file(cert_path, &info) != 0) {
@@ -1240,11 +1413,12 @@ void mgmt_api_certs_details(mgmt_api_ctx_t *ctx) {
         return;
     }
 
-    char buf[2048];
+    char buf[4096];
     json_builder_t jb;
     jb_init(&jb, buf, sizeof(buf));
     jb_object_start(&jb);
     jb_key_str(&jb, "filename", info.filename);
+    jb_key_bool(&jb, "has_key", access(key_path, F_OK) == 0);
     jb_key_str(&jb, "subject", info.subject);
     jb_key_str(&jb, "issuer", info.issuer);
     jb_key_str(&jb, "not_before", info.not_before);
