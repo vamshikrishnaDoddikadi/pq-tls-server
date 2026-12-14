@@ -5,7 +5,8 @@
 # edge cases, session resumption across reloads, daemon mode and the CLI.
 #
 # Usage: tests/e2e/tls.sh [path/to/pq-tls-server]
-# Ports: E2E_PORT (default 25020) .. E2E_PORT+19, E2E_BACKEND_PORT (25060).
+# Ports: E2E_PORT (default 25020) .. E2E_PORT+14, E2E_BACKEND_PORT (25060);
+# all servers bind 127.0.0.1.
 # Requires: openssl CLI, curl, python3. Checks that need a PQ-capable
 # openssl CLI (OpenSSL >= 3.5 or oqs-provider via OPENSSL_MODULES) are
 # skipped without one.
