@@ -103,6 +103,8 @@ as_user cmake --build "$BUILD" -j "$(nproc 2>/dev/null || echo 4)"
 
 info "Installing the server and liboqs into $PREFIX"
 cmake --install "$BUILD" --prefix "$PREFIX" --component runtime
+# cmake --install wrote its manifest into the (user's) build directory.
+chown --reference="$BUILD" "$BUILD"/install_manifest*.txt 2>/dev/null || true
 command -v ldconfig >/dev/null && ldconfig
 
 UNIT_ENV=""

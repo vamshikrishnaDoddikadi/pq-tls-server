@@ -202,10 +202,16 @@ run_tls_bench() {
         SERVER_PID=""
         return 0
     fi
-    negotiated=$(echo | timeout 10 openssl s_client -connect "127.0.0.1:${SERVER_PORT}" \
-        -groups "${group}" "${PROVIDER_ARGS[@]}" 2>&1 |
-        sed -n -e 's/^Negotiated TLS1.3 group: //p' -e 's/^\(Server\|Peer\) Temp Key: \([^,]*\).*/\2/p' |
-        head -1) || true
+    local hs
+    hs=$(echo | timeout 10 openssl s_client -connect "127.0.0.1:${SERVER_PORT}" \
+        -groups "${group}" "${PROVIDER_ARGS[@]}" 2>&1) || true
+    negotiated=$(sed -n -e 's/^Negotiated TLS1.3 group: //p' \
+        -e 's/^\(Server\|Peer\) Temp Key: \([^,]*\).*/\2/p' <<<"${hs}" | head -1)
+    # OpenSSL < 3.5 does not print KEM groups; the server offers only
+    # ${group}, so a completed TLS 1.3 handshake used it.
+    if [[ -z "${negotiated}" ]] && grep -q '^New, TLSv1.3, Cipher is TLS_' <<<"${hs}"; then
+        negotiated="${group}"
+    fi
     printf '{\n    "group": "%s",\n    "negotiated": "%s",\n    "seconds": %s,\n    "server_port": %s,\n    "timestamp": "%s"\n}\n' \
         "${group}" "${negotiated:-none}" "${secs}" "${SERVER_PORT}" "$(date -Iseconds)" \
         >"${out}/config.json"
