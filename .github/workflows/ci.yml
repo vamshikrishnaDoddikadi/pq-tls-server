@@ -62,8 +62,13 @@ jobs:
           path: vendor
           key: deps-${{ matrix.container || 'ubuntu-24.04' }}-provider-${{ matrix.provider }}-${{ hashFiles('scripts/deps.env', 'scripts/build-deps.sh') }}
 
-      - name: Build pinned dependencies (liboqs, oqs-provider, Chart.js)
+      - name: Build pinned dependencies (liboqs, oqs-provider)
         run: scripts/build-deps.sh ${{ !matrix.provider && '--no-provider' || '' }}
+
+      - name: Verify the committed Chart.js
+        run: |
+          . scripts/deps.env
+          echo "$CHARTJS_SHA256  src/mgmt/static/vendor/chart.min.js" | sha256sum -c -
 
       - name: Embed dashboard assets
         run: bash tools/embed_assets.sh
@@ -85,6 +90,18 @@ jobs:
           fi
           export LD_LIBRARY_PATH="$PWD/vendor/liboqs/lib"
           tests/e2e/e2e.sh build/bin/pq-tls-server
+
+      # Fails (instead of skipping) when no post-quantum handshake happened,
+      # e.g. with a wrong OPENSSL_MODULES on the OpenSSL 3.0 legs. Also
+      # checks cmake --install, the systemd unit, the helper scripts and
+      # (where helm is installed) the Helm chart.
+      - name: Packaging checks (a PQ handshake is required)
+        run: |
+          if [ "${{ matrix.provider }}" = "true" ]; then
+            export OPENSSL_MODULES="$PWD/vendor/oqs-provider/build/lib"
+          fi
+          export LD_LIBRARY_PATH="$PWD/vendor/liboqs/lib"
+          E2E_REQUIRE_PQ=1 tests/e2e/packaging.sh build/bin/pq-tls-server
 
       - name: Benchmark smoke test
         run: ./build/bin/pq-tls-server benchmark --iterations 20
@@ -115,26 +132,57 @@ jobs:
             -i src/mgmt/static_assets.c \
             src tests
 
+  # Actions in this job are pinned by commit (it holds the registry
+  # credentials); Dependabot keeps the pins current.
   docker:
-    name: Docker image
+    name: Docker image, compose and Helm chart
     runs-on: ubuntu-24.04
     needs: build-test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Verify the committed Chart.js
+        run: |
+          . scripts/deps.env
+          echo "$CHARTJS_SHA256  src/mgmt/static/vendor/chart.min.js" | sha256sum -c -
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      # The image build runs the unit and end-to-end suites against
+      # OpenSSL 3.5's native ML-KEM before producing the runtime stage.
+      - name: Build the image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          load: true
+          tags: pq-tls-server:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # The runner's openssl (3.0) cannot offer the ML-KEM groups.
+      - name: OpenSSL 3.5 client for the PQ checks
+        run: |
+          printf 'FROM debian:trixie-slim\nRUN apt-get update && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/*\n' |
+            docker build -t pq-openssl:ci -
+
+      - name: Test the runtime image, docker-compose.yml and the Helm chart
+        run: |
+          E2E_REQUIRE_PQ=1 PKG_IMAGE=pq-tls-server:ci PKG_OPENSSL_IMAGE=pq-openssl:ci \
+            PKG_SECTIONS="helm docker compose helm-pod" tests/e2e/packaging.sh
 
       - name: Log in to Docker Hub
         if: github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/v'))
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
+      # Image name and the v<version> tags match the Helm chart's default
+      # (image.repository, appVersion).
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: vamshikrishna/pq-tls-server
           tags: |
@@ -143,15 +191,12 @@ jobs:
             type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
             type=sha,prefix=git-
 
-      # The image build runs the unit and end-to-end suites against
-      # OpenSSL 3.5's native ML-KEM before producing the runtime stage.
-      - name: Build (and push on the default branch / tags)
-        uses: docker/build-push-action@v6
+      - name: Push (default branch and tags; same build, from the cache)
+        if: github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/v'))
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
-          load: ${{ github.event_name == 'pull_request' }}
-          push: ${{ github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/v')) }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
