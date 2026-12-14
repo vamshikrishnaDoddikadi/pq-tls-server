@@ -1,8 +1,8 @@
 # PQ-TLS Server — Installation & Usage Guide
 
-[![Version](https://img.shields.io/badge/version-2.3.0-blue.svg)]()
+[![Version](https://img.shields.io/badge/version-2.3.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Post-Quantum](https://img.shields.io/badge/Post--Quantum-ML--KEM--768-purple.svg)]()
+[![Post-Quantum](https://img.shields.io/badge/Post--Quantum-ML--KEM--768-purple.svg)](https://csrc.nist.gov/pubs/fips/203/final)
 
 > Guide to installing, configuring, and deploying the Post-Quantum TLS Termination Reverse Proxy.
 
@@ -157,8 +157,11 @@ cmake --build build -j
 # or with Ninja: cmake -S . -B build -GNinja -DCMAKE_BUILD_TYPE=Release && ninja -C build
 ```
 
-CMake finds liboqs in `vendor/liboqs` (else on the system; `-DOQS_LIBRARY=...
--DOQS_INCLUDE_DIR=...` point it elsewhere). The binaries are in `build/bin/`:
+CMake finds liboqs in `vendor/liboqs` (else on the system). To point it
+elsewhere, give the library file and the include directory, e.g. for
+dependencies built with `VENDOR_DIR=$HOME/pq-vendor scripts/build-deps.sh`:
+`-DOQS_LIBRARY=$HOME/pq-vendor/liboqs/lib/liboqs.so
+-DOQS_INCLUDE_DIR=$HOME/pq-vendor/liboqs/include`. The binaries are in `build/bin/`:
 `pq-tls-server`, `bench_runner`, `pq-tls-tests` and `pq-tls-registry-tests`.
 They find `vendor/liboqs` through their RUNPATH, so no `LD_LIBRARY_PATH` is
 needed. `-DCMAKE_BUILD_TYPE=Debug` enables ASan and UBSan.
@@ -191,12 +194,13 @@ openssl s_client -connect localhost:8443 -groups X25519MLKEM768 \
 #   [INFO] TLS key exchange groups: X25519MLKEM768:SecP256r1MLKEM768/X25519:P-256
 # and each handshake: [INFO] Handshake OK ... group=X25519MLKEM768 pq=yes
 
-curl -s http://localhost:9090/api/stats    # "pq_available":true, "pq_negotiations":N
+curl -s http://localhost:9090/api/stats    # "pq_available":true; "pq_negotiations" counts PQ handshakes
 ```
 
 > **No PQ group offered:** the log then says `POST-QUANTUM KEY EXCHANGE IS NOT
 > AVAILABLE`. Check that oqsprovider.so exists and that
-> `ldd .../oqsprovider.so` shows no missing libraries.
+> `ldd vendor/oqs-provider/build/lib/oqsprovider.so` (installed:
+> `ldd /usr/local/lib/ossl-modules/oqsprovider.so`) shows no missing libraries.
 
 #### Step 4: Generate certificates
 
@@ -290,7 +294,10 @@ copies the mounted file to `/var/lib/pq-tls-server/pq-tls-server.conf` and runs
 the server with that copy, where the dashboard saves the admin account and
 settings. With a named volume on `/var/lib/pq-tls-server`, later edits of the
 mounted file apply only after you delete that copy. To run with your own
-writable file directly, pass `--config /path/to/file`.
+writable file directly, mount its directory and pass the path inside the
+container, e.g. `-v ./pq-conf:/srv/pq-conf` and
+`--config /srv/pq-conf/pq-tls-server.conf` (the container user must be able
+to write that directory: a save replaces the file).
 
 ---
 
@@ -342,10 +349,11 @@ This script:
 1. Builds the pinned dependencies (with oqs-provider on OpenSSL < 3.5) and the
    server as the calling user, in `vendor/` and `build-install/` (it always
    builds; the checkout gets no root-owned files)
-2. Installs `<prefix>/bin/pq-tls-server` and `<prefix>/lib/liboqs.so*` (the
-   binary finds liboqs through RUNPATH `$ORIGIN/../lib`)
-3. On OpenSSL < 3.5, installs `<prefix>/lib/ossl-modules/oqsprovider.so` and
-   sets `Environment=OPENSSL_MODULES` in the unit
+2. Installs `/usr/local/bin/pq-tls-server` and `/usr/local/lib/liboqs.so*`
+   (with `--prefix`, the same paths under that directory; the binary finds
+   liboqs through RUNPATH `$ORIGIN/../lib`)
+3. On OpenSSL < 3.5, installs `/usr/local/lib/ossl-modules/oqsprovider.so` and
+   sets `Environment=OPENSSL_MODULES=/usr/local/lib/ossl-modules` in the unit
 4. Creates the system user `pq-tls`
 5. Creates `/etc/pq-tls-server` and `certs/` (root:pq-tls 0770: first-run setup
    and dashboard settings rewrite the config) and `/var/log/pq-tls-server`
@@ -540,8 +548,9 @@ bind = 127.0.0.1               # --mgmt-bind; address of the [health] port
                                # a leftover line still decides the address and
                                # startup warns
 # admin_user = admin           # written by first-run setup
-# admin_pass_hash = ...        # PBKDF2-SHA256 (600000 iterations), written by setup
-# totp_secret = ...            # base32; enables 2FA for the dashboard login
+# admin_pass_hash =            # PBKDF2-SHA256 (600000 iterations), written by setup
+# totp_secret =                # base32, e.g. from: head -c 20 /dev/urandom | base32;
+                               # enables 2FA for the dashboard login
 cert_store = certs             # directory for certificates managed from the
                                # dashboard; relative to the start directory
                                # (also in daemon mode; /etc/pq-tls-server under
@@ -549,7 +558,8 @@ cert_store = certs             # directory for certificates managed from the
 ```
 
 Applying a certificate from the dashboard needs write access to the directory
-of `[tls] cert`/`key` (it writes `<file>.bak` there, and temporary files next
+of `[tls] cert`/`key` (it writes the backups there, `server.crt.bak` and
+`server.key.bak` for `server.crt` and `server.key`, and temporary files next
 to the file it replaces). If cert/key are symlinks (certbot's `live/` layout),
 the link targets are replaced and the symlinks stay, so their directory needs
 write access too.
@@ -595,10 +605,15 @@ a message (exit 1).
 ```bash
 # Benchmark what TLS uses (key exchange per group, signatures, TLS 1.3 handshakes)
 pq-tls-server benchmark [--iterations N] [--warmup N] [--handshakes N] [--format table|json|csv] [--impl auto|openssl|liboqs|all]
+pq-tls-server benchmark --iterations 5000 --format json > benchmark.json   # for example
 
 # Benchmark the crypto-agility registry providers
 pq-tls-server agility [-n N] [-w N] [-r N] [-c CPU] [-o file.csv] [-j file.json] [-v]
+pq-tls-server agility -n 1000 -r 3 -j agility.json                          # for example
 ```
+
+`pq-tls-server benchmark --help` and `pq-tls-server agility --help` explain
+each option.
 
 ### Backend address formats
 
@@ -630,7 +645,7 @@ Add post-quantum TLS to any existing HTTP server without code changes:
 node app.js &
 
 # PQ-TLS proxy in front of it
-pq-tls-server --cert server.crt --key server.key --backend 127.0.0.1:3000
+pq-tls-server --cert certs/server.crt --key certs/server.key --backend 127.0.0.1:3000
 ```
 
 Works with any HTTP/1.x server (Node.js, Python, Go, Ruby, Java, ...). Use
@@ -642,7 +657,7 @@ Distribute traffic across multiple backend instances with weighted round-robin a
 
 ```bash
 pq-tls-server \
-    --cert server.crt --key server.key \
+    --cert certs/server.crt --key certs/server.key \
     --backend '10.0.0.1:8080;weight=3' \
     --backend '10.0.0.2:8080;weight=2' \
     --backend '10.0.0.3:8080;weight=1' \
@@ -670,14 +685,16 @@ services:
       - ./certs:/etc/pq-tls-server/certs:ro
     command: ["--backend", "app:3000"]
 
-  app:
-    image: your-app:latest
+  app:                         # example app: a Python web server on port 3000
+    image: python:3-alpine
+    command: ["python3", "-m", "http.server", "3000"]
     expose:
       - "3000"
 ```
 
 In Kubernetes, deploy as a sidecar in the same pod — the proxy connects to
-`localhost:<port>` — or use the Helm chart in `deploy/helm`.
+the app over `localhost` (`--backend 127.0.0.1:3000`) — or use the Helm chart
+in `deploy/helm`.
 
 ### API Gateway with Rate Limiting + ACLs
 
@@ -685,7 +702,7 @@ Protect your API with per-client rate limiting and CIDR-based access control:
 
 ```bash
 pq-tls-server \
-    --cert server.crt --key server.key \
+    --cert certs/server.crt --key certs/server.key \
     --backend 127.0.0.1:8080 \
     --rate-limit 50 \
     --health-port 9090
@@ -706,7 +723,8 @@ burst = 100
 
 The ACL and the rate limiter apply to the TLS port only. The management port
 (`--health-port`) binds 127.0.0.1 by default; if you expose it with
-`[mgmt] bind`, limit it with `[mgmt] allow = <CIDR>`. Rate limits and ACLs can
+`[mgmt] bind`, limit it with `[mgmt] allow = 10.0.0.0/8` (an address or CIDR
+range). Rate limits and ACLs can
 also be changed at runtime through the management dashboard — changes apply
 instantly without restart.
 
@@ -737,14 +755,16 @@ iterations}], skipped}`. The CSV keeps the columns
 The management dashboard is a browser-based UI served on the health port. Enable it with:
 
 ```bash
-pq-tls-server --health-port 9090 ...
+pq-tls-server --cert certs/server.crt --key certs/server.key \
+    --backend 127.0.0.1:8080 --health-port 9090
 ```
 
 The port speaks plain HTTP and binds 127.0.0.1 unless `[mgmt] bind` /
 `--mgmt-bind` says otherwise. If you expose it, restrict it with
 `[mgmt] allow` or a firewall, or put it behind an authenticating TLS reverse
 proxy. A dashboard reached by a host name (directly, or through a reverse
-proxy or ingress) needs `[mgmt] origin = https://that-name`: logins and API
+proxy or ingress) needs that name as an origin, e.g.
+`[mgmt] origin = https://admin.example.com`: logins and API
 requests without a session are answered only for an IP address, `localhost`
 or an `[mgmt] origin` host (`421` otherwise), and behind a proxy that rewrites
 Host and sends no X-Forwarded-Host (nginx `proxy_pass` and Apache defaults)
@@ -755,8 +775,9 @@ leaves only `/health` and `/metrics` on the port.
 
 On your first visit to **http://localhost:9090**, a setup wizard guides you
 through creating an admin account. It asks for the one-time setup token from
-the server log (a WARN line ending in "admin account: <32 hex characters>",
-also in the `-l` file, in JSON logs and in daemon mode, at any log level).
+the server log (a WARN line that begins "First-run setup: open the
+management dashboard" and ends with the token, 32 hex characters; also in the
+`-l` file, in JSON logs and in daemon mode, at any log level).
 The wizard only creates the admin account; TLS and upstream settings stay as
 configured and are changed on the TLS / SSL and Upstreams pages. Credentials
 are stored in the config file as a PBKDF2-SHA256 hash (600000 iterations); if
@@ -765,10 +786,14 @@ directory, and no account is created. Without any configuration file, setup
 succeeds, but the account is kept in memory only and the answer carries a
 warning (the wizard shows it).
 
-**2FA:** with `[mgmt] totp_secret = <base32 secret>` set, the login form asks
+**2FA:** with `[mgmt] totp_secret` set to a base32 secret, the login form asks
 for the 6-digit authenticator code (RFC 6238, SHA-1, 30 s, ±1 step; each code
-works once). There is no enrollment screen: generate a base32 secret, put it in
-the config, and add it to an authenticator app.
+works once). There is no enrollment screen: generate a secret, put it in the
+config, and add it to an authenticator app (most accept it typed in):
+
+```bash
+printf 'totp_secret = %s\n' "$(head -c 20 /dev/urandom | base32)"   # a line for [mgmt]
+```
 
 ### Dashboard Pages
 
@@ -843,7 +868,8 @@ Public endpoints (no authentication):
 | `/api/algorithms` | Registry catalogue and the TLS groups offered |
 | `/api/auth/status`, `/api/auth/login`, `/api/auth/logout`, `/api/auth/setup` | Login status, login, logout, first-run setup (needs the setup token) |
 
-Authenticated management endpoints (`Authorization: Bearer <token>`):
+Authenticated management endpoints (header `Authorization: Bearer $TOKEN`,
+`TOKEN` from the login below):
 
 | Path | Description |
 |------|-------------|
@@ -854,7 +880,19 @@ Authenticated management endpoints (`Authorization: Bearer <token>`):
 | `/api/logs/*` | Log streaming and history |
 | `/api/algorithms/negotiations` | Recent TLS negotiations (`?limit=1..1024`) |
 
-Authenticated endpoints take only `Authorization: Bearer <token>` (no cookie);
+Log in and keep the session token in `TOKEN` (the script asks for the
+dashboard user and password; with 2FA add `"totp_code"` to the JSON; write a
+`"` or `\` in the password as `\"` or `\\`):
+
+```bash
+read -rp 'Dashboard user: ' U; read -rsp 'Password: ' P; echo
+TOKEN=$(printf '{"username":"%s","password":"%s"}' "$U" "$P" |
+    curl -s --data @- http://localhost:9090/api/auth/login |
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+curl -s -H "Authorization: Bearer $TOKEN" http://localhost:9090/api/config
+```
+
+Authenticated endpoints take only the `Authorization: Bearer` header (no cookie);
 login and setup from a foreign browser Origin get 403 (see `[mgmt] origin`),
 requests without a session for an unknown Host name get 421 (the public
 endpoints above under `/api/` included; `/`, `/health` and `/metrics` do not
@@ -912,9 +950,11 @@ All WSL2 distros share the same Linux VM, so the server is reachable at `127.0.0
    scripts/build-and-run.sh
    ```
 
-2. Open a second WSL distro (e.g., Arch) and run the load test:
+2. Open a second WSL distro (e.g., Arch) and run the load test from a clone
+   there (it needs only `curl`, `awk` and `flock`):
    ```bash
-   bash /mnt/c/Users/<you>/Desktop/pq-tls-server/scripts/mesh-load-test.sh
+   git clone https://github.com/vamshikrishnaDoddikadi/pq-tls-server.git
+   bash pq-tls-server/scripts/mesh-load-test.sh
    ```
 
 3. Watch the dashboard at `http://localhost:9090` — you'll see real-time metric updates from the load test traffic.
@@ -1015,7 +1055,8 @@ curl http://localhost:9090/api/stream
 
 Streams real-time metrics via Server-Sent Events. The management dashboard
 uses this for live chart updates. Anonymous streams end after 10 minutes (at
-most 4 per client address); with `-H "Authorization: Bearer <token>"` a stream
+most 4 per client address); with `-H "Authorization: Bearer $TOKEN"` (`TOKEN`
+from [API Routes](#api-routes)) a stream
 uses one of 8 slots reserved for logged-in clients.
 
 ### Logs
@@ -1025,7 +1066,7 @@ Log lines carry ISO 8601 timestamps with the UTC offset
 `{"ts":"2026-12-14T09:00:00+01:00","level":"WARN","msg":"..."}`). Every
 handshake is logged (`Handshake OK ... group=... pq=yes|no`), every connection
 with `access_log` (`CLOSE ...`). Authentication events are
-`AUDIT event=LOGIN_FAIL ip=1.2.3.4 user="name"` (WARN for failures, INFO for
+`AUDIT event=LOGIN_FAIL ip=1.2.3.4 user="admin"` (WARN for failures, INFO for
 successes, at any log level). Rate-limit and ACL refusals are logged at most
 once a second with a count. Backend connect details are in the server log at
 debug level.
@@ -1059,7 +1100,8 @@ ss -tlnp | grep 8080
 # Check the PQ-TLS server logs ("Backend host:port is DOWN", 502 answers)
 journalctl -u pq-tls-server -f
 # or
-pq-tls-server --verbose ...
+pq-tls-server --verbose --cert certs/server.crt --key certs/server.key \
+    --backend 127.0.0.1:8080
 ```
 
 ### Port already in use
@@ -1073,7 +1115,8 @@ ADDR:PORT").
 sudo ss -tlnp | grep 8443
 
 # Kill the process or choose a different port
-pq-tls-server --port 8444 --health-port 9091 ...
+pq-tls-server --port 8444 --health-port 9091 \
+    --cert certs/server.crt --key certs/server.key --backend 127.0.0.1:8080
 ```
 
 ### Dashboard or /metrics not reachable from another machine
@@ -1088,27 +1131,29 @@ uses the `[health]` port, or `[mgmt] bind` is not a local address.
 **Cause:** OpenSSL can't find the OQS provider library.
 
 ```bash
-# Set the OPENSSL_MODULES environment variable
-export OPENSSL_MODULES=/path/to/vendor/oqs-provider/build/lib
+# Set the OPENSSL_MODULES environment variable (in the checkout)
+export OPENSSL_MODULES=$PWD/vendor/oqs-provider/build/lib
 ```
 
-`scripts/install.sh` installs the provider in `<prefix>/lib/ossl-modules` and
-sets `Environment=OPENSSL_MODULES=...` in the unit. For a hand-written unit,
-add the same line to its `[Service]` section.
+`scripts/install.sh` installs the provider in `/usr/local/lib/ossl-modules`
+(under `--prefix` if given) and sets
+`Environment=OPENSSL_MODULES=/usr/local/lib/ossl-modules` in the unit. For a
+hand-written unit, add the same line to its `[Service]` section.
 
 ### "liboqs.so: cannot open shared object file"
 
 **Cause:** The dynamic linker can't find liboqs. Binaries built in `build/`
 find `vendor/liboqs/lib` through RUNPATH, and installed binaries find
-`<prefix>/lib` (`$ORIGIN/../lib`), so this happens when the binary or liboqs
+`/usr/local/lib` (RUNPATH `$ORIGIN/../lib`, the `lib` beside `bin`, also
+under `--prefix`), so this happens when the binary or liboqs
 was copied elsewhere.
 
 ```bash
-# Option 1: Set LD_LIBRARY_PATH
-export LD_LIBRARY_PATH=/path/to/vendor/liboqs/lib
+# Option 1: Set LD_LIBRARY_PATH (in the checkout)
+export LD_LIBRARY_PATH=$PWD/vendor/liboqs/lib
 
 # Option 2: Install with scripts/install.sh, or add the directory to the system path
-echo "/path/to/vendor/liboqs/lib" | sudo tee /etc/ld.so.conf.d/liboqs.conf
+echo "$PWD/vendor/liboqs/lib" | sudo tee /etc/ld.so.conf.d/liboqs.conf
 sudo ldconfig
 ```
 
@@ -1136,7 +1181,9 @@ offer it by default.
 the default file loaded at startup). Setup then fails with an error that names
 the file and its directory. Without any configuration file, setup succeeds,
 but the account is kept in memory only (a warning in the answer), so the
-wizard comes back after every restart: start the server with `--config FILE`.
+wizard comes back after every restart: start the server with a configuration
+file (`--config /etc/pq-tls-server/pq-tls-server.conf`, or `touch
+pq-tls-server.conf` and `--config pq-tls-server.conf`).
 
 **Fix:** make the file and its directory writable by the service user (the
 server writes a temporary file next to it and renames it) and keep the file
@@ -1184,13 +1231,17 @@ backend.
 ```bash
 # Ensure certs exist and are readable by the user you run the container as
 ls -la certs/
-docker run --user "$(id -u):$(id -g)" ...
+docker run -d --name pq-tls --user "$(id -u):$(id -g)" \
+    --add-host=host.docker.internal:host-gateway \
+    -p 8443:8443 -p 127.0.0.1:9090:9090 \
+    -v ./certs:/etc/pq-tls-server/certs:ro \
+    pq-tls-server --backend host.docker.internal:8080
 
 # Check container logs ("key file not readable", "at least one upstream backend is required")
-docker logs <container_id>
+docker logs pq-tls
 
 # Verify volume mounts
-docker inspect <container_id> | grep -A5 Mounts
+docker inspect pq-tls | grep -A5 Mounts
 ```
 
 ---
@@ -1288,7 +1339,8 @@ public half against the seed).
   new options
   `--mgmt-bind`, `-P/--pid-file`, `-V/--version`; new metrics
   (`pqtls_pq_available`, `pqtls_pq_rejected_total`, `pqtls_acl_denied_total`,
-  `pqtls_upstream_up`, ...); the negotiation audit log at
+  `pqtls_upstream_up` and others, see [Prometheus Metrics](#prometheus-metrics));
+  the negotiation audit log at
   `/api/algorithms/negotiations`.
 
 **Breaking Changes:**
@@ -1332,14 +1384,15 @@ public half against the seed).
    management port that cannot be bound now stops
    startup. `[mgmt] enabled` defaults to true and `enabled = false` now really
    leaves only `/health` and `/metrics`.
-7. The management API authenticates only with `Authorization: Bearer
-   <token>`; the `mgmt_token` cookie is no longer set or accepted. Login and
+7. The management API authenticates only with the `Authorization: Bearer`
+   header (the session token from login or setup); the `mgmt_token` cookie is
+   no longer set or accepted. Login and
    setup from a browser Origin that matches neither Host, X-Forwarded-Host nor
    an `[mgmt] origin` entry get `403`, and logins and requests without a
    session for a Host that is not an IP address, `localhost` or an
    `[mgmt] origin` host get `421`: a dashboard reached by a host name
-   (directly or through a reverse proxy) needs
-   `[mgmt] origin = https://that-name`. Unknown `/api/` paths get a JSON
+   (directly or through a reverse proxy) needs that name as an origin, e.g.
+   `[mgmt] origin = https://admin.example.com`. Unknown `/api/` paths get a JSON
    `404`. Scripts that used the cookie must send the header.
    `/api/mgmt/status` reports the real version and `pq_available` /
    `pq_source` (`oqs_available` is a deprecated alias). Failed saves answer
@@ -1430,10 +1483,11 @@ public half against the seed).
    liboqs next to the binary and the new unit (writable config directory).
 3. If you reach the dashboard or `/metrics` from another host, set
    `[mgmt] bind` and `[mgmt] allow`; if you reach the dashboard by a host
-   name, add `[mgmt] origin = https://that-name`. Replace a leftover
-   `localhost_only` line with `bind = ...` (startup names it).
-4. Replace `kill -HUP $(cat /var/run/...)` with `systemctl reload` or a pid
-   file you set with `--pid-file`.
+   name, add it as an origin, e.g. `[mgmt] origin = https://admin.example.com`.
+   Replace a leftover `localhost_only` line with `bind = 127.0.0.1` (or
+   `bind = 0.0.0.0`; startup names it).
+4. Replace `kill -HUP $(cat /var/run/pq-tls-server.pid)` with
+   `systemctl reload pq-tls-server` or a pid file you set with `--pid-file`.
 5. Check configs saved by the 2.2.x dashboard for duplicated `backend` /
    `trusted_proxy` lines.
 6. Docker: mount a named volume on `/var/lib/pq-tls-server` to keep the
@@ -1461,7 +1515,7 @@ public half against the seed).
 
 2. **No config changes required** — v2.2.0 is backward-compatible. The crypto-agility registry auto-initializes with built-in providers.
 
-3. **Plugins** — the server does not load plugins. `bench_runner -p /absolute/path/plugin.so` (repeatable, one file per `-p`; a directory is refused) loads registry plugins for benchmarking. Plugin API version 2: export `const int pq_plugin_api_version = PQ_PLUGIN_API_VERSION;` and `pq_plugin_init()`. Every directory entry on the path, symbolic links included, must be owned by root or the current user and sit in a directory no other user can write (world-writable only with the sticky bit); the plugin file and its directory must not be group- or world-writable. Plugins resolve liboqs/OpenSSL symbols from the host process.
+3. **Plugins** — the server does not load plugins. `bench_runner -p` with the plugin file's absolute path (repeatable, one file per `-p`; a directory is refused) loads registry plugins for benchmarking, e.g. the toy plugin the build makes: `build/bin/bench_runner -p "$PWD/build/test-plugins/good.so" -a TOY-KEM-1`. Plugin API version 2: export `const int pq_plugin_api_version = PQ_PLUGIN_API_VERSION;` and `pq_plugin_init()`. Every directory entry on the path, symbolic links included, must be owned by root or the current user and sit in a directory no other user can write (world-writable only with the sticky bit); the plugin file and its directory must not be group- or world-writable. Plugins resolve liboqs/OpenSSL symbols from the host process.
 
 4. **CMakeLists.txt users** — If you use CMake directly, note that `pq_common` now links `-ldl`. Ensure your system has `libdl` available (standard on Linux).
 
