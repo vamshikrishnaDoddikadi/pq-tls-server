@@ -231,7 +231,7 @@ for st in good revoked; do
 done
 ocsp_status() {
     echo | timeout 5 openssl s_client -connect "127.0.0.1:$OCSP_PORT" -status -CAfile "$WORK/ca.pem" \
-        -servername localhost 2>/dev/null | grep -E "Cert Status|no response sent"
+        -servername localhost 2>/dev/null | grep -E "Cert Status|no responses? sent"
 }
 cp "$WORK/revoked.ocsp" "$WORK/staple.ocsp"
 sed -e "s/^port = $PORT/port = $OCSP_PORT/" -e "s|^cert = .*|cert = $WORK/chain.pem|" \
@@ -242,15 +242,15 @@ OCSP_SERVER=$!
 PIDS+=($OCSP_SERVER)
 if wait_port "$OCSP_PORT"; then
     check "revoked response: not stapled, server still starts" \
-        'ocsp_status | grep -q "no response sent" && grep -q "REVOKED" "$WORK/ocsp.log"'
+        'ocsp_status | grep -Eq "no responses? sent" && grep -q "REVOKED" "$WORK/ocsp.log"'
     cp "$WORK/good.ocsp" "$WORK/staple.ocsp"
     kill -HUP "$OCSP_SERVER"
     sleep 1
     check "fresh response + SIGHUP: stapled, status good" 'ocsp_status | grep -q "Cert Status: good"'
     cp "$WORK/revoked.ocsp" "$WORK/staple.tmp" && mv "$WORK/staple.tmp" "$WORK/staple.ocsp"
-    for _ in $(seq 1 15); do ocsp_status | grep -q "no response sent" && break; sleep 1; done
+    for _ in $(seq 1 15); do ocsp_status | grep -Eq "no responses? sent" && break; sleep 1; done
     check "replaced response file picked up without SIGHUP" \
-        'ocsp_status | grep -q "no response sent" && grep -q "OCSP response file .* changed" "$WORK/ocsp.log"'
+        'ocsp_status | grep -Eq "no responses? sent" && grep -q "OCSP response file .* changed" "$WORK/ocsp.log"'
 else
     bad "server with ocsp_response failed to start"; cat "$WORK/ocsp.log"
 fi
@@ -317,7 +317,7 @@ else
 fi
 
 if [ "$HAVE_PQ" = 1 ]; then
-    timeout 60 openssl s_server -quiet -www -accept "$BACKEND_PQ_PORT" -cert "$WORK/backend.pem" \
+    timeout 60 openssl s_server -quiet -www -accept "127.0.0.1:$BACKEND_PQ_PORT" -cert "$WORK/backend.pem" \
         -key "$WORK/backend.key" -groups X25519MLKEM768 "${PROVIDER_ARGS[@]}" >/dev/null 2>&1 &
     PIDS+=($!)
     wait_port "$BACKEND_PQ_PORT"

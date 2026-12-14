@@ -139,11 +139,19 @@ TEST(test_ini_and_validate) {
     snprintf(g_cfg.ocsp_response_file, sizeof(g_cfg.ocsp_response_file), "%s/missing", dir);
     ASSERT(pq_server_config_validate(&g_cfg) == -1);
 
-    /* Invalid values fail the whole load. */
+    /* Invalid values, and unknown sections or keys (a mistyped security
+     * setting must not silently keep its default), fail the whole load. */
     const char *bad[] = {
         "[listen]\ntrusted_proxy = 10.0.0.0/40\n",
         "[upstream]\ntls_verify = maybe\n",
         "[upstream]\nbackend = 10.0.0.1:80;sni=a.example\n",
+        "[upstream]\nbackend = unix:/run/a.sock;sni=a.example\n",
+        "[TLS]\nrequire_pq = true\n",
+        "[tls]\nrequire-pq = true\n",
+        "[tlss]\n",
+        "[tls] x\n",
+        "[acl]\nentry = 10.0.0.0/33\n",
+        "[acl]\nentry = bogus\n",
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         write_file(conf, bad[i]);
@@ -151,10 +159,101 @@ TEST(test_ini_and_validate) {
         ASSERT(pq_server_config_load(&g_cfg, conf) == -1);
     }
 
+    /* Inline comments, a weighted unix: backend, a valid ACL entry. */
+    write_file(conf, "[tls]\ngroups = X25519MLKEM768:X25519   # hybrid first\n"
+                     "[upstream]\nbackend = unix:/run/app.sock;weight=2  # local app\n"
+                     "[acl]\nentry = 10.0.0.1 # office\n");
+    pq_server_config_defaults(&g_cfg);
+    ASSERT(pq_server_config_load(&g_cfg, conf) == 0);
+    ASSERT(strcmp(g_cfg.tls_groups, "X25519MLKEM768:X25519") == 0);
+    ASSERT(strcmp(g_cfg.upstreams[0].host, "unix:/run/app.sock") == 0);
+    ASSERT(g_cfg.upstreams[0].weight == 2);
+    ASSERT(g_cfg.acl_count == 1 && strcmp(g_cfg.acl_entries[0], "10.0.0.1") == 0);
+
+    /* Errors name file:line. */
+    char *msg = NULL;
+    size_t msg_len = 0;
+    FILE *es = open_memstream(&msg, &msg_len);
+    ASSERT(es);
+    write_file(conf, "[acl]\nmode = allowlist\nentry = 10.0.0.1/33\n");
+    pq_server_config_set_error_stream(es);
+    ASSERT(pq_server_config_load(&g_cfg, conf) == -1);
+    pq_server_config_set_error_stream(NULL);
+    fclose(es);
+    ASSERT(strstr(msg, "s.conf:3: invalid value '10.0.0.1/33' for [acl] entry"));
+    free(msg);
+
     unlink(conf);
     unlink(pem);
     rmdir(dir);
     PASS("test_ini_and_validate");
+}
+
+/* prescan "prog <args...>": the config file it finds (or NULL) */
+static const char *prescan(int *rc, int argc, const char *const *args) {
+    static char *argv[16];
+    ASSERT(argc < 15);
+    argv[0] = (char *)"pq-tls-server";
+    for (int i = 0; i < argc; i++) argv[i + 1] = (char *)args[i];
+    argv[argc + 1] = NULL;
+    const char *path = NULL;
+    *rc = pq_server_config_prescan(argc + 1, argv, &path);
+    return path;
+}
+#define PRESCAN(rc, ...) prescan(rc, (int)(sizeof((const char *[]){__VA_ARGS__}) / sizeof(const char *)), \
+                                 (const char *[]){__VA_ARGS__})
+
+TEST(test_cli_config_file_and_lists) {
+    int rc;
+    const char *p;
+    /* every spelling getopt accepts finds the file */
+    p = PRESCAN(&rc, "-fa.conf");                  ASSERT(rc == 0 && p && !strcmp(p, "a.conf"));
+    p = PRESCAN(&rc, "--conf", "b.conf");          ASSERT(p && !strcmp(p, "b.conf"));
+    p = PRESCAN(&rc, "--confi=c.conf");            ASSERT(p && !strcmp(p, "c.conf"));
+    p = PRESCAN(&rc, "-vf", "d.conf", "-p", "1");  ASSERT(p && !strcmp(p, "d.conf"));
+    p = PRESCAN(&rc, "-p", "1");                   ASSERT(rc == 0 && p == NULL);
+    p = PRESCAN(&rc, "--bogus", "-V");             ASSERT(rc == 2);
+    p = PRESCAN(&rc, "-V", "--help");              ASSERT(rc == 1);
+    ASSERT(PARSE("--version") == 2);
+
+    /* the first -b / -T replaces the file's list, later ones add */
+    pq_server_config_defaults(&g_cfg);
+    char *argv[] = { (char *)"pq", (char *)"-b", (char *)"10.0.0.2:81", (char *)"-b",
+                     (char *)"10.0.0.3:82", (char *)"-T", (char *)"10.9.9.9", NULL };
+    g_cfg.upstream_count = 1;                      /* as if loaded from the file */
+    snprintf(g_cfg.upstreams[0].host, sizeof(g_cfg.upstreams[0].host), "file-backend");
+    g_cfg.forwarding_proxy_count = 1;
+    snprintf(g_cfg.forwarding_proxies[0], sizeof(g_cfg.forwarding_proxies[0]), "10.1.1.1");
+    ASSERT(pq_server_config_parse_args(&g_cfg, 7, argv) == 0);
+    ASSERT(g_cfg.upstream_count == 2);
+    ASSERT(!strcmp(g_cfg.upstreams[0].host, "10.0.0.2") && g_cfg.upstreams[1].port == 82);
+    ASSERT(g_cfg.forwarding_proxy_count == 1 && !strcmp(g_cfg.forwarding_proxies[0], "10.9.9.9"));
+
+    /* string values that do not fit are rejected, not cut short */
+    static char longv[PQ_MAX_GROUPS + 8];
+    memset(longv, 'A', sizeof(longv) - 1);
+    longv[sizeof(longv) - 1] = '\0';
+    ASSERT(PARSE("-g", longv) == -1);
+    ASSERT(PARSE("--pid-file", "/run/x.pid") == 0 && !strcmp(g_cfg.pid_file, "/run/x.pid"));
+    PASS("test_cli_config_file_and_lists");
+}
+
+TEST(test_absolute_paths) {
+    pq_server_config_defaults(&g_cfg);
+    snprintf(g_cfg.cert_file, sizeof(g_cfg.cert_file), "certs/c.pem");
+    snprintf(g_cfg.key_file, sizeof(g_cfg.key_file), "/etc/k.pem");
+    snprintf(g_cfg.log_file, sizeof(g_cfg.log_file), "x.log");
+    g_cfg.upstream_count = 2;
+    snprintf(g_cfg.upstreams[0].host, sizeof(g_cfg.upstreams[0].host), "unix:run/app.sock");
+    snprintf(g_cfg.upstreams[1].host, sizeof(g_cfg.upstreams[1].host), "10.0.0.1");
+    ASSERT(pq_server_config_absolute_paths(&g_cfg, "/srv/pq") == 0);
+    ASSERT(!strcmp(g_cfg.cert_file, "/srv/pq/certs/c.pem"));
+    ASSERT(!strcmp(g_cfg.key_file, "/etc/k.pem"));
+    ASSERT(!strcmp(g_cfg.log_file, "/srv/pq/x.log"));
+    ASSERT(!strcmp(g_cfg.upstreams[0].host, "unix:/srv/pq/run/app.sock"));
+    ASSERT(!strcmp(g_cfg.upstreams[1].host, "10.0.0.1"));
+    ASSERT(g_cfg.ca_file[0] == '\0');             /* empty stays empty */
+    PASS("test_absolute_paths");
 }
 
 int run_server_config_tests(void) {
@@ -162,5 +261,7 @@ int run_server_config_tests(void) {
     test_trusted_proxies();
     test_tls_options();
     test_ini_and_validate();
+    test_cli_config_file_and_lists();
+    test_absolute_paths();
     return 0;
 }

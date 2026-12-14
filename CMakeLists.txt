@@ -92,7 +92,6 @@ set(COMMON_SOURCES
     src/common/pq_sig.c
     src/common/hpke.c
     src/common/hybrid_kex.c
-    src/common/pq_config.c
     src/common/crypto_registry.c
     src/common/crypto_builtins.c
     src/common/kem_mlkem.c
@@ -249,6 +248,7 @@ add_executable(pq-tls-tests
     tests/test_crypto_hpke.c      # links pq_common (see below)
     tests/test_crypto_providers.c # links pq_common (see below)
     tests/test_server_config.c
+    tests/test_ocsp_staple.c
     # Dependencies for the modules under test
     src/http/http_parser.c
     src/http/conn_pool.c
@@ -258,6 +258,7 @@ add_executable(pq-tls-tests
     src/core/graceful_drain.c
     src/core/tls_policy.c
     src/core/server_config.c
+    src/core/ocsp_staple.c
     src/proxy/http_rewriter.c
     src/security/rate_limiter.c
     src/security/acl.c

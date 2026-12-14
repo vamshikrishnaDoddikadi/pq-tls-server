@@ -22,6 +22,9 @@
 #include <stdatomic.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
+#include <sys/file.h>
+#include <errno.h>
+#include <limits.h>
 
 #include <oqs/oqs.h>
 #include <openssl/crypto.h>
@@ -30,8 +33,12 @@ extern char **environ;
 
 /* Set by the build system from the project version (CMakeLists.txt). */
 #ifndef PQ_TLS_SERVER_VERSION
-#define PQ_TLS_SERVER_VERSION "2.3.0"
+#define PQ_TLS_SERVER_VERSION "unknown"
 #endif
+
+/* Pid file written in daemon mode when neither [server] pid_file nor
+ * --pid-file names one (best effort: a failure only warns). */
+#define DEFAULT_DAEMON_PID_FILE "/run/pq-tls-server.pid"
 
 /* Default configuration locations, tried in order when --config is absent. */
 static const char *const default_config_paths[] = {
@@ -41,6 +48,50 @@ static const char *const default_config_paths[] = {
 };
 
 static pq_conn_manager_t *g_manager = NULL;
+
+/* Command line and start directory, to read the configuration again on
+ * SIGHUP exactly as at startup. */
+static int    g_argc;
+static char **g_argv;
+static char   g_cwd[PATH_MAX];
+
+/* Defaults, then the configuration file (if any), then the command-line
+ * overrides; validated. Returns 0, pq_server_config_parse_args()'s codes
+ * (>0 help, -1 bad option) or -2 for an invalid configuration. */
+static int load_config(pq_server_config_t *cfg, const char *path) {
+    pq_server_config_defaults(cfg);
+    if (path) {
+        if (pq_server_config_load(cfg, path) != 0) return -2;
+        snprintf(cfg->config_file_path, sizeof(cfg->config_file_path), "%s", path);
+    }
+    int ret = pq_server_config_parse_args(cfg, g_argc, g_argv);
+    if (ret != 0) return ret;
+    /* Daemon mode runs in "/": resolve relative paths against the start
+     * directory first (they are checked, and re-read on SIGHUP, from there). */
+    if (cfg->daemonize && pq_server_config_absolute_paths(cfg, g_cwd) != 0) return -2;
+    return pq_server_config_validate(cfg) == 0 ? 0 : -2;
+}
+
+/* SIGHUP: read the configuration file again and apply its [tls] settings
+ * (certificates are re-read in any case). */
+static void reload_config(pq_conn_manager_t *mgr) {
+    const char *path = mgr->config->config_file_path;
+    if (!path[0]) {
+        pq_conn_manager_reload(mgr);
+        return;
+    }
+    pq_server_config_t *fresh = malloc(sizeof(*fresh));
+    char *errs = NULL;
+    size_t errs_len = 0;
+    FILE *es = open_memstream(&errs, &errs_len);
+    pq_server_config_set_error_stream(es);
+    int ok = fresh && es && load_config(fresh, path) == 0;
+    pq_server_config_set_error_stream(NULL);
+    if (es) fclose(es);
+    pq_conn_manager_reload_config(mgr, ok ? fresh : NULL, errs && errs[0] ? errs : "out of memory");
+    free(errs);
+    free(fresh);
+}
 
 /* ======================================================================== */
 /* Signal handling (async-signal-safe: only set flags)                      */
@@ -122,7 +173,7 @@ static void* signal_watcher_thread(void *arg) {
 
     while (!g_shutdown && !g_watcher_exit) {
         if (atomic_exchange(&g_reload, 0)) {
-            pq_conn_manager_reload(mgr);
+            reload_config(mgr);
         }
         usleep(500000); /* Check every 500ms */
     }
@@ -149,7 +200,8 @@ static void print_help(const char *prog) {
     printf("       %s benchmark [--iterations N] [--format table|json|csv]\n", prog);
     printf("       %s agility [-n N] [-w N] [-o file.csv] [-j file.json] [-v]\n\n", prog);
     printf("Options:\n");
-    printf("  -f, --config FILE    Configuration file (INI format)\n");
+    printf("  -f, --config FILE    Configuration file (INI format); -b and -T given on the\n");
+    printf("                       command line replace the file's backends / proxies\n");
     printf("  -p, --port PORT      Listen port (default: 8443)\n");
     printf("  -c, --cert FILE      TLS certificate file (PEM)\n");
     printf("  -k, --key FILE       TLS private key file (PEM)\n");
@@ -166,17 +218,21 @@ static void print_help(const char *prog) {
     printf("                       or tcp (opaque byte relay for non-HTTP protocols)\n");
     printf("  -T, --trusted-proxy LIST  Comma-separated IPs/CIDRs of upstream proxies whose\n");
     printf("                       X-Forwarded-* headers are kept and extended (repeatable)\n");
-    printf("  -g, --groups LIST    TLS key exchange groups, in preference order\n");
-    printf("                       (default: X25519MLKEM768:SecP256r1MLKEM768:X25519:P-256)\n");
+    printf("  -g, --groups LIST    TLS key exchange groups, in preference order; '/' starts\n");
+    printf("                       a new preference tuple (OpenSSL >= 3.5)\n");
+    printf("                       (default: %s)\n", PQ_DEFAULT_TLS_GROUPS);
     printf("  -Q, --require-pq     Refuse clients that cannot do post-quantum key exchange\n");
     printf("  -w, --workers N      Acceptor threads (0 = auto)\n");
     printf("  -l, --log FILE       Log file (default: stderr)\n");
     printf("  -j, --json-log       Enable structured JSON logging\n");
     printf("  -v, --verbose        Enable debug logging\n");
-    printf("  -d, --daemon         Run as daemon\n");
+    printf("  -d, --daemon         Run as daemon (exits 0 once the server listens, 1 if\n");
+    printf("                       startup fails; pid file default: %s)\n", DEFAULT_DAEMON_PID_FILE);
+    printf("  -P, --pid-file FILE  Write the process id to FILE (for kill -HUP $(cat FILE))\n");
     printf("  -H, --health-port N  Dashboard/metrics HTTP port (0 = off)\n");
     printf("  -R, --rate-limit N   Max connections per second per IP\n");
     printf("  -S, --session-cache  TLS session cache size (default: 20000)\n");
+    printf("  -V, --version        Show the version and exit\n");
     printf("  -h, --help           Show this help\n");
     printf("\nBenchmark:\n");
     printf("  %s benchmark [--iterations 1000] [--format table]\n", prog);
@@ -184,7 +240,8 @@ static void print_help(const char *prog) {
     printf("  %s agility [-n 1000] [-w 100] [-o results.csv] [-j results.json]\n", prog);
     printf("  Crypto-agility benchmark across ALL registry providers incl. hybrids\n");
     printf("\nSignals:\n");
-    printf("  SIGHUP   Reload TLS certificates without dropping connections\n");
+    printf("  SIGHUP   Re-read the [tls] settings of the config file and the certificate,\n");
+    printf("           key, CA and OCSP files without dropping connections\n");
     printf("  SIGINT   Graceful shutdown\n");
     printf("  SIGTERM  Graceful shutdown\n");
     printf("\nExamples:\n");
@@ -321,47 +378,106 @@ static int run_benchmark(int argc, char **argv) {
 /* Daemonize                                                                */
 /* ======================================================================== */
 
-static void daemonize_process(const char *pid_file) {
+/* Write end of the pipe on which the daemon reports its startup result. */
+static int g_ready_fd = -1;
+
+/*
+ * Daemon mode, part 1 (before startup): fork. The parent waits until the
+ * child reports that the server is listening (exit 0) or the child exits
+ * because startup failed (exit 1), so init scripts and Type=forking units
+ * see the real result. Until then the child keeps the caller's stderr, so
+ * startup errors are visible.
+ */
+static void daemonize_start(void) {
+    int pfd[2];
+    if (pipe2(pfd, O_CLOEXEC) != 0) { perror("pipe"); exit(1); }
+    fflush(NULL);
     pid_t pid = fork();
     if (pid < 0) { perror("fork"); exit(1); }
-    if (pid > 0) exit(0); /* parent exits */
+    if (pid > 0) {
+        close(pfd[1]);
+        char c = 0;
+        ssize_t n;
+        do n = read(pfd[0], &c, 1); while (n < 0 && errno == EINTR);
+        _exit(n == 1 && c == '0' ? 0 : 1);
+    }
+    close(pfd[0]);
+    g_ready_fd = pfd[1];
 
     setsid();
     umask(027);  /* log/PID files must not become world-writable */
     if (chdir("/") != 0) {
         perror("chdir");
     }
-
-    /* Redirect stdin/stdout/stderr to /dev/null (not just close them).
-     * Closing fd 0-2 causes newly opened fds to take those numbers,
-     * and any library writing to stderr would crash with EBADF. */
     int devnull = open("/dev/null", O_RDWR);
     if (devnull >= 0) {
         dup2(devnull, STDIN_FILENO);
-        dup2(devnull, STDOUT_FILENO);
-        dup2(devnull, STDERR_FILENO);
-        if (devnull > STDERR_FILENO)
-            close(devnull);
+        if (devnull > STDERR_FILENO) close(devnull);
     }
 
-    /* Close all inherited file descriptors above stderr to prevent leaks.
-     * Keep 0-2 (stdin/stdout/stderr) as they are now pointing to /dev/null. */
+    /* Close all inherited file descriptors above stderr to prevent leaks. */
     int max_fd = sysconf(_SC_OPEN_MAX);
     if (max_fd < 1024) max_fd = 1024;
     if (max_fd > 65536) max_fd = 65536;  /* Limit to prevent excessive loops */
     for (int fd = 3; fd < max_fd; fd++) {
-        int flags = fcntl(fd, F_GETFD);
-        if (flags != -1) close(fd);
+        if (fd != g_ready_fd && fcntl(fd, F_GETFD) != -1) close(fd);
     }
+}
 
-    /* Write PID file */
-    if (pid_file && pid_file[0]) {
-        FILE *fp = fopen(pid_file, "w");
-        if (fp) {
-            fprintf(fp, "%d\n", getpid());
-            fclose(fp);
-        }
+/* Daemon mode, part 2: the server listens. Detach stdout/stderr and let
+ * the waiting parent exit 0. */
+static void daemon_ready(void) {
+    if (g_ready_fd < 0) return;
+    fflush(NULL);
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+        dup2(devnull, STDOUT_FILENO);
+        dup2(devnull, STDERR_FILENO);
+        if (devnull > STDERR_FILENO) close(devnull);
     }
+    ssize_t n = write(g_ready_fd, "0", 1);
+    (void)n;
+    close(g_ready_fd);
+    g_ready_fd = -1;
+}
+
+/* Pid file: locked while this process runs, so a second instance cannot
+ * take it over, and removed on exit only by the process that wrote it. */
+static int g_pid_fd = -1;
+static const char *g_pid_path;
+
+static int write_pid_file(const char *path) {
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        fprintf(stderr, "Cannot open pid file %s: %s\n", path, strerror(errno));
+        return -1;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        char other[24] = "";
+        ssize_t n = read(fd, other, sizeof(other) - 1);
+        if (n > 0) other[strcspn(other, "\n")] = '\0';
+        fprintf(stderr, "Pid file %s is held by a running instance%s%s%s\n", path,
+                other[0] ? " (pid " : "", other, other[0] ? ")" : "");
+        close(fd);
+        return -1;
+    }
+    char buf[24];
+    int len = snprintf(buf, sizeof(buf), "%d\n", (int)getpid());
+    if (ftruncate(fd, 0) != 0 || pwrite(fd, buf, (size_t)len, 0) != len) {
+        fprintf(stderr, "Cannot write pid file %s: %s\n", path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    g_pid_fd = fd;
+    g_pid_path = path;
+    return 0;
+}
+
+static void remove_pid_file(void) {
+    if (g_pid_fd < 0) return;
+    unlink(g_pid_path);
+    close(g_pid_fd);
+    g_pid_fd = -1;
 }
 
 /* ======================================================================== */
@@ -377,50 +493,37 @@ int main(int argc, char **argv) {
         return run_agility(argc, argv);
     }
 
-    pq_server_config_t config;
-    pq_server_config_defaults(&config);
-
-    /* First pass: find --config/-f to load config file first */
-    int config_loaded = 0;
-    for (int i = 1; i < argc; i++) {
-        const char *path = NULL;
-        if ((strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--config") == 0) && i + 1 < argc)
-            path = argv[i + 1];
-        else if (strncmp(argv[i], "--config=", 9) == 0)
-            path = argv[i] + 9;
-        if (path) {
-            if (pq_server_config_load(&config, path) != 0) {
-                return 1;
-            }
-            snprintf(config.config_file_path, sizeof(config.config_file_path), "%s", path);
-            config_loaded = 1;
-            break;
-        }
-    }
-    /* Auto-load the default config if one exists (a missing file is fine,
-     * a broken one is not). */
-    for (int i = 0; !config_loaded && default_config_paths[i]; i++) {
-        if (access(default_config_paths[i], F_OK) != 0) continue;
-        if (pq_server_config_load(&config, default_config_paths[i]) != 0) return 1;
-        snprintf(config.config_file_path, sizeof(config.config_file_path), "%s",
-                 default_config_paths[i]);
-        config_loaded = 1;
+    g_argc = argc;
+    g_argv = argv;
+    if (!getcwd(g_cwd, sizeof(g_cwd))) {
+        perror("getcwd");
+        return 1;
     }
 
-    /* Second pass: CLI args override config file */
-    int ret = pq_server_config_parse_args(&config, argc, argv);
-    if (ret > 0) {
+    /* First pass: the config file (and --help / --version) */
+    const char *config_path = NULL;
+    int pre = pq_server_config_prescan(argc, argv, &config_path);
+    if (pre == 1) {
         print_banner();
         print_help(argv[0]);
         return 0;
     }
-    if (ret < 0) {
-        fprintf(stderr, "Try '%s --help' for usage.\n", argv[0]);
-        return 1;
+    if (pre == 2) {
+        printf("pq-tls-server %s\n%s\nliboqs %s\n", PQ_TLS_SERVER_VERSION,
+               OpenSSL_version(OPENSSL_VERSION), OQS_version());
+        return 0;
+    }
+    /* Auto-load the default config if one exists (a missing file is fine,
+     * a broken one is not). */
+    for (int i = 0; !config_path && default_config_paths[i]; i++) {
+        if (access(default_config_paths[i], F_OK) == 0) config_path = default_config_paths[i];
     }
 
-    /* Validate */
-    if (pq_server_config_validate(&config) != 0) {
+    /* Config file, then CLI overrides, then validation */
+    pq_server_config_t config;
+    int ret = load_config(&config, config_path);
+    if (ret != 0) {
+        if (ret == -1) fprintf(stderr, "Try '%s --help' for usage.\n", argv[0]);
         return 1;
     }
 
@@ -432,9 +535,9 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Daemonize if requested */
+    /* Daemonize if requested: the parent exits once startup has finished */
     if (config.daemonize) {
-        daemonize_process(config.pid_file);
+        daemonize_start();
     }
 
     setup_signals();
@@ -448,18 +551,31 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    /* Pid file once the certificates are loaded and the port is bound */
+    const char *pid_file = config.pid_file[0] ? config.pid_file
+                         : config.daemonize ? DEFAULT_DAEMON_PID_FILE : NULL;
+    if (pid_file && write_pid_file(pid_file) != 0) {
+        if (config.pid_file[0]) {               /* asked for explicitly: fatal */
+            pq_conn_manager_destroy(g_manager);
+            return 1;
+        }
+        fprintf(stderr, "Continuing without a pid file (set one with --pid-file)\n");
+    }
+    g_manager->on_ready = daemon_ready;
+
     /* Start signal watcher thread — handles SIGHUP reload and shutdown
      * from a non-signal context where it's safe to call any function. */
     pthread_t sig_tid;
     if (pthread_create(&sig_tid, NULL, signal_watcher_thread, g_manager) != 0) {
         fprintf(stderr, "Failed to create signal watcher thread\n");
         pq_conn_manager_destroy(g_manager);
+        remove_pid_file();
         return 1;
     }
 
     if (!config.daemonize) {
         printf("Server ready. Press Ctrl+C to stop.\n");
-        printf("Send SIGHUP to reload certificates.\n\n");
+        printf("Send SIGHUP to reload the TLS settings and certificates.\n\n");
     }
 
     /* Run server (blocks until stopped and drained) */
@@ -482,7 +598,9 @@ int main(int argc, char **argv) {
         if (!config.daemonize) {
             printf("\nServer restarting...\n");
         }
-        /* Re-exec ourselves to restart with same arguments */
+        /* Re-exec ourselves to restart with same arguments (relative
+         * paths in them are relative to the start directory). */
+        if (chdir(g_cwd) != 0) perror("chdir");
         execve("/proc/self/exe", argv, environ);
         /* execve only returns on error */
         perror("execve failed during restart");
@@ -493,10 +611,7 @@ int main(int argc, char **argv) {
         printf("\nServer stopped.\n");
     }
 
-    /* Remove PID file */
-    if (config.pid_file[0]) {
-        unlink(config.pid_file);
-    }
+    remove_pid_file();
 
     return run_rc == 0 ? 0 : 1;
 }

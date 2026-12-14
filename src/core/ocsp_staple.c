@@ -178,24 +178,35 @@ int pq_ocsp_stapling_configure(SSL_CTX *ctx, const char *path, char *msg, size_t
         snprintf(msg, msg_len, "out of memory");
         goto out;
     }
+    /* A response for another certificate (typically the previous one, right
+     * after a renewal, until the next OCSP fetch) is not stapled, but it
+     * must not keep the new certificate from being used. */
     if (OCSP_basic_verify(bs, chain, store, 0) <= 0) {
         char err[160] = "";
         ERR_error_string_n(ERR_peek_last_error(), err, sizeof(err));
         snprintf(msg, msg_len, "'%s': signature does not verify against the certificate's "
-                 "issuer (%s)", path, err);
+                 "issuer (%s); fetch a response for the current certificate", path, err);
+        result = PQ_OCSP_NOT_STAPLED;
         goto out;
     }
 
     OCSP_SINGLERESP *single = find_single(bs, leaf, issuer);
     if (!single) {
-        snprintf(msg, msg_len, "'%s' is not a response for this server certificate", path);
+        snprintf(msg, msg_len, "'%s' is not a response for this server certificate "
+                 "(fetch one for the current certificate)", path);
+        result = PQ_OCSP_NOT_STAPLED;
         goto out;
     }
     int reason = 0;
     ASN1_GENERALIZEDTIME *revtime = NULL, *thisupd = NULL, *nextupd = NULL;
     int cstatus = OCSP_single_get0_status(single, &reason, &revtime, &thisupd, &nextupd);
 
-    if (!OCSP_check_validity(thisupd, nextupd, OCSP_SKEW_SEC, -1)) {
+    /* OCSP_check_validity tolerates OCSP_SKEW_SEC of clock skew, but
+     * status_cb never staples a response past its nextUpdate: treat one
+     * that has already expired as expired here too. */
+    time_t next_update = nextupd ? asn1_to_time_t(nextupd) : (time_t)-1;
+    if (!OCSP_check_validity(thisupd, nextupd, OCSP_SKEW_SEC, -1) ||
+        (nextupd && next_update <= time(NULL))) {
         snprintf(msg, msg_len, "'%s' is outside its validity period (fetch a fresh "
                  "response; a replaced file is picked up automatically)", path);
         result = PQ_OCSP_NOT_STAPLED;
@@ -215,7 +226,7 @@ int pq_ocsp_stapling_configure(SSL_CTX *ctx, const char *path, char *msg, size_t
     }
     s->der = der;
     s->len = der_len;
-    s->next_update = nextupd ? asn1_to_time_t(nextupd) : (time_t)-1;
+    s->next_update = next_update;
     if (SSL_CTX_set_ex_data(ctx, g_ex_idx, s) != 1) {
         OPENSSL_free(s);
         snprintf(msg, msg_len, "out of memory");

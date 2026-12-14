@@ -17,6 +17,8 @@
 
 int pq_prometheus_format(const pq_conn_manager_t *mgr, char *buf, size_t len) {
     long ocsp_next = atomic_load(&mgr->ocsp_next_update);
+    char ocsp_next_s[24] = "+Inf";                 /* -1: response without nextUpdate */
+    if (ocsp_next != -1) snprintf(ocsp_next_s, sizeof(ocsp_next_s), "%ld", ocsp_next > 0 ? ocsp_next : 0L);
     return snprintf(buf, len,
         "# HELP pqtls_connections_total Total connections accepted\n"
         "# TYPE pqtls_connections_total counter\n"
@@ -78,9 +80,9 @@ int pq_prometheus_format(const pq_conn_manager_t *mgr, char *buf, size_t len) {
         "# TYPE pqtls_ocsp_stapling gauge\n"
         "pqtls_ocsp_stapling %d\n"
         "\n"
-        "# HELP pqtls_ocsp_next_update_timestamp_seconds nextUpdate of the stapled OCSP response (0 = none)\n"
+        "# HELP pqtls_ocsp_next_update_timestamp_seconds nextUpdate of the loaded OCSP response (0 = none, +Inf = it has no nextUpdate)\n"
         "# TYPE pqtls_ocsp_next_update_timestamp_seconds gauge\n"
-        "pqtls_ocsp_next_update_timestamp_seconds %ld\n"
+        "pqtls_ocsp_next_update_timestamp_seconds %s\n"
         "\n"
         "# HELP pqtls_max_connections Configured connection limit\n"
         "# TYPE pqtls_max_connections gauge\n"
@@ -112,7 +114,7 @@ int pq_prometheus_format(const pq_conn_manager_t *mgr, char *buf, size_t len) {
         atomic_load(&mgr->pq_available) ? 1 : 0,
         mgr->config->require_pq ? 1 : 0,
         pq_conn_manager_ocsp_stapling(mgr),
-        ocsp_next > 0 ? ocsp_next : 0L,
+        ocsp_next_s,
         mgr->slot_count,
         mgr->worker_count,
         (long)(time(NULL) - mgr->start_time),

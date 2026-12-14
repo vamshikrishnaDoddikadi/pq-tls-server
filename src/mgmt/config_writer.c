@@ -114,7 +114,10 @@ int pq_server_config_save(const pq_server_config_t *cfg, const char *path) {
     for (int i = 0; i < cfg->upstream_count; i++) {
         const pq_upstream_t *u = &cfg->upstreams[i];
         if (strncmp(u->host, "unix:", 5) == 0) {
-            fprintf(fp, "backend = %s\n", u->host);
+            fprintf(fp, "backend = %s", u->host);
+            if (u->weight != 1)
+                fprintf(fp, ";weight=%d", u->weight);
+            fprintf(fp, "\n");
         } else {
             fprintf(fp, "backend = %s%s:%u",
                     u->use_tls ? "tls://" : "",

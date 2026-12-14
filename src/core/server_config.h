@@ -12,12 +12,20 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 
 #define PQ_MAX_PATH       1024
 #define PQ_MAX_UPSTREAMS  16
 #define PQ_MAX_GROUPS     512
 #define PQ_MAX_ACL        256
 #define PQ_MAX_TRUSTED_PROXIES 64
+
+/* Default TLS key exchange groups: the hybrid post-quantum groups (IETF
+ * draft-ietf-tls-ecdhe-mlkem) in their own preference tuple, then classical
+ * fallbacks. With OpenSSL >= 3.5 a client that supports a PQ group but sends
+ * only a classical key share gets a HelloRetryRequest and ends on PQ; older
+ * versions do not know the '/' tuple separator and get a plain list. */
+#define PQ_DEFAULT_TLS_GROUPS "X25519MLKEM768:SecP256r1MLKEM768/X25519:P-256"
 
 /* ======================================================================== */
 /* ACL mode (mirrors acl.h but avoids circular include)                     */
@@ -141,13 +149,23 @@ void pq_server_config_defaults(pq_server_config_t *cfg);
 int pq_server_config_load(pq_server_config_t *cfg, const char *path);
 
 /**
- * Override configuration from CLI arguments.
- * Recognized flags: -p/--port, -c/--cert, -k/--key, --ca, --backend,
- *                   --workers, --log, -v/--verbose, -d/--daemon,
- *                   --health-port, --groups, --rate-limit, --json-log,
- *                   --session-cache
+ * First pass over the command line, before the configuration file is read:
+ * finds -f/--config in every form getopt accepts ("-fFILE", "--conf FILE",
+ * "-vf FILE", ...; the last one wins) and whether help or the version was
+ * asked for. Prints nothing (errors are reported by the full pass).
  *
- * @return 0 on success, -1 on error.
+ * @param config_path receives the file named on the command line, or NULL
+ * @return 0, 1 for -h/--help, 2 for -V/--version
+ */
+int pq_server_config_prescan(int argc, char **argv, const char **config_path);
+
+/**
+ * Override configuration from CLI arguments (see --help). The first
+ * -b/--backend and -T/--trusted-proxy replace the lists from the
+ * configuration file; further ones add to them. String values that do not
+ * fit are rejected.
+ *
+ * @return 0 on success, -1 on error, 1 for --help, 2 for --version.
  */
 int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv);
 
@@ -157,6 +175,21 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv);
  * @return 0 on success, -1 on validation error (message printed to stderr).
  */
 int pq_server_config_validate(const pq_server_config_t *cfg);
+
+/**
+ * Make every relative file path (certificates, keys, OCSP, log, pid, config
+ * file, certificate store, unix: backends) absolute by prefixing @p base,
+ * so they keep working after daemon mode's chdir("/") and on reload.
+ *
+ * @return 0 on success, -1 if a path would become too long.
+ */
+int pq_server_config_absolute_paths(pq_server_config_t *cfg, const char *base);
+
+/**
+ * Send this thread's configuration messages (parse and validation errors)
+ * to @p fp instead of stderr; NULL restores stderr.
+ */
+void pq_server_config_set_error_stream(FILE *fp);
 
 /**
  * Print configuration summary to stdout.

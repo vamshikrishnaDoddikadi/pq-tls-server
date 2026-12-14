@@ -10,12 +10,13 @@
  *
  * and replaces the file (the connection manager reloads within ~10 s, or on
  * SIGHUP). The response is validated when the SSL_CTX is built: it must be
- * a successful basic response for this certificate, signed by its issuer
- * (or a responder the issuer delegated to), and the certificate chain must
- * contain that issuer. A response that
- * is outside its validity window or reports the certificate as revoked is
- * not stapled (and reported as a warning) rather than failing startup. A
- * stapled response is withdrawn automatically once its nextUpdate passes.
+ * a successful basic OCSP response (otherwise loading fails), and the
+ * certificate chain must contain the issuer. A response that is for another
+ * certificate (e.g. the previous one after a renewal), is not signed by the
+ * issuer or a responder it delegated to, is outside its validity window or
+ * reports the certificate as revoked is not stapled (and reported as a
+ * warning) rather than failing startup or a reload. A stapled response is
+ * withdrawn automatically once its nextUpdate passes.
  *
  * @author Vamshi Krishna Doddikadi
  */
@@ -32,7 +33,8 @@
 
 typedef enum {
     PQ_OCSP_STAPLING   = 0,   /**< response installed and stapled          */
-    PQ_OCSP_NOT_STAPLED = 1,  /**< valid file, but stale/revoked: see msg  */
+    PQ_OCSP_NOT_STAPLED = 1,  /**< not usable for this certificate now
+                                   (other cert, stale, revoked): see msg */
     PQ_OCSP_ERROR      = -1   /**< unusable file or configuration: see msg */
 } pq_ocsp_result_t;
 

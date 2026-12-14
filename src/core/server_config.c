@@ -26,6 +26,13 @@
 /* Helpers                                                                  */
 /* ======================================================================== */
 
+/* Where messages go (per thread: a reload collects them for the log). */
+static _Thread_local FILE *g_err_stream;
+
+static FILE *err_out(void) { return g_err_stream ? g_err_stream : stderr; }
+
+void pq_server_config_set_error_stream(FILE *fp) { g_err_stream = fp; }
+
 static void trim(char *s) {
     if (!s) return;
     char *start = s;
@@ -92,13 +99,8 @@ static int parse_upstream(const char *str, pq_upstream_t *u) {
     memset(u, 0, sizeof(*u));
     u->weight = 1;
 
-    if (strncmp(str, "unix:", 5) == 0) {
-        if (str[5] == '\0' || strlen(str) >= sizeof(u->host)) return -1;
-        safe_copy(u->host, str, sizeof(u->host));
-        return 0;
-    }
-
     const char *p = str;
+    int is_unix = strncmp(p, "unix:", 5) == 0;
     if (strncmp(p, "tls://", 6) == 0) {
         u->use_tls = 1;
         p += 6;
@@ -110,6 +112,7 @@ static int parse_upstream(const char *str, pq_upstream_t *u) {
     if (strlen(p) >= sizeof(buf)) return -1;
     safe_copy(buf, p, sizeof(buf));
 
+    /* ";weight=N" for every form, ";sni=NAME" for tls:// only */
     char *semi = strchr(buf, ';');
     if (semi) {
         *semi = '\0';
@@ -126,6 +129,12 @@ static int parse_upstream(const char *str, pq_upstream_t *u) {
                 return -1;
             }
         }
+    }
+
+    if (is_unix) {                               /* "unix:/path/to/sock" */
+        if (buf[5] == '\0' || strlen(buf) >= sizeof(u->host)) return -1;
+        safe_copy(u->host, buf, sizeof(u->host));
+        return 0;
     }
 
     const char *host = buf;
@@ -191,11 +200,8 @@ void pq_server_config_defaults(pq_server_config_t *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     safe_copy(cfg->bind_address, "0.0.0.0", sizeof(cfg->bind_address));
     cfg->listen_port = 8443;
-    /* Hybrid PQ groups first (IETF draft-ietf-tls-ecdhe-mlkem), then
-     * classical fallbacks. Groups the loaded providers do not support are
-     * skipped at startup. */
-    safe_copy(cfg->tls_groups, "X25519MLKEM768:SecP256r1MLKEM768:X25519:P-256",
-              sizeof(cfg->tls_groups));
+    /* Groups the loaded providers do not support are skipped at startup. */
+    safe_copy(cfg->tls_groups, PQ_DEFAULT_TLS_GROUPS, sizeof(cfg->tls_groups));
     cfg->require_pq = 0;
     cfg->tls_min_version = 0x0304; /* TLS 1.3 */
     cfg->session_cache_size = 20000;
@@ -323,7 +329,9 @@ static key_result_t apply_key(pq_server_config_t *cfg, const char *section,
             return KEY_OK;
         }
         if (strcmp(key, "entry") == 0) {
-            if (cfg->acl_count >= PQ_MAX_ACL || strlen(val) >= 64) return KEY_INVALID;
+            pq_cidr_t c;
+            if (cfg->acl_count >= PQ_MAX_ACL || strlen(val) >= 64 || pq_cidr_parse(val, &c) != 0)
+                return KEY_INVALID;
             safe_copy(cfg->acl_entries[cfg->acl_count], val, 64);
             cfg->acl_count++;
             return KEY_OK;
@@ -343,10 +351,30 @@ static key_result_t apply_key(pq_server_config_t *cfg, const char *section,
 #undef BOOL_KEY
 #undef STR_KEY
 
+static int known_section(const char *section) {
+    static const char *const names[] = {
+        "listen", "tls", "upstream", "server", "logging", "health", "rate_limit", "acl", "mgmt",
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (strcmp(section, names[i]) == 0) return 1;
+    return 0;
+}
+
+/* "key = value   # note": a '#' preceded by whitespace starts a comment. */
+static void strip_inline_comment(char *line) {
+    for (char *p = line + 1; *p; p++) {
+        if (*p == '#' && isspace((unsigned char)p[-1])) {
+            *p = '\0';
+            trim(line);
+            return;
+        }
+    }
+}
+
 int pq_server_config_load(pq_server_config_t *cfg, const char *path) {
     FILE *fp = fopen(path, "r");
     if (!fp) {
-        fprintf(stderr, "config: cannot open '%s': %s\n", path, strerror(errno));
+        fprintf(err_out(), "config: cannot open '%s': %s\n", path, strerror(errno));
         return -1;
     }
 
@@ -355,7 +383,7 @@ int pq_server_config_load(pq_server_config_t *cfg, const char *path) {
     while (fgets(line, sizeof(line), fp)) {
         lineno++;
         if (!strchr(line, '\n') && !feof(fp)) {
-            fprintf(stderr, "config: %s:%d: line too long\n", path, lineno);
+            fprintf(err_out(), "config: %s:%d: line too long\n", path, lineno);
             errors++;
             int c;
             while ((c = fgetc(fp)) != EOF && c != '\n') {}
@@ -364,22 +392,29 @@ int pq_server_config_load(pq_server_config_t *cfg, const char *path) {
         trim(line);
         if (line[0] == '\0' || line[0] == '#' || line[0] == ';') continue;
 
+        strip_inline_comment(line);
         if (line[0] == '[') {
             char *end = strchr(line, ']');
-            if (!end) {
-                fprintf(stderr, "config: %s:%d: malformed section header\n", path, lineno);
+            if (!end || end[1] != '\0') {
+                fprintf(err_out(), "config: %s:%d: malformed section header\n", path, lineno);
                 errors++;
                 continue;
             }
             *end = '\0';
             safe_copy(section, line + 1, sizeof(section));
             trim(section);
+            if (!known_section(section)) {
+                /* e.g. "[TLS]": its keys (require_pq ...) would be ignored */
+                fprintf(err_out(), "config: %s:%d: unknown section [%s] (section names are "
+                        "lower-case)\n", path, lineno, section);
+                errors++;
+            }
             continue;
         }
 
         char *eq = strchr(line, '=');
         if (!eq) {
-            fprintf(stderr, "config: %s:%d: expected 'key = value'\n", path, lineno);
+            fprintf(err_out(), "config: %s:%d: expected 'key = value'\n", path, lineno);
             errors++;
             continue;
         }
@@ -389,14 +424,18 @@ int pq_server_config_load(pq_server_config_t *cfg, const char *path) {
         trim(key);
         trim(val);
 
+        if (!known_section(section)) continue;    /* already reported */
         key_result_t r = apply_key(cfg, section, key, val);
         if (r == KEY_INVALID) {
-            fprintf(stderr, "config: %s:%d: invalid value '%s' for [%s] %s\n",
+            fprintf(err_out(), "config: %s:%d: invalid value '%s' for [%s] %s\n",
                     path, lineno, val, section, key);
             errors++;
         } else if (r == KEY_UNKNOWN) {
-            fprintf(stderr, "config: %s:%d: warning: unknown key [%s] %s (ignored)\n",
-                    path, lineno, section, key);
+            /* A mistyped key ("require-pq") must not silently leave a
+             * security setting at its default. */
+            fprintf(err_out(), "config: %s:%d: unknown key '%s' in [%s]\n",
+                    path, lineno, key, section);
+            errors++;
         }
     }
 
@@ -410,9 +449,20 @@ int pq_server_config_load(pq_server_config_t *cfg, const char *path) {
 
 static int cli_int(const char *opt, const char *arg, long min, long max, long *out) {
     if (parse_long(arg, min, max, out) != 0) {
-        fprintf(stderr, "invalid value '%s' for %s (expected %ld-%ld)\n", arg, opt, min, max);
+        fprintf(err_out(), "invalid value '%s' for %s (expected %ld-%ld)\n", arg, opt, min, max);
         return -1;
     }
+    return 0;
+}
+
+/* A string option: rejected (like the same value in the file) when it does
+ * not fit, instead of being silently cut short. */
+static int cli_str(const char *opt, const char *arg, char *dst, size_t size) {
+    if (strlen(arg) >= size) {
+        fprintf(err_out(), "value for %s is too long (max %zu characters)\n", opt, size - 1);
+        return -1;
+    }
+    memcpy(dst, arg, strlen(arg) + 1);
     return 0;
 }
 
@@ -424,56 +474,79 @@ enum {
     OPT_BACKEND_NO_VERIFY,
 };
 
-int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) {
-    static struct option long_opts[] = {
-        {"port",           required_argument, NULL, 'p'},
-        {"cert",           required_argument, NULL, 'c'},
-        {"key",            required_argument, NULL, 'k'},
-        {"ca",             required_argument, NULL, 'a'},
-        {"backend",        required_argument, NULL, 'b'},
-        {"workers",        required_argument, NULL, 'w'},
-        {"log",            required_argument, NULL, 'l'},
-        {"verbose",        no_argument,       NULL, 'v'},
-        {"daemon",         no_argument,       NULL, 'd'},
-        {"config",         required_argument, NULL, 'f'},
-        {"health-port",    required_argument, NULL, 'H'},
-        {"groups",         required_argument, NULL, 'g'},
-        {"require-pq",     no_argument,       NULL, 'Q'},
-        {"rate-limit",     required_argument, NULL, 'R'},
-        {"json-log",       no_argument,       NULL, 'j'},
-        {"session-cache",  required_argument, NULL, 'S'},
-        {"mode",           required_argument, NULL, 'm'},
-        {"trusted-proxy",  required_argument, NULL, 'T'},
-        {"ocsp-response",  required_argument, NULL, 'O'},
-        {"backend-ca",     required_argument, NULL, OPT_BACKEND_CA},
-        {"backend-cert",   required_argument, NULL, OPT_BACKEND_CERT},
-        {"backend-key",    required_argument, NULL, OPT_BACKEND_KEY},
-        {"backend-no-verify", no_argument,    NULL, OPT_BACKEND_NO_VERIFY},
-        {"help",           no_argument,       NULL, 'h'},
-        {NULL, 0, NULL, 0}
-    };
+static const struct option g_long_opts[] = {
+    {"port",           required_argument, NULL, 'p'},
+    {"cert",           required_argument, NULL, 'c'},
+    {"key",            required_argument, NULL, 'k'},
+    {"ca",             required_argument, NULL, 'a'},
+    {"backend",        required_argument, NULL, 'b'},
+    {"workers",        required_argument, NULL, 'w'},
+    {"log",            required_argument, NULL, 'l'},
+    {"verbose",        no_argument,       NULL, 'v'},
+    {"daemon",         no_argument,       NULL, 'd'},
+    {"pid-file",       required_argument, NULL, 'P'},
+    {"config",         required_argument, NULL, 'f'},
+    {"health-port",    required_argument, NULL, 'H'},
+    {"groups",         required_argument, NULL, 'g'},
+    {"require-pq",     no_argument,       NULL, 'Q'},
+    {"rate-limit",     required_argument, NULL, 'R'},
+    {"json-log",       no_argument,       NULL, 'j'},
+    {"session-cache",  required_argument, NULL, 'S'},
+    {"mode",           required_argument, NULL, 'm'},
+    {"trusted-proxy",  required_argument, NULL, 'T'},
+    {"ocsp-response",  required_argument, NULL, 'O'},
+    {"backend-ca",     required_argument, NULL, OPT_BACKEND_CA},
+    {"backend-cert",   required_argument, NULL, OPT_BACKEND_CERT},
+    {"backend-key",    required_argument, NULL, OPT_BACKEND_KEY},
+    {"backend-no-verify", no_argument,    NULL, OPT_BACKEND_NO_VERIFY},
+    {"help",           no_argument,       NULL, 'h'},
+    {"version",        no_argument,       NULL, 'V'},
+    {NULL, 0, NULL, 0}
+};
+static const char g_short_opts[] = "p:c:k:a:b:w:l:vdP:f:H:g:R:jS:m:hVQT:O:";
 
-    optind = 1;
+int pq_server_config_prescan(int argc, char **argv, const char **config_path) {
+    int saved_opterr = opterr, opt, result = 0;
+    opterr = 0;                                   /* the full pass reports errors */
+    optind = 0;                                   /* restart getopt from scratch  */
+    *config_path = NULL;
+    while ((opt = getopt_long(argc, argv, g_short_opts, g_long_opts, NULL)) != -1) {
+        if (opt == 'f') *config_path = optarg;
+        else if (opt == 'h') result = 1;
+        else if (opt == 'V' && result == 0) result = 2;
+    }
+    opterr = saved_opterr;
+    return result;
+}
+
+int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) {
+    /* The first -b / -T replaces the file's list, later ones add to it. */
+    int cli_backends = 0, cli_proxies = 0;
+
+    optind = 0;
     int opt;
     long v;
-    while ((opt = getopt_long(argc, argv, "p:c:k:a:b:w:l:vdf:H:g:R:jS:m:hQT:O:",
-                              long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, g_short_opts, g_long_opts, NULL)) != -1) {
         switch (opt) {
         case 'p':
             if (cli_int("--port", optarg, 1, 65535, &v) != 0) return -1;
             cfg->listen_port = (uint16_t)v;
             break;
-        case 'c': safe_copy(cfg->cert_file, optarg, sizeof(cfg->cert_file)); break;
-        case 'k': safe_copy(cfg->key_file, optarg, sizeof(cfg->key_file)); break;
-        case 'a': safe_copy(cfg->ca_file, optarg, sizeof(cfg->ca_file)); break;
-        case 'O': safe_copy(cfg->ocsp_response_file, optarg, sizeof(cfg->ocsp_response_file)); break;
+        case 'c': if (cli_str("--cert", optarg, cfg->cert_file, sizeof(cfg->cert_file))) return -1; break;
+        case 'k': if (cli_str("--key", optarg, cfg->key_file, sizeof(cfg->key_file))) return -1; break;
+        case 'a': if (cli_str("--ca", optarg, cfg->ca_file, sizeof(cfg->ca_file))) return -1; break;
+        case 'O':
+            if (cli_str("--ocsp-response", optarg, cfg->ocsp_response_file,
+                        sizeof(cfg->ocsp_response_file))) return -1;
+            break;
         case 'b':
+            if (!cli_backends++) cfg->upstream_count = 0;
             if (cfg->upstream_count >= PQ_MAX_UPSTREAMS) {
-                fprintf(stderr, "too many backends (max %d)\n", PQ_MAX_UPSTREAMS);
+                fprintf(err_out(), "too many backends (max %d)\n", PQ_MAX_UPSTREAMS);
                 return -1;
             }
             if (parse_upstream(optarg, &cfg->upstreams[cfg->upstream_count]) != 0) {
-                fprintf(stderr, "invalid backend '%s' (expected host:port, [v6]:port, "
+                fprintf(err_out(), "invalid backend '%s' (expected host:port, [v6]:port, "
                         "unix:/path, tls://host:port, with optional ;weight=N "
                         "and ;sni=NAME for tls://)\n", optarg);
                 return -1;
@@ -484,17 +557,18 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) 
             if (cli_int("--workers", optarg, 0, 1024, &v) != 0) return -1;
             cfg->worker_threads = (int)v;
             break;
-        case 'l': safe_copy(cfg->log_file, optarg, sizeof(cfg->log_file)); break;
+        case 'l': if (cli_str("--log", optarg, cfg->log_file, sizeof(cfg->log_file))) return -1; break;
         case 'v': cfg->verbose = 1; cfg->log_level = 0; break;
         case 'd': cfg->daemonize = 1; break;
+        case 'P': if (cli_str("--pid-file", optarg, cfg->pid_file, sizeof(cfg->pid_file))) return -1; break;
         case 'f':
-            /* config file — already loaded before arg parsing */
+            /* config file — found by pq_server_config_prescan() and loaded first */
             break;
         case 'H':
             if (cli_int("--health-port", optarg, 0, 65535, &v) != 0) return -1;
             cfg->health_port = (int)v;
             break;
-        case 'g': safe_copy(cfg->tls_groups, optarg, sizeof(cfg->tls_groups)); break;
+        case 'g': if (cli_str("--groups", optarg, cfg->tls_groups, sizeof(cfg->tls_groups))) return -1; break;
         case 'Q': cfg->require_pq = 1; break;
         case 'R':
             if (cli_int("--rate-limit", optarg, 0, 1000000, &v) != 0) return -1;
@@ -511,39 +585,89 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) 
             if (strcmp(optarg, "http") == 0)     cfg->proxy_mode = PQ_PROXY_MODE_HTTP;
             else if (strcmp(optarg, "tcp") == 0) cfg->proxy_mode = PQ_PROXY_MODE_TCP;
             else {
-                fprintf(stderr, "invalid value '%s' for --mode (expected http or tcp)\n", optarg);
+                fprintf(err_out(), "invalid value '%s' for --mode (expected http or tcp)\n", optarg);
                 return -1;
             }
             break;
         case 'T':
+            if (!cli_proxies++) cfg->forwarding_proxy_count = 0;
             if (add_trusted_proxy_list(cfg, optarg) != 0) {
-                fprintf(stderr, "invalid value '%s' for --trusted-proxy (expected a "
+                fprintf(err_out(), "invalid value '%s' for --trusted-proxy (expected a "
                         "comma-separated list of IP addresses or CIDR ranges, max %d)\n",
                         optarg, PQ_MAX_TRUSTED_PROXIES);
                 return -1;
             }
             break;
         case OPT_BACKEND_CA:
-            safe_copy(cfg->backend_tls_ca, optarg, sizeof(cfg->backend_tls_ca));
+            if (cli_str("--backend-ca", optarg, cfg->backend_tls_ca, sizeof(cfg->backend_tls_ca)))
+                return -1;
             break;
         case OPT_BACKEND_CERT:
-            safe_copy(cfg->backend_tls_cert, optarg, sizeof(cfg->backend_tls_cert));
+            if (cli_str("--backend-cert", optarg, cfg->backend_tls_cert,
+                        sizeof(cfg->backend_tls_cert))) return -1;
             break;
         case OPT_BACKEND_KEY:
-            safe_copy(cfg->backend_tls_key, optarg, sizeof(cfg->backend_tls_key));
+            if (cli_str("--backend-key", optarg, cfg->backend_tls_key,
+                        sizeof(cfg->backend_tls_key))) return -1;
             break;
         case OPT_BACKEND_NO_VERIFY:
             cfg->backend_tls_verify = 0;
             break;
         case 'h':
             return 1; /* signal caller to print help */
+        case 'V':
+            return 2; /* signal caller to print the version */
         default:
             return -1;
         }
     }
     if (optind < argc) {
-        fprintf(stderr, "unexpected argument '%s'\n", argv[optind]);
+        fprintf(err_out(), "unexpected argument '%s'\n", argv[optind]);
         return -1;
+    }
+    return 0;
+}
+
+/* ======================================================================== */
+/* Relative paths                                                           */
+/* ======================================================================== */
+
+/* Prefix a relative path with base/; @p skip leading characters are kept
+ * as they are (the "unix:" of a backend). */
+static int absolute_path(char *path, size_t size, size_t skip, const char *base, const char *what) {
+    if (strlen(path) <= skip || path[skip] == '/') return 0;
+    char buf[PQ_MAX_PATH + 512];
+    int n = snprintf(buf, sizeof(buf), "%.*s%s/%s", (int)skip, path, base, path + skip);
+    if (n < 0 || (size_t)n >= size) {
+        fprintf(err_out(), "config: %s path too long once made absolute: %s/%s\n",
+                what, base, path + skip);
+        return -1;
+    }
+    memcpy(path, buf, (size_t)n + 1);
+    return 0;
+}
+
+int pq_server_config_absolute_paths(pq_server_config_t *cfg, const char *base) {
+    struct { char *p; size_t size; const char *what; } paths[] = {
+        { cfg->cert_file, sizeof(cfg->cert_file), "certificate" },
+        { cfg->key_file, sizeof(cfg->key_file), "key" },
+        { cfg->ca_file, sizeof(cfg->ca_file), "CA" },
+        { cfg->ocsp_response_file, sizeof(cfg->ocsp_response_file), "OCSP response" },
+        { cfg->backend_tls_ca, sizeof(cfg->backend_tls_ca), "backend CA" },
+        { cfg->backend_tls_cert, sizeof(cfg->backend_tls_cert), "backend certificate" },
+        { cfg->backend_tls_key, sizeof(cfg->backend_tls_key), "backend key" },
+        { cfg->log_file, sizeof(cfg->log_file), "log file" },
+        { cfg->pid_file, sizeof(cfg->pid_file), "pid file" },
+        { cfg->config_file_path, sizeof(cfg->config_file_path), "config file" },
+        { cfg->cert_store_path, sizeof(cfg->cert_store_path), "certificate store" },
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++)
+        if (absolute_path(paths[i].p, paths[i].size, 0, base, paths[i].what) != 0) return -1;
+    for (int i = 0; i < cfg->upstream_count && i < PQ_MAX_UPSTREAMS; i++) {
+        pq_upstream_t *u = &cfg->upstreams[i];
+        if (strncmp(u->host, "unix:", 5) == 0 &&
+            absolute_path(u->host, sizeof(u->host), 5, base, "backend socket") != 0)
+            return -1;
     }
     return 0;
 }
@@ -556,63 +680,63 @@ int pq_server_config_validate(const pq_server_config_t *cfg) {
     unsigned char addr[sizeof(struct in6_addr)];
     if (inet_pton(AF_INET, cfg->bind_address, addr) != 1 &&
         inet_pton(AF_INET6, cfg->bind_address, addr) != 1) {
-        fprintf(stderr, "config: listen address '%s' is not a valid IPv4/IPv6 address\n",
+        fprintf(err_out(), "config: listen address '%s' is not a valid IPv4/IPv6 address\n",
                 cfg->bind_address);
         return -1;
     }
     if (cfg->listen_port == 0) {
-        fprintf(stderr, "config: listen port must be > 0\n");
+        fprintf(err_out(), "config: listen port must be > 0\n");
         return -1;
     }
     if (cfg->cert_file[0] == '\0') {
-        fprintf(stderr, "config: TLS certificate file is required (--cert or [tls] cert=)\n");
+        fprintf(err_out(), "config: TLS certificate file is required (--cert or [tls] cert=)\n");
         return -1;
     }
     if (cfg->key_file[0] == '\0') {
-        fprintf(stderr, "config: TLS private key file is required (--key or [tls] key=)\n");
+        fprintf(err_out(), "config: TLS private key file is required (--key or [tls] key=)\n");
         return -1;
     }
     if (access(cfg->cert_file, R_OK) != 0) {
-        fprintf(stderr, "config: certificate file not readable: %s\n", cfg->cert_file);
+        fprintf(err_out(), "config: certificate file not readable: %s\n", cfg->cert_file);
         return -1;
     }
     if (access(cfg->key_file, R_OK) != 0) {
-        fprintf(stderr, "config: key file not readable: %s\n", cfg->key_file);
+        fprintf(err_out(), "config: key file not readable: %s\n", cfg->key_file);
         return -1;
     }
     if (cfg->ocsp_response_file[0] && access(cfg->ocsp_response_file, R_OK) != 0) {
-        fprintf(stderr, "config: OCSP response file not readable: %s\n", cfg->ocsp_response_file);
+        fprintf(err_out(), "config: OCSP response file not readable: %s\n", cfg->ocsp_response_file);
         return -1;
     }
     if (cfg->upstream_count == 0) {
-        fprintf(stderr, "config: at least one upstream backend is required (--backend or [upstream] backend=)\n");
+        fprintf(err_out(), "config: at least one upstream backend is required (--backend or [upstream] backend=)\n");
         return -1;
     }
     for (int i = 0; i < cfg->upstream_count; i++) {
         const pq_upstream_t *u = &cfg->upstreams[i];
         if (strncmp(u->host, "unix:", 5) != 0 && u->port == 0) {
-            fprintf(stderr, "config: backend '%s' has no valid port\n", u->host);
+            fprintf(err_out(), "config: backend '%s' has no valid port\n", u->host);
             return -1;
         }
     }
     if (!cfg->backend_tls_cert[0] != !cfg->backend_tls_key[0]) {
-        fprintf(stderr, "config: [upstream] tls_cert and tls_key must be set together\n");
+        fprintf(err_out(), "config: [upstream] tls_cert and tls_key must be set together\n");
         return -1;
     }
     const char *backend_files[] = { cfg->backend_tls_ca, cfg->backend_tls_cert,
                                     cfg->backend_tls_key };
     for (size_t i = 0; i < sizeof(backend_files) / sizeof(backend_files[0]); i++) {
         if (backend_files[i][0] && access(backend_files[i], R_OK) != 0) {
-            fprintf(stderr, "config: backend TLS file not readable: %s\n", backend_files[i]);
+            fprintf(err_out(), "config: backend TLS file not readable: %s\n", backend_files[i]);
             return -1;
         }
     }
     if (cfg->require_client_auth && cfg->ca_file[0] == '\0') {
-        fprintf(stderr, "config: CA file required when client auth is enabled\n");
+        fprintf(err_out(), "config: CA file required when client auth is enabled\n");
         return -1;
     }
     if (cfg->max_connections < 1) {
-        fprintf(stderr, "config: max_connections must be >= 1\n");
+        fprintf(err_out(), "config: max_connections must be >= 1\n");
         return -1;
     }
     return 0;
@@ -638,7 +762,7 @@ void pq_server_config_print(const pq_server_config_t *cfg) {
     if (cfg->ocsp_response_file[0])
         printf("  OCSP staple:  %s\n", cfg->ocsp_response_file);
     printf("  Client auth:  %s\n", cfg->require_client_auth ? "required" : "off");
-    printf("  TLS groups:   %s\n", cfg->tls_groups[0] ? cfg->tls_groups : "(crypto registry)");
+    printf("  TLS groups:   %s\n", cfg->tls_groups[0] ? cfg->tls_groups : PQ_DEFAULT_TLS_GROUPS " (default)");
     printf("  Require PQ:   %s\n", cfg->require_pq ? "yes" : "no");
     printf("  Min TLS ver:  %s\n", cfg->tls_min_version == 0x0304 ? "1.3" : "1.2");
     printf("  Session cache: %d\n", cfg->session_cache_size);
