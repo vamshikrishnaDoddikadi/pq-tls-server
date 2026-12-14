@@ -361,6 +361,21 @@ TEST(test_mgmt_config) {
     ASSERT(strcmp(cfg.mgmt_bind, "0.0.0.0") == 0);         /* deprecated alias */
     ASSERT(load_ini(&cfg, "[mgmt]\nlocalhost_only = true\n") == 0);
     ASSERT(strcmp(cfg.mgmt_bind, "127.0.0.1") == 0);
+    /* MS-7: the alias still decides, but the server can tell (and warn) */
+    ASSERT(load_ini(&cfg, "[mgmt]\nbind = 127.0.0.1\nlocalhost_only = false\n") == 0);
+    ASSERT(strcmp(cfg.mgmt_bind, "0.0.0.0") == 0 && cfg.mgmt_bind_by_alias == 2);
+    ASSERT(load_ini(&cfg, "[mgmt]\nlocalhost_only = false\n") == 0 && cfg.mgmt_bind_by_alias == 1);
+    ASSERT(load_ini(&cfg, "[mgmt]\nlocalhost_only = false\nbind = 127.0.0.1\n") == 0);
+    ASSERT(strcmp(cfg.mgmt_bind, "127.0.0.1") == 0 && cfg.mgmt_bind_by_alias == -1);
+    /* [mgmt] origin = scheme://host[:port], repeatable */
+    ASSERT(load_ini(&cfg, "[mgmt]\norigin = https://admin.example.com/\n"
+                          "origin = http://[2001:db8::1]:8080\n") == 0);
+    ASSERT(cfg.mgmt_origin_count == 2 && strcmp(cfg.mgmt_origin[0], "https://admin.example.com") == 0);
+    ASSERT(strcmp(cfg.mgmt_origin[1], "http://[2001:db8::1]:8080") == 0);
+    ASSERT(load_ini(&cfg, "[mgmt]\norigin = admin.example.com\n") != 0);
+    ASSERT(load_ini(&cfg, "[mgmt]\norigin = https://admin.example.com/ui\n") != 0);
+    ASSERT(load_ini(&cfg, "[mgmt]\norigin = https://\n") != 0);
+    ASSERT(load_ini(&cfg, "[mgmt]\norigin = https://user@host\n") != 0);
     ASSERT(load_ini(&cfg, "[mgmt]\nbind = localhost\n") != 0);
     ASSERT(load_ini(&cfg, "[mgmt]\nallow = 10.0.0.0/33\n") != 0);
 

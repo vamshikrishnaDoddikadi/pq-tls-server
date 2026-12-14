@@ -63,6 +63,8 @@ static char g_bind_desc[80];            /* "127.0.0.1:9090" */
 static pq_cidr_t g_allow[PQ_MAX_MGMT_ALLOW];
 static int g_allow_n;
 static int g_enabled;                   /* [mgmt] enabled: UI and API, not just probes */
+static char g_origin[PQ_MAX_MGMT_ORIGIN][128];  /* [mgmt] origin */
+static int g_origin_n;
 static pthread_t g_loop_tid;
 static pthread_t g_worker_tid[MGMT_WORKERS];
 static int g_workers_started;
@@ -169,25 +171,101 @@ static const char *find_header(const char *head, size_t head_len, const char *na
     return found;
 }
 
-/* Browsers send Origin (and Sec-Fetch-Site) with state-changing requests:
- * refuse those from another origin. A page on another port of the same
- * host is "same-site", so SameSite cookies would not have stopped it; the
- * API takes only Bearer tokens anyway. Clients that send neither header
- * (curl, scripts) pass and still need the token. */
-static int same_origin(const char *head, size_t head_len) {
-    size_t n = 0, hn = 0;
-    const char *sfs = find_header(head, head_len, "Sec-Fetch-Site", &n, NULL);
-    if (sfs && !(n == 11 && strncasecmp(sfs, "same-origin", 11) == 0) &&
-        !(n == 4 && strncasecmp(sfs, "none", 4) == 0))
-        return 0;
+/* Only "Authorization: Bearer <token>" authenticates (no cookies). */
+static void bearer_token(const char *head, size_t head_len, char *token, size_t cap) {
+    size_t n = 0;
+    const char *a = find_header(head, head_len, "Authorization", &n, NULL);
+    token[0] = '\0';
+    if (a && n > 7 && strncasecmp(a, "Bearer ", 7) == 0) {
+        a += 7; n -= 7;
+        while (n && *a == ' ') { a++; n--; }
+        if (n < cap) { memcpy(token, a, n); token[n] = '\0'; }
+    }
+}
+
+/* Client-supplied header text for an error message: printable ASCII
+ * without quotes or backslashes, at most 100 characters. */
+static void clean_copy(char *out, size_t cap, const char *v, size_t n) {
+    size_t j = 0;
+    for (size_t i = 0; i < n && j + 1 < cap && j < 100; i++)
+        out[j++] = (v[i] > 0x20 && v[i] < 0x7f && v[i] != '"' && v[i] != '\\') ? v[i] : '?';
+    out[j] = '\0';
+}
+
+/* Login and setup are the only state-changing requests that need no token,
+ * so they are the only ones a cross-site page could forge: every other one
+ * needs the Authorization header, which another origin cannot send (the
+ * CORS preflight grants nothing). Refused only when the browser says it
+ * comes from an origin that is neither this Host, the X-Forwarded-Host a
+ * reverse proxy passes, nor an [mgmt] origin entry; clients that send no
+ * Origin (curl, scripts) pass. Returns 1 if allowed; else err is set. */
+static int origin_ok(const char *head, size_t head_len, char *err, size_t errcap) {
+    size_t n = 0, hn = 0, xn = 0;
     const char *o = find_header(head, head_len, "Origin", &n, NULL);
     if (!o) return 1;
+    for (int i = 0; i < g_origin_n; i++)
+        if (strlen(g_origin[i]) == n && strncasecmp(g_origin[i], o, n) == 0) return 1;
     const char *sep = n > 3 ? memmem(o, n, "://", 3) : NULL;
-    if (!sep) return 0;                                    /* "null" or junk */
-    const char *auth = sep + 3;
+    const char *auth = sep ? sep + 3 : o;
     size_t alen = n - (size_t)(auth - o);
     const char *host = find_header(head, head_len, "Host", &hn, NULL);
-    return host && hn == alen && strncasecmp(host, auth, alen) == 0;
+    if (sep && host && hn == alen && strncasecmp(host, auth, alen) == 0) return 1;
+    const char *xfh = find_header(head, head_len, "X-Forwarded-Host", &xn, NULL);
+    if (xfh) {                                   /* "a, b": the first is the client's */
+        const char *c = memchr(xfh, ',', xn);
+        if (c) xn = (size_t)(c - xfh);
+        while (xn && (xfh[xn - 1] == ' ' || xfh[xn - 1] == '\t')) xn--;
+        if (sep && xn == alen && strncasecmp(xfh, auth, alen) == 0) return 1;
+    }
+    char ov[128], hv[128];
+    clean_copy(ov, sizeof(ov), o, n);
+    clean_copy(hv, sizeof(hv), host ? host : "", host ? hn : 0);
+    snprintf(err, errcap, "{\"error\":\"Cross-origin request refused: Origin %s does not match "
+             "the Host header (%s). Behind a reverse proxy, pass the original Host header "
+             "(nginx: proxy_set_header Host $host; Apache: ProxyPreserveHost On) or "
+             "X-Forwarded-Host, or add '[mgmt] origin = %s' to the configuration.\"}",
+             ov, hv, ov);
+    return 0;
+}
+
+/* DNS rebinding: a page on attacker.example that resolves to this server
+ * is same-origin with it. Anonymous API requests and logins are therefore
+ * answered only for Host names that cannot be rebound: IP literals,
+ * localhost, and the hosts of [mgmt] origin entries. No Host (HTTP/1.0)
+ * is no browser. */
+static int host_ok(const char *head, size_t head_len, char *err, size_t errcap) {
+    size_t n = 0;
+    const char *h = find_header(head, head_len, "Host", &n, NULL);
+    if (!h) return 1;
+    char name[256];
+    unsigned char a[16];
+    if (n == 0 || n >= sizeof(name)) goto refuse;
+    memcpy(name, h, n);
+    name[n] = '\0';
+    if (name[0] == '[') {                       /* "[::1]:9090" */
+        char *e = strchr(name, ']');
+        if (!e) goto refuse;
+        *e = '\0';
+        if (inet_pton(AF_INET6, name + 1, a) == 1) return 1;
+        goto refuse;
+    }
+    char *colon = strchr(name, ':');
+    if (colon) *colon = '\0';
+    if (inet_pton(AF_INET, name, a) == 1 || strcasecmp(name, "localhost") == 0) return 1;
+    for (int i = 0; i < g_origin_n; i++) {
+        const char *oh = strstr(g_origin[i], "://") + 3;
+        size_t ol = strcspn(oh, oh[0] == '[' ? "]" : ":");
+        if (oh[0] == '[') { oh++; ol--; }
+        if (strlen(name) == ol && strncasecmp(name, oh, ol) == 0) return 1;
+    }
+refuse: ;
+    char hv[128];
+    clean_copy(hv, sizeof(hv), h, n);
+    snprintf(err, errcap, "{\"error\":\"Unknown Host '%s': the management server answers "
+             "anonymous requests and logins only for an IP address, localhost or the host of "
+             "an '[mgmt] origin' entry (add '[mgmt] origin = https://%s' if this is its "
+             "name)\"}", hv, hv);
+    return 0;
 }
 
 /* ======================================================================== */
@@ -204,7 +282,7 @@ typedef struct {
 static pthread_mutex_t g_stream_lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_int g_streams;            /* live stream threads (stop waits for 0) */
 static int g_auth_streams;
-static char g_anon_ip[MGMT_ANON_STREAMS][64];   /* "" = free slot */
+static char g_anon_ip[MGMT_ANON_STREAMS][64];   /* source key; "" = free slot */
 static __thread long t_stream_deadline;         /* 0 = none */
 
 /* The request a worker is handling (for pq_mgmt_spawn_stream). */
@@ -231,7 +309,8 @@ static void *stream_thread(void *p) {
 
 int pq_mgmt_spawn_stream(int fd, void (*fn)(int fd, void *arg), void *arg) {
     int authed = t_req_token && t_req_token[0] && mgmt_auth_validate_session(t_req_token);
-    const char *ip = t_req_ip ? t_req_ip : "";
+    char ip[64];
+    mgmt_auth_source_key(t_req_ip && t_req_ip[0] ? t_req_ip : "?", ip, sizeof(ip));
     int slot = -1, ok = 0;
 
     pthread_mutex_lock(&g_stream_lock);
@@ -245,7 +324,7 @@ int pq_mgmt_spawn_stream(int fd, void (*fn)(int fd, void *arg), void *arg) {
             else if (strcmp(g_anon_ip[i], ip) == 0) same++;
         }
         ok = slot >= 0 && same < MGMT_ANON_STREAMS_PER_IP;
-        if (ok) snprintf(g_anon_ip[slot], sizeof(g_anon_ip[slot]), "%s", ip[0] ? ip : "?");
+        if (ok) snprintf(g_anon_ip[slot], sizeof(g_anon_ip[slot]), "%s", ip);
     }
     pthread_mutex_unlock(&g_stream_lock);
     if (!ok) return -1;
@@ -331,24 +410,14 @@ static void handle_request(mgmt_req_t *r) {
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    /* Only "Authorization: Bearer <token>" authenticates (no cookies). */
-    char token[128] = {0};
-    size_t n = 0;
-    const char *a = find_header(r->buf, r->head_len, "Authorization", &n, NULL);
-    if (a && n > 7 && strncasecmp(a, "Bearer ", 7) == 0) {
-        a += 7; n -= 7;
-        while (n && *a == ' ') { a++; n--; }
-        if (n < sizeof(token)) memcpy(token, a, n);
-    }
+    char token[128];
+    bearer_token(r->buf, r->head_len, token, sizeof(token));
 
     t_req_ip = r->ip;
     t_req_token = token;
     t_fd_taken = 0;
 
-    int safe = strcmp(r->method, "GET") == 0 || strcmp(r->method, "HEAD") == 0;
-    if (!safe && !same_origin(r->buf, r->head_len)) {
-        send_json_error(fd, "403 Forbidden", "{\"error\":\"Cross-origin request refused\"}");
-    } else if (strcmp(r->clean, "/api/stream") == 0 && strcmp(r->method, "GET") == 0) {
+    if (strcmp(r->clean, "/api/stream") == 0 && strcmp(r->method, "GET") == 0) {
         if (pq_mgmt_spawn_stream(fd, sse_stream_fn, g_mgr) != 0)
             send_json_error(fd, "503 Service Unavailable", "{\"error\":\"Too many open streams\"}");
     } else {
@@ -399,7 +468,10 @@ static void *worker_thread(void *arg) {
 typedef struct {
     int     fd;                         /* -1 = free */
     char    ip[64];
+    char    src[64];                    /* per-client limit key (IPv6: /64) */
     long    accepted, deadline;         /* monotonic ms */
+    long    last_io;                    /* last bytes received (or answer started) */
+    int     head_only;                  /* HEAD: no body */
     char   *buf;                        /* request being read */
     size_t  len, cap;
     int     writing;                    /* 1 = answering, 2 = lingering after it */
@@ -457,6 +529,7 @@ static void conn_respond(conn_t *c, const char *status, const char *ctype,
                          const void *body, size_t blen, int static_body) {
     char head[1536];
     int hl = build_head(head, sizeof(head), status, ctype, blen);
+    if (c->head_only) blen = 0;         /* Content-Length of the GET answer, no body */
     size_t own = (size_t)(hl < 0 ? 0 : hl) + (static_body ? 0 : blen);
     free(c->buf);
     c->buf = NULL;
@@ -468,7 +541,8 @@ static void conn_respond(conn_t *c, const char *status, const char *ctype,
     c->ext = static_body ? body : NULL;
     c->ext_len = static_body ? blen : 0;
     c->writing = 1;
-    c->deadline = now_ms() + MGMT_REQ_TIMEOUT_MS;
+    c->last_io = now_ms();
+    c->deadline = c->last_io + MGMT_REQ_TIMEOUT_MS;
     conn_write(c);
 }
 
@@ -510,8 +584,14 @@ static void route(conn_t *c, size_t head_len) {
         conn_json(c, "400 Bad Request", "{\"error\":\"Bad request\"}");
         return;
     }
+    if (strncasecmp(path, "http://", 7) == 0 || strncasecmp(path, "https://", 8) == 0) {
+        /* absolute form: route on its path */
+        const char *pp = strchr(strstr(path, "://") + 3, '/');
+        memmove(path, pp ? pp : "/", strlen(pp ? pp : "/") + 1);
+    }
     snprintf(clean, sizeof(clean), "%.*s", (int)strcspn(path, "?"), path);
-    int get = strcmp(method, "GET") == 0;
+    c->head_only = strcmp(method, "HEAD") == 0;
+    int get = strcmp(method, "GET") == 0 || c->head_only;
 
     /* Probes and scrapes: always served, never queued behind API work. */
     if (get && strcmp(clean, "/health") == 0) {
@@ -529,14 +609,26 @@ static void route(conn_t *c, size_t head_len) {
         conn_json(c, "404 Not Found", "{\"error\":\"Not Found\"}");
         return;
     }
+    int api = strncmp(clean, "/api/", 5) == 0;
+    int login = strcmp(method, "POST") == 0 &&
+                (strcmp(clean, "/api/auth/login") == 0 || strcmp(clean, "/api/auth/setup") == 0);
+    char err[1024], token[128];
+    if (api) bearer_token(c->buf, head_len, token, sizeof(token));
+    if (api && (login || !token[0] || !mgmt_auth_validate_session(token)) &&
+        !host_ok(c->buf, head_len, err, sizeof(err))) {
+        conn_json(c, "421 Misdirected Request", err);
+        return;
+    }
     if (get && strcmp(clean, "/api/stats") == 0) {
         char buf[2048];
         pq_conn_manager_metrics_json(g_mgr, buf, sizeof(buf));
         conn_json(c, "200 OK", buf);
         return;
     }
-
-    int api = strncmp(clean, "/api/", 5) == 0;
+    if (login && !origin_ok(c->buf, head_len, err, sizeof(err))) {
+        conn_json(c, "403 Forbidden", err);
+        return;
+    }
     if (api && strcmp(method, "OPTIONS") == 0) {
         /* CORS preflight: answered, but nothing is granted. */
         conn_respond(c, "204 No Content", "text/plain", NULL, 0, 0);
@@ -577,6 +669,38 @@ static int grow(conn_t *c, size_t need) {
     return 0;
 }
 
+/* Length of the request head (up to and including the empty line), 0 if
+ * incomplete. Lines may end in CRLF or a bare LF (RFC 9112 2.2). */
+static size_t head_end(const char *b, size_t len) {
+    for (const char *p = memchr(b, '\n', len); p; p = memchr(p + 1, '\n', len - (size_t)(p + 1 - b))) {
+        size_t rest = len - (size_t)(p + 1 - b);
+        if (rest >= 1 && p[1] == '\n') return (size_t)(p + 2 - b);
+        if (rest >= 2 && p[1] == '\r' && p[2] == '\n') return (size_t)(p + 3 - b);
+        if (rest == 0) break;
+    }
+    return 0;
+}
+
+/* Every header line is "name: value" with a token as name: whitespace
+ * before the colon, a missing colon or a folded line is refused
+ * (RFC 9112 5.1), not read as some other header. */
+static int head_fields_valid(const char *head, size_t head_len) {
+    const char *end = head + head_len;
+    const char *p = memchr(head, '\n', head_len);     /* skip the request line */
+    while (p && ++p < end) {
+        const char *eol = memchr(p, '\n', (size_t)(end - p));
+        if (!eol) break;
+        const char *le = (eol > p && eol[-1] == '\r') ? eol - 1 : eol;
+        if (le == p) break;                            /* the empty line */
+        const char *colon = memchr(p, ':', (size_t)(le - p));
+        if (!colon || colon == p) return 0;
+        for (const char *q = p; q < colon; q++)
+            if (*q <= ' ' || *q >= 0x7f || strchr("\"(),/;<=>?@[\\]{}", *q)) return 0;
+        p = eol;
+    }
+    return 1;
+}
+
 static void conn_read(conn_t *c) {
     if (c->len == c->cap) {
         if (c->cap >= MGMT_REQ_MAX) {
@@ -590,14 +714,18 @@ static void conn_read(conn_t *c) {
     if (n <= 0) { conn_close(c); return; }
     c->len += (size_t)n;
     c->buf[c->len] = '\0';
+    c->last_io = now_ms();
 
-    const char *e = memmem(c->buf, c->len, "\r\n\r\n", 4);
-    if (!e) {
+    size_t head_len = head_end(c->buf, c->len), vlen = 0;
+    if (!head_len) {
         if (c->len >= MGMT_REQ_MAX)
             conn_json(c, "431 Request Header Fields Too Large", "{\"error\":\"Request too large\"}");
         return;
     }
-    size_t head_len = (size_t)(e - c->buf) + 4, vlen = 0;
+    if (!head_fields_valid(c->buf, head_len)) {
+        conn_json(c, "400 Bad Request", "{\"error\":\"Malformed header line\"}");
+        return;
+    }
     int cnt = 0;
     if (find_header(c->buf, head_len, "Transfer-Encoding", &vlen, NULL)) {
         conn_json(c, "501 Not Implemented", "{\"error\":\"Transfer-Encoding is not supported\"}");
@@ -645,6 +773,17 @@ static int client_allowed(const char *ip) {
     return pq_cidr_parse_addr(ip, addr) > 0 && pq_cidr_list_match(g_allow, g_allow_n, addr);
 }
 
+static int evict_rank(const conn_t *c) {
+    return c->writing == 2 ? 0 : (!c->writing && c->len == 0) ? 1 : 2;
+}
+
+/* Should @p c be evicted rather than @p than (NULL: anything)? */
+static int evict_before(const conn_t *c, const conn_t *than) {
+    if (!than) return 1;
+    int a = evict_rank(c), b = evict_rank(than);
+    return a != b ? a < b : c->last_io < than->last_io;
+}
+
 /* Accept what is pending. On EMFILE/ENFILE stop polling the listener for a
  * moment instead of spinning on it. */
 static void accept_ready(long *paused_until) {
@@ -675,26 +814,32 @@ static void accept_ready(long *paused_until) {
             close(fd);
             continue;
         }
-        /* No refusals: when this address (or the whole table) is at its
-         * limit, its (the table's) stalest connection makes room, so a
-         * probe always gets in and idle connections cannot pin slots. */
-        conn_t *slot = NULL, *oldest = NULL, *oldest_same = NULL;
+        /* No refusals: when this client (IPv6: its /64) or the whole table
+         * is at its limit, one of its (the table's) connections makes room,
+         * so a probe always gets in and idle connections cannot pin slots.
+         * The victim is the least useful one: lingering after its answer,
+         * then sent nothing yet, then idle longest; so a flood of empty
+         * connections cannot cut off a request that is still arriving. */
+        char src[64];
+        mgmt_auth_source_key(ip, src, sizeof(src));
+        conn_t *slot = NULL, *victim = NULL, *victim_same = NULL;
         int same = 0;
         for (int i = 0; i < MGMT_MAX_CONNS; i++) {
             conn_t *c = &g_conns[i];
             if (c->fd < 0) { if (!slot) slot = c; continue; }
-            if (strcmp(c->ip, ip) == 0) {
+            if (strcmp(c->src, src) == 0) {
                 same++;
-                if (!oldest_same || c->accepted < oldest_same->accepted) oldest_same = c;
+                if (evict_before(c, victim_same)) victim_same = c;
             }
-            if (!oldest || c->accepted < oldest->accepted) oldest = c;
+            if (evict_before(c, victim)) victim = c;
         }
-        if (same >= MGMT_MAX_CONNS_PER_IP) slot = oldest_same;
-        else if (!slot) slot = oldest;
+        if (same >= MGMT_MAX_CONNS_PER_IP) slot = victim_same;
+        else if (!slot) slot = victim;
         if (slot->fd >= 0) conn_close(slot);
         slot->fd = fd;
         snprintf(slot->ip, sizeof(slot->ip), "%s", ip);
-        slot->accepted = now_ms();
+        snprintf(slot->src, sizeof(slot->src), "%s", src);
+        slot->accepted = slot->last_io = now_ms();
         slot->deadline = slot->accepted + MGMT_REQ_TIMEOUT_MS;
     }
 }
@@ -817,6 +962,9 @@ int pq_mgmt_start(pq_conn_manager_t *mgr, pq_server_config_t *config,
     g_config = config;
     g_enabled = config->mgmt_enabled;
     snprintf(g_config_path, sizeof(g_config_path), "%s", config_path ? config_path : "");
+    for (g_origin_n = 0; g_origin_n < config->mgmt_origin_count && g_origin_n < PQ_MAX_MGMT_ORIGIN;
+         g_origin_n++)
+        snprintf(g_origin[g_origin_n], sizeof(g_origin[0]), "%s", config->mgmt_origin[g_origin_n]);
 
     mgmt_auth_init();
     log_streamer_init(NULL);
@@ -848,6 +996,20 @@ int pq_mgmt_start(pq_conn_manager_t *mgr, pq_server_config_t *config,
         pq_server_log(PQ_LOG_WARN, "Management port %s accepts plain-HTTP connections from the "
                "network%s", g_bind_desc,
                config->mgmt_allow_count ? "" : "; restrict it with [mgmt] allow or a firewall");
+    /* 2.3.0 wrote "localhost_only = false" into every saved [mgmt]; the
+     * alias still decides the address (behaviour is kept), but say so. */
+    if (config->mgmt_bind_by_alias == 2 ||
+        (config->mgmt_bind_by_alias == 1 && !is_loopback(config->mgmt_bind)))
+        pq_server_log(PQ_LOG_WARN | PQ_LOG_ALWAYS, "Management port %s: the address comes from "
+               "the deprecated line 'localhost_only = %s' in [mgmt] of %s%s%s. Version 2.3.0 "
+               "wrote that line into every saved configuration. Replace it with "
+               "'bind = 127.0.0.1' to keep the dashboard on this host only, or with "
+               "'bind = %s' to keep the current address.",
+               g_bind_desc, is_loopback(config->mgmt_bind) ? "true" : "false",
+               config_path && config_path[0] ? config_path : "the configuration file",
+               is_loopback(config->mgmt_bind) ? "" : ", so it listens on ALL network interfaces",
+               config->mgmt_bind_by_alias == 2 ? " (it overrides the 'bind' line above it)" : "",
+               config->mgmt_bind);
 
     if (g_enabled && mgmt_auth_needs_setup(config)) {
         const char *tok = mgmt_auth_setup_token_init();

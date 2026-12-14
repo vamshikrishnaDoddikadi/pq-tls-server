@@ -20,6 +20,7 @@
 #define PQ_MAX_ACL        256
 #define PQ_MAX_TRUSTED_PROXIES 64
 #define PQ_MAX_MGMT_ALLOW      32
+#define PQ_MAX_MGMT_ORIGIN     8
 
 /* Default TLS key exchange groups: the hybrid post-quantum groups (IETF
  * draft-ietf-tls-ecdhe-mlkem) in their own preference tuple, then classical
@@ -133,6 +134,9 @@ typedef struct {
     char      mgmt_bind[64];                 /* Management listen address (127.0.0.1) */
     char      mgmt_allow[PQ_MAX_MGMT_ALLOW][64]; /* Clients allowed on the mgmt port */
     int       mgmt_allow_count;              /* 0 = any client                    */
+    char      mgmt_origin[PQ_MAX_MGMT_ORIGIN][128]; /* extra origins for login/setup */
+    int       mgmt_origin_count;
+    int       mgmt_bind_by_alias;            /* bind set by localhost_only: 1, over a bind line: 2 */
 
     /* --- Misc --- */
     int       verbose;
