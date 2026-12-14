@@ -235,26 +235,249 @@ TEST(test_oversized_head) {
     PASS("test_oversized_head");
 }
 
-TEST(test_binary_protocol_passthrough) {
-    const unsigned char tls_like[] = {0x16, 0x03, 0x01, 0x00, 0x05, 'X', '-', 'P', 'Q', 0};
+/* Feed raw bytes to a fresh rewriter; returns the status, output in g_a. */
+static int rewrite_raw(const void *in, size_t len) {
     memset(&g_a, 0, sizeof(g_a));
     pq_http_rewriter_t *rw = pq_http_rewriter_new(INJ);
-    ASSERT(pq_http_rewriter_feed(rw, tls_like, sizeof(tls_like), sink_emit, &g_a) == PQ_RW_OK);
-    ASSERT(pq_http_rewriter_is_passthrough(rw));
-    ASSERT(g_a.len == sizeof(tls_like));
-    ASSERT(memcmp(g_a.buf, tls_like, sizeof(tls_like)) == 0);
+    ASSERT(rw);
+    int rc = pq_http_rewriter_feed(rw, in, len, sink_emit, &g_a);
+    ASSERT(!pq_http_rewriter_is_passthrough(rw));
+    pq_http_rewriter_free(rw);
+    return rc;
+}
+
+/* Feed a backend response string. */
+static int respond(pq_http_rewriter_t *rw, sink_t *s, const char *resp) {
+    return pq_http_rewriter_on_response(rw, (const unsigned char *)resp, strlen(resp), sink_emit, s);
+}
+
+TEST(test_non_http_rejected) {
+    /* CONN-01 / HTTP-02 / HTTP-03: these used to switch the connection to an
+     * unrewritten relay; Python http.server and h2c backends accepted the
+     * spoofed headers. Now: 400 and nothing reaches the backend. */
+    static const char *const bad[] = {
+        " GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 6.6.6.6\r\n\r\n",
+        "\tGET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 6.6.6.6\r\n\r\n",
+        "\x0bGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        "\x0cGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        "\r\n \r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        "\x85GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+        "PRI * HTTP/2.0\r\n\r\nGET /afterpri HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 6.6.6.6\r\n\r\n",
+        NULL
+    };
+    for (int i = 0; bad[i]; i++) {
+        int rc = rewrite_raw(bad[i], strlen(bad[i]));
+        if (rc != PQ_RW_BAD_REQUEST || g_a.len != 0)
+            fprintf(stderr, "case %d: rc=%d out=%zu\n", i, rc, g_a.len);
+        ASSERT(rc == PQ_RW_BAD_REQUEST && g_a.len == 0);
+    }
+    const unsigned char tls_like[] = {0x16, 0x03, 0x01, 0x00, 0x05, 'X', '-', 'P', 'Q', 0};
+    ASSERT(rewrite_raw(tls_like, sizeof(tls_like)) == PQ_RW_BAD_REQUEST && g_a.len == 0);
+
+    /* A later request on the connection gets the same treatment. */
+    const char *two = "GET /1 HTTP/1.1\r\nHost: a\r\n\r\n GET /2 HTTP/1.1\r\nHost: a\r\n\r\n";
+    ASSERT(rewrite_raw(two, strlen(two)) == PQ_RW_BAD_REQUEST);
+    ASSERT(count_occurrences(g_a.buf, "GET ") == 1);
+    PASS("test_non_http_rejected");
+}
+
+TEST(test_underscore_framing_rejected) {
+    /* HTTP-01: 'Content_Length' was taken as framing by the proxy but not by
+     * backends (CL.0 smuggling). Every '_' spelling is refused. */
+    static const char *const bad[] = {
+        "POST / HTTP/1.1\r\nHost: a\r\nContent_Length: 5\r\n\r\nGET /",
+        "POST / HTTP/1.1\r\nHost: a\r\ncontent_length: 5\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent_Length: 5\r\n\r\nabcde",
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer_Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: a\r\nTRANSFER_ENCODING: chunked\r\n\r\n0\r\n\r\n",
+        NULL
+    };
+    for (int i = 0; bad[i]; i++) {
+        int rc = rewrite(bad[i], &g_a);
+        if (rc != PQ_RW_BAD_REQUEST) fprintf(stderr, "case %d not rejected: %s\n", i, bad[i]);
+        ASSERT(rc == PQ_RW_BAD_REQUEST && g_a.len == 0);
+    }
+    /* The real names, in any case, still work. */
+    ASSERT(rewrite("POST / HTTP/1.1\r\nHost: a\r\nCONTENT-LENGTH: 2\r\n\r\nok"
+                   "GET /n HTTP/1.1\r\nHost: a\r\n\r\n", &g_a) == PQ_RW_OK);
+    ASSERT(count_occurrences(g_a.buf, "X-Forwarded-For: 203.0.113.7") == 2);
+    PASS("test_underscore_framing_rejected");
+}
+
+TEST(test_transfer_coding_params_rejected) {
+    /* HTTP-06: "chunked" takes no parameters; codings must be bare tokens. */
+    static const char *const bad[] = {
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked;\r\n\r\n0\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked;\r\n\r\n0\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked;x=1\r\n\r\n0\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip;q=1, chunked\r\n\r\n0\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \"chunked\"\r\n\r\n0\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chun ked, chunked\r\n\r\n0\r\n\r\n",
+        NULL
+    };
+    for (int i = 0; bad[i]; i++) {
+        int rc = rewrite(bad[i], &g_a);
+        if (rc != PQ_RW_BAD_REQUEST) fprintf(stderr, "case %d not rejected: %s\n", i, bad[i]);
+        ASSERT(rc == PQ_RW_BAD_REQUEST);
+    }
+    ASSERT(rewrite("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip , ChUnKeD\r\n\r\n0\r\n\r\n",
+                   &g_a) == PQ_RW_OK);
+    ASSERT(rewrite("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip,,chunked\r\n\r\n0\r\n\r\n",
+                   &g_a) == PQ_RW_OK);
+    PASS("test_transfer_coding_params_rejected");
+}
+
+TEST(test_h2c_upgrade_stripped) {
+    /* An h2c upgrade (101) would end header rewriting: it is removed. */
+    memset(&g_a, 0, sizeof(g_a));
+    pq_http_rewriter_t *rw = pq_http_rewriter_new(INJ);
+    ASSERT(feed_all(rw, &g_a, "GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade, HTTP2-Settings\r\n"
+                              "Upgrade: h2c\r\nHTTP2-Settings: AAMAAABkAARAAAAAAAIAAAAA\r\n\r\n") == PQ_RW_OK);
+    ASSERT(!pq_http_rewriter_awaiting_response(rw));
+    ASSERT(strstr(g_a.buf, "h2c") == NULL);
+    ASSERT(strstr(g_a.buf, "HTTP2-Settings") == NULL);
+    ASSERT(strstr(g_a.buf, "Upgrade:") == NULL);
+    ASSERT(strstr(g_a.buf, "Connection: Upgrade\r\n") != NULL);
     pq_http_rewriter_free(rw);
 
-    /* h2c prior knowledge */
-    const char *h2 = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x12\x04";
-    size_t h2len = 28;
     memset(&g_a, 0, sizeof(g_a));
     rw = pq_http_rewriter_new(INJ);
-    ASSERT(pq_http_rewriter_feed(rw, (const unsigned char *)h2, h2len, sink_emit, &g_a) == PQ_RW_OK);
-    ASSERT(pq_http_rewriter_is_passthrough(rw));
-    ASSERT(g_a.len == h2len && memcmp(g_a.buf, h2, h2len) == 0);
+    ASSERT(feed_all(rw, &g_a, "GET /ws HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\n"
+                              "Upgrade: H2C, websocket\r\n\r\n") == PQ_RW_OK);
+    ASSERT(strstr(g_a.buf, "\r\nUpgrade: websocket\r\n") != NULL);
+    ASSERT(pq_http_rewriter_awaiting_response(rw));
     pq_http_rewriter_free(rw);
-    PASS("test_binary_protocol_passthrough");
+    PASS("test_h2c_upgrade_stripped");
+}
+
+TEST(test_head_timer_state) {
+    /* HTTP-07 / CONN-05: the head timer covers empty lines before the
+     * request line, and a new head starts after each complete request. */
+    memset(&g_a, 0, sizeof(g_a));
+    pq_http_rewriter_t *rw = pq_http_rewriter_new(INJ);
+    ASSERT(!pq_http_rewriter_in_head(rw));
+    ASSERT(feed_all(rw, &g_a, "\r\n") == PQ_RW_OK);
+    ASSERT(pq_http_rewriter_in_head(rw));
+    ASSERT(feed_all(rw, &g_a, "GET /1 HTTP/1.1\r\nHost: a\r\n\r\n") == PQ_RW_OK);
+    ASSERT(!pq_http_rewriter_in_head(rw));
+    ASSERT(feed_all(rw, &g_a, "GET /2 HTTP/1.1\r\nHost: a\r\n\r\nGET /3 HT") == PQ_RW_OK);
+    ASSERT(pq_http_rewriter_in_head(rw) && pq_http_rewriter_request_count(rw) == 2);
+    ASSERT(feed_all(rw, &g_a, "TP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nab") == PQ_RW_OK);
+    ASSERT(!pq_http_rewriter_in_head(rw));
+    pq_http_rewriter_free(rw);
+    PASS("test_head_timer_state");
+}
+
+TEST(test_response_tracking) {
+    memset(&g_a, 0, sizeof(g_a));
+    pq_http_rewriter_t *rw = pq_http_rewriter_new(INJ);
+    ASSERT(pq_http_rewriter_unanswered(rw) == 0 && pq_http_rewriter_idle(rw));
+    ASSERT(feed_all(rw, &g_a, "GET /1 HTTP/1.1\r\nHost: a\r\n\r\nHEAD /2 HTTP/1.1\r\nHost: a\r\n\r\n"
+                              "GET /3 HTTP/1.1\r\nHost: a\r\n\r\nPOST /4 HTTP/1.1\r\nHost: a\r\n"
+                              "Expect: 100-continue\r\nContent-Length: 2\r\n\r\nok"
+                              "GET /5 HTTP/1.1\r\nHost: a\r\n\r\nGET /6 HTTP/1.1\r\nHost: a\r\n\r\n")
+           == PQ_RW_OK);
+    ASSERT(pq_http_rewriter_unanswered(rw) == 6 && !pq_http_rewriter_idle(rw));
+
+    /* Content-Length body, delivered byte by byte */
+    const char *r1 = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+    for (size_t k = 0; k < strlen(r1); k++) {
+        ASSERT(pq_http_rewriter_on_response(rw, (const unsigned char *)r1 + k, 1, sink_emit, &g_a) == 0);
+        if (k + 1 < strlen(r1)) ASSERT(pq_http_rewriter_unanswered(rw) == -1);
+    }
+    ASSERT(pq_http_rewriter_unanswered(rw) == 5 && pq_http_rewriter_response_count(rw) == 1);
+    /* HEAD: headers only, even with a Content-Length */
+    ASSERT(respond(rw, &g_a, "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n") == 0);
+    ASSERT(pq_http_rewriter_unanswered(rw) == 4);
+    /* chunked with extensions and trailers, split mid-line */
+    ASSERT(respond(rw, &g_a, "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"
+                             "5;x=1\r\nhel") == 0);
+    ASSERT(pq_http_rewriter_unanswered(rw) == -1);
+    ASSERT(respond(rw, &g_a, "lo\r\n0\r\nX-T: 1\r\n\r\n") == 0);
+    ASSERT(pq_http_rewriter_unanswered(rw) == 3);
+    /* interim 100 then the final 201 */
+    ASSERT(respond(rw, &g_a, "HTTP/1.1 100 Continue\r\n\r\n") == 0);
+    ASSERT(pq_http_rewriter_unanswered(rw) == 3);
+    ASSERT(respond(rw, &g_a, "HTTP/1.1 201 Created\r\ncontent-length: 0\r\n\r\n") == 0);
+    /* 204 and 304 have no body */
+    ASSERT(respond(rw, &g_a, "HTTP/1.1 204 No Content\r\nContent-Length: 7\r\n\r\n"
+                             "HTTP/1.1 304 Not Modified\r\n\r\n") == 0);
+    ASSERT(pq_http_rewriter_unanswered(rw) == 0 && pq_http_rewriter_idle(rw));
+    ASSERT(pq_http_rewriter_response_count(rw) == 6);
+
+    /* A request in progress is not idle (graceful drain waits for it). */
+    ASSERT(feed_all(rw, &g_a, "POST /7 HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc") == 0);
+    ASSERT(!pq_http_rewriter_idle(rw) && pq_http_rewriter_unanswered(rw) == 1);
+    ASSERT(feed_all(rw, &g_a, "defghij") == 0);
+    /* close-delimited body: the stream cannot be followed past it */
+    ASSERT(respond(rw, &g_a, "HTTP/1.0 200 OK\r\n\r\nbody...") == 0);
+    ASSERT(pq_http_rewriter_unanswered(rw) == -1 && !pq_http_rewriter_idle(rw));
+    pq_http_rewriter_free(rw);
+
+    /* A response nobody asked for: boundaries are lost, drain falls back
+     * to idle time. */
+    memset(&g_a, 0, sizeof(g_a));
+    rw = pq_http_rewriter_new(INJ);
+    ASSERT(respond(rw, &g_a, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n") == 0);
+    ASSERT(pq_http_rewriter_unanswered(rw) == -1 && pq_http_rewriter_idle(rw));
+    pq_http_rewriter_free(rw);
+    PASS("test_response_tracking");
+}
+
+TEST(test_connect_pipelined_not_tunnelled) {
+    /* HTTP-04: the 200 for a GET pipelined before a CONNECT used to be taken
+     * as the CONNECT answer, and later client bytes went out unrewritten. */
+    const char *req =
+        "GET /c1 HTTP/1.1\r\nHost: t\r\n\r\n"
+        "CONNECT t:443 HTTP/1.1\r\nHost: t:443\r\n\r\n"
+        "GET /c-smuggled HTTP/1.1\r\nHost: t\r\nX-Forwarded-For: 6.6.6.6\r\n\r\n";
+    memset(&g_a, 0, sizeof(g_a));
+    pq_http_rewriter_t *rw = pq_http_rewriter_new(INJ);
+    ASSERT(feed_all(rw, &g_a, req) == PQ_RW_OK);
+    ASSERT(pq_http_rewriter_awaiting_response(rw));
+    ASSERT(respond(rw, &g_a, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc") == 0);
+    ASSERT(pq_http_rewriter_awaiting_response(rw) && !pq_http_rewriter_is_passthrough(rw));
+    ASSERT(respond(rw, &g_a, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n") == 0);
+    ASSERT(!pq_http_rewriter_awaiting_response(rw) && !pq_http_rewriter_is_passthrough(rw));
+    ASSERT(strstr(g_a.buf, "6.6.6.6") == NULL);
+    ASSERT(count_occurrences(g_a.buf, "X-Forwarded-For: 203.0.113.7") == 3);
+    pq_http_rewriter_free(rw);
+
+    /* An earlier response whose body looks like a 101 does not open an
+     * Upgrade tunnel either. */
+    memset(&g_a, 0, sizeof(g_a));
+    rw = pq_http_rewriter_new(INJ);
+    ASSERT(feed_all(rw, &g_a, "GET /echo HTTP/1.1\r\nHost: t\r\n\r\n"
+                              "GET /ws HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                              "GET /x HTTP/1.1\r\nHost: t\r\nX-Forwarded-For: 6.6.6.6\r\n\r\n") == 0);
+    const char *fake = "HTTP/1.1 101 Switching Protocols\r\n\r\n";
+    char r[256];
+    snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n%s", strlen(fake), fake);
+    ASSERT(respond(rw, &g_a, r) == 0);
+    ASSERT(pq_http_rewriter_awaiting_response(rw));
+    ASSERT(respond(rw, &g_a, "HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\n\r\n") == 0);
+    ASSERT(!pq_http_rewriter_is_passthrough(rw) && strstr(g_a.buf, "6.6.6.6") == NULL);
+    pq_http_rewriter_free(rw);
+
+    /* A malformed response never opens a tunnel. */
+    memset(&g_a, 0, sizeof(g_a));
+    rw = pq_http_rewriter_new(INJ);
+    ASSERT(feed_all(rw, &g_a, "CONNECT t:443 HTTP/1.1\r\nHost: t\r\n\r\nGET /y HTTP/1.1\r\nHost: t\r\n"
+                              "X-Forwarded-For: 6.6.6.6\r\n\r\n") == 0);
+    ASSERT(respond(rw, &g_a, "garbage\r\n") == 0);
+    ASSERT(!pq_http_rewriter_is_passthrough(rw) && strstr(g_a.buf, "6.6.6.6") == NULL);
+    pq_http_rewriter_free(rw);
+
+    /* CONNECT answered 2xx: tunnel, held-back bytes relayed verbatim. */
+    memset(&g_a, 0, sizeof(g_a));
+    rw = pq_http_rewriter_new(INJ);
+    ASSERT(feed_all(rw, &g_a, "CONNECT t:443 HTTP/1.1\r\nHost: t\r\n\r\n\x16\x03\x01") == 0);
+    ASSERT(respond(rw, &g_a, "HTTP/1.1 200 Connection Established\r\n\r\n") == 0);
+    ASSERT(pq_http_rewriter_is_passthrough(rw) && pq_http_rewriter_idle(rw));
+    ASSERT(g_a.len >= 3 && memcmp(g_a.buf + g_a.len - 3, "\x16\x03\x01", 3) == 0);
+    pq_http_rewriter_free(rw);
+    PASS("test_connect_pipelined_not_tunnelled");
 }
 
 TEST(test_upgrade_accepted) {
@@ -267,9 +490,11 @@ TEST(test_upgrade_accepted) {
     size_t before = g_a.len;
     ASSERT(feed_all(rw, &g_a, "\x81\x05hello") == PQ_RW_OK);
     ASSERT(g_a.len == before);
-    const char *resp = "HTTP/1.1 101 Switching Protocols\r\n";
+    const char *resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n";
     ASSERT(pq_http_rewriter_on_response(rw, (const unsigned char *)resp, strlen(resp),
                                         sink_emit, &g_a) == PQ_RW_OK);
+    ASSERT(pq_http_rewriter_awaiting_response(rw));     /* head not complete yet */
+    ASSERT(respond(rw, &g_a, "\r\n") == PQ_RW_OK);
     ASSERT(pq_http_rewriter_is_passthrough(rw));
     ASSERT(g_a.len == before + 7);
     /* frames are relayed verbatim, even if they look like HTTP */
@@ -287,9 +512,9 @@ TEST(test_upgrade_refused_resumes_http) {
                               "GET /next HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 6.6.6.6\r\n\r\n")
            == PQ_RW_OK);
     ASSERT(pq_http_rewriter_awaiting_response(rw));
-    const char *resp = "HTTP/1.1 400 Bad Request\r\n";
+    const char *resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
     ASSERT(pq_http_rewriter_on_response(rw, (const unsigned char *)resp, 5, sink_emit, &g_a) == PQ_RW_OK);
-    ASSERT(pq_http_rewriter_awaiting_response(rw));      /* needs 12 bytes */
+    ASSERT(pq_http_rewriter_awaiting_response(rw));      /* needs the whole head */
     ASSERT(pq_http_rewriter_on_response(rw, (const unsigned char *)resp + 5,
                                         strlen(resp) - 5, sink_emit, &g_a) == PQ_RW_OK);
     ASSERT(!pq_http_rewriter_is_passthrough(rw));
@@ -387,6 +612,20 @@ TEST(test_forwarding_trusted_peer) {
         "X-Real-IP: 203.0.113.9\r\n"
         "X-PQ-KEM: X25519MLKEM768\r\n\r\n") == 0);
 
+    /* HTTP-05: '_' spellings come from the LB's client, never from the LB:
+     * they are dropped even from a trusted peer, so they can neither join
+     * the chain (and become X-Real-IP) nor suppress X-Forwarded-Proto. */
+    ASSERT(forward("10.0.0.5", 1,
+        "GET / HTTP/1.1\r\nHost: a\r\n"
+        "X-Forwarded-For: 203.0.113.9\r\n"
+        "X_Forwarded_For: 6.6.6.6\r\n"
+        "X-Forwarded_For: 6.6.6.7\r\n"
+        "X_Forwarded_Proto: http\r\n"
+        "x_forwarded_host: evil\r\n\r\n", &g_a) == PQ_RW_OK);
+    ASSERT(strstr(g_a.buf, "6.6.6.") == NULL && strstr(g_a.buf, "evil") == NULL);
+    ASSERT(strstr(g_a.buf, "X-Forwarded-For: 203.0.113.9, 10.0.0.5\r\n"
+                           "X-Real-IP: 203.0.113.9\r\nX-Forwarded-Proto: https\r\n") != NULL);
+
     /* No forwarding headers from the proxy: the peer is the client. */
     ASSERT(forward("10.0.0.5", 1, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", &g_a) == PQ_RW_OK);
     ASSERT(strstr(g_a.buf, "X-Forwarded-For: 10.0.0.5\r\nX-Real-IP: 10.0.0.5\r\n"
@@ -475,7 +714,13 @@ int run_http_rewriter_tests(void) {
     test_smuggling_rejected();
     test_error_is_sticky();
     test_oversized_head();
-    test_binary_protocol_passthrough();
+    test_non_http_rejected();
+    test_underscore_framing_rejected();
+    test_transfer_coding_params_rejected();
+    test_h2c_upgrade_stripped();
+    test_head_timer_state();
+    test_response_tracking();
+    test_connect_pipelined_not_tunnelled();
     test_upgrade_accepted();
     test_upgrade_refused_resumes_http();
     test_emit_failure();

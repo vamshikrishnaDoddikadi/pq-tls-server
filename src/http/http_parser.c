@@ -382,13 +382,13 @@ pq_http_parse_status_t pq_http_request_parse(pq_http_request_t *req,
     if (req->_state == PARSE_DONE)
         return HTTP_PARSE_COMPLETE;
 
-    /* Append data to buffer */
-    if (len > PQ_HTTP_MAX_HEADER_SIZE - req->_buf_len)
-        return HTTP_PARSE_ERROR;  /* Header too large */
-
-    memcpy(req->_buf + req->_buf_len, data, len);
-    req->_buf_len += len;
-    *consumed = len;
+    /* Append what fits; bytes after a complete head (body, pipelined
+     * requests) that do not fit are left to the caller via *consumed. */
+    size_t room = PQ_HTTP_MAX_HEADER_SIZE - req->_buf_len;
+    size_t take = len < room ? len : room;
+    memcpy(req->_buf + req->_buf_len, data, take);
+    req->_buf_len += take;
+    *consumed = take;
 
     /* Try to parse headers */
     pq_http_parse_status_t status = parse_headers(req);
@@ -396,6 +396,8 @@ pq_http_parse_status_t pq_http_request_parse(pq_http_request_t *req,
     if (status == HTTP_PARSE_COMPLETE) {
         req->_state = PARSE_DONE;
         req->_header_bytes = req->_body_offset;
+    } else if (status == HTTP_PARSE_INCOMPLETE && req->_buf_len == PQ_HTTP_MAX_HEADER_SIZE) {
+        status = HTTP_PARSE_ERROR;   /* Header too large */
     }
 
     return status;

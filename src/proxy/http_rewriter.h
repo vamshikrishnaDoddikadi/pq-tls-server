@@ -17,13 +17,22 @@
  *     bytes inside a request body are never mistaken for a new header block.
  *   - Ambiguous framing that enables request smuggling is rejected with 400:
  *     Content-Length together with Transfer-Encoding, conflicting
- *     Content-Length values, a transfer coding that does not end in chunked,
- *     whitespace before the colon, obs-fold, bare CR/LF, invalid chunk sizes.
+ *     Content-Length values, a transfer coding that does not end in chunked
+ *     or carries parameters, '_' spellings of Content-Length /
+ *     Transfer-Encoding, whitespace before the colon, obs-fold, bare CR/LF,
+ *     invalid chunk sizes.
  *   - Oversized request heads are rejected with 431.
+ *   - Anything that is not an HTTP/1.x request (a first byte that is not a
+ *     method character, the h2c prior-knowledge preface "PRI * HTTP/2.0")
+ *     is rejected with 400; "h2c" is removed from Upgrade (HTTP2-Settings is
+ *     dropped). Non-HTTP protocols belong in mode = tcp.
  *
- * Connections that do not start with an HTTP/1.x request line, h2c prior
- * knowledge ("PRI * HTTP/2.0"), and successful Upgrade/CONNECT exchanges are
- * relayed byte-for-byte.
+ * The backend's responses are followed too (status line, Content-Length /
+ * chunked / close-delimited bodies, 1xx, HEAD, 204, 304), so the relay knows
+ * whether a request is still unanswered (graceful drain, 502/504) and the
+ * answer to an Upgrade/CONNECT request is told apart from the answers to
+ * requests pipelined before it. Only a successful Upgrade (101) or CONNECT
+ * (2xx) exchange switches the connection to a byte-for-byte relay.
  *
  * @author Vamshi Krishna Doddikadi
  */
@@ -97,16 +106,37 @@ int pq_http_rewriter_feed(pq_http_rewriter_t *rw, const unsigned char *in,
                           size_t len, pq_rw_emit_fn emit, void *ctx);
 
 /**
- * Inspect bytes the backend sent while an Upgrade/CONNECT request is
- * pending. A "101" (Upgrade) or "2xx" (CONNECT) status switches the
- * connection to byte-for-byte relaying; anything else resumes HTTP parsing.
- * Any client bytes buffered while waiting are then processed via @p emit.
+ * Feed every byte the backend sent (after it was relayed to the client), so
+ * responses are matched to requests. When the response to a pending
+ * Upgrade/CONNECT request is complete, a "101" (Upgrade) or "2xx" (CONNECT)
+ * switches the connection to byte-for-byte relaying and anything else
+ * resumes HTTP parsing; client bytes buffered while waiting are then
+ * processed via @p emit. A response stream that cannot be followed
+ * (malformed, or a response nobody asked for) never opens a tunnel.
  */
 int pq_http_rewriter_on_response(pq_http_rewriter_t *rw, const unsigned char *data,
                                  size_t len, pq_rw_emit_fn emit, void *ctx);
 
-/** 1 while a partial request head is buffered (used for header timeouts). */
+/** 1 from the first byte of a request head (including empty lines before
+ *  the request line) until the head is complete (used for header timeouts). */
 int pq_http_rewriter_in_head(const pq_http_rewriter_t *rw);
+
+/**
+ * Requests forwarded that have no complete final response yet, or -1 while
+ * a response is partially relayed or the response stream cannot be followed
+ * (tunnel, close-delimited or unparseable response). 0 means nothing is in
+ * flight, so the proxy may answer a bad request itself; > 0 means the next
+ * byte the client gets must start a response (502/504 are possible).
+ */
+long pq_http_rewriter_unanswered(const pq_http_rewriter_t *rw);
+
+/** Complete final responses the backend has sent on this connection. */
+unsigned long pq_http_rewriter_response_count(const pq_http_rewriter_t *rw);
+
+/** 1 if closing the connection now loses nothing: no request is partially
+ *  received or unanswered (also 1 once relayed byte-for-byte or when the
+ *  responses cannot be followed; idle time then decides). For graceful drain. */
+int pq_http_rewriter_idle(const pq_http_rewriter_t *rw);
 
 /** 1 while waiting for the backend's answer to an Upgrade/CONNECT request;
  *  the caller should stop reading from the client until it arrives. */

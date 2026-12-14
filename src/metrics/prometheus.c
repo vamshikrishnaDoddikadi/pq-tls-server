@@ -6,6 +6,7 @@
 
 #include "prometheus.h"
 #include <stdio.h>
+#include <string.h>
 #include <stdatomic.h>
 #include <time.h>
 #include <openssl/crypto.h>
@@ -15,11 +16,46 @@
 #define PQ_TLS_SERVER_VERSION "unknown"
 #endif
 
+/* pqtls_upstream_up{backend="host:port"}: 1 while the backend is in
+ * rotation, 0 while a failed connect or the health check has it marked down. */
+static int format_upstreams(const pq_conn_manager_t *cmgr, char *buf, size_t len) {
+    pq_conn_manager_t *mgr = (pq_conn_manager_t *)cmgr;    /* for the lock only */
+    size_t n = 0;
+    pq_conn_manager_config_rdlock(mgr);
+    int count = mgr->config->upstream_count;
+    if (count > PQ_MAX_UPSTREAMS) count = PQ_MAX_UPSTREAMS;
+    if (count > 0)
+        n += (size_t)snprintf(buf, len, "\n# HELP pqtls_upstream_up 1 if the backend is in "
+                              "rotation, 0 if it is marked down\n"
+                              "# TYPE pqtls_upstream_up gauge\n");
+    for (int i = 0; i < count && n < len; i++) {
+        const pq_upstream_t *u = &mgr->config->upstreams[i];
+        char label[300];
+        size_t j = 0;
+        for (const char *c = u->host; *c && j + 2 < sizeof(label) - 8; c++) {
+            if (*c == '"' || *c == '\\') label[j++] = '\\';
+            label[j++] = *c == '\n' ? ' ' : *c;
+        }
+        label[j] = '\0';
+        int unix_sock = strncmp(u->host, "unix:", 5) == 0;
+        int v6 = !unix_sock && strchr(u->host, ':') != NULL;
+        if (unix_sock)
+            n += (size_t)snprintf(buf + n, len - n, "pqtls_upstream_up{backend=\"%s\"} %d\n",
+                                  label, atomic_load(&mgr->upstream_healthy[i]) ? 1 : 0);
+        else
+            n += (size_t)snprintf(buf + n, len - n, "pqtls_upstream_up{backend=\"%s%s%s:%u\"} %d\n",
+                                  v6 ? "[" : "", label, v6 ? "]" : "", u->port,
+                                  atomic_load(&mgr->upstream_healthy[i]) ? 1 : 0);
+    }
+    pq_conn_manager_config_unlock(mgr);
+    return (int)n;
+}
+
 int pq_prometheus_format(const pq_conn_manager_t *mgr, char *buf, size_t len) {
     long ocsp_next = atomic_load(&mgr->ocsp_next_update);
     char ocsp_next_s[24] = "+Inf";                 /* -1: response without nextUpdate */
     if (ocsp_next != -1) snprintf(ocsp_next_s, sizeof(ocsp_next_s), "%ld", ocsp_next > 0 ? ocsp_next : 0L);
-    return snprintf(buf, len,
+    int n = snprintf(buf, len,
         "# HELP pqtls_connections_total Total connections accepted\n"
         "# TYPE pqtls_connections_total counter\n"
         "pqtls_connections_total %ld\n"
@@ -121,4 +157,6 @@ int pq_prometheus_format(const pq_conn_manager_t *mgr, char *buf, size_t len) {
         PQ_TLS_SERVER_VERSION,
         OpenSSL_version(OPENSSL_VERSION_STRING),
         OQS_version());
+    if (n < 0 || (size_t)n >= len) return n;
+    return n + format_upstreams(mgr, buf + n, len - (size_t)n);
 }
