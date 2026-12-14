@@ -361,16 +361,20 @@ stop "$OS"
 echo "== SIGHUP reload"
 P=$((PORT + 10)) HP=$((PORT + 11))
 { conf "$P"; health "$HP"; } >reload.conf
-start reload; RS=$SRV
-# hup N: SIGHUP, then wait until N reloads have finished (applied or refused)
-hup() {
-    kill -HUP "$RS"
+start reload; RS=$SRV; LOG=reload.log
+# hupw PID LOG N: SIGHUP, then wait until N reloads have finished (every
+# reload ends with one of these lines); LOG_FROM = first line of this one
+hupw() {
+    LOG_FROM=$(($(wc -l <"$2") + 1))
+    kill -HUP "$1"
     for _ in $(seq 1 50); do
-        [ "$(grep -c "TLS configuration reloaded\|Reload: cannot use\|TLS reload FAILED" reload.log)" -ge "$1" ] &&
-            return 0
+        [ "$(grep -c "TLS configuration reloaded\|TLS reload FAILED" "$2")" -ge "$3" ] && return 0
         sleep 0.1
     done
 }
+hup() { hupw "$RS" reload.log "$1"; }
+# since PATTERN: PATTERN logged by the last hupw
+since() { tail -n "+$LOG_FROM" "$LOG" | grep -q "$1"; }
 req='GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n'
 if wait_port "$P"; then
     printf '%b' "$req" | timeout 8 openssl s_client -connect "127.0.0.1:$P" -groups X25519 \
@@ -390,11 +394,20 @@ if wait_port "$P"; then
         '[ -z "$(sgroup "$P" -groups X25519)" ] && [ "$(metric "$HP" pqtls_pq_required)" = $required ]'
     check "the reload says what it applied" 'grep -q "TLS configuration reloaded (.*$applied" reload.log'
 
+    # An unusable file (here an invalid value) while the certificate is
+    # renewed: the renewal is still applied, the file's [tls] changes are not.
+    old=$(serial "$P")
+    cp renewed-chain.pem chain.pem && cp renewed.key server.key
     sed -i 's/^\[tls\]/[tls]\nmin_version = 1.1/' reload.conf
     hup 3
     check "invalid value: reported with file:line, running configuration kept" \
         'grep -q "Reload: cannot use" reload.log && grep -q "reload.conf:[0-9]*: invalid value .1.1. for \[tls\] min_version" reload.log &&
          [ -z "$(sgroup "$P" -groups X25519)" ] && [ "$(metric "$HP" pqtls_pq_required)" = $required ]'
+    new=$(serial "$P")
+    check "a renewed certificate is loaded on SIGHUP although the file cannot be used" \
+        '[ -n "$new" ] && [ "$new" != "$old" ] && [ "$new" = "$(openssl x509 -in renewed.pem -noout -serial | cut -d= -f2)" ] &&
+         since "\[tls\] changes in .*reload.conf not applied; re-reading the certificate"'
+    cp leaf-chain.pem chain.pem && cp leaf.key server.key
     if [ "$HAVE_PQ" = 1 ] && [ "$SERVER_PQ" = 1 ]; then
         check "PQ client still served" '[ "$(sgroup "$P" -groups X25519MLKEM768)" = X25519MLKEM768 ]'
     else
@@ -406,6 +419,19 @@ if wait_port "$P"; then
     check "'$tighten' removed again: classical client served" '[ "$(sgroup "$P" -groups X25519)" = X25519 ]'
     check "a changed [listen] port is reported as needing a restart" \
         'grep -q "settings in \[listen\] .* changed; they take effect after a restart" reload.log'
+
+    # A file that parses but whose [tls] settings cannot be built (a key that
+    # does not match the certificate): nothing of it applies, not even
+    # require_pq / the groups the connections check themselves.
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out other.key 2>/dev/null
+    sed -i -e "s/^port = $((P + 50))/port = $P/" -e "s/^\[tls\]/[tls]\n$tighten/" \
+        -e "s|^key = .*|key = $WORK/other.key|" reload.conf
+    hup 5
+    out=$(printf '%b' "$req" | timeout 8 openssl s_client -connect "127.0.0.1:$P" -groups X25519 -ign_eof 2>&1)
+    check "'$tighten' with an unusable key + SIGHUP: refused as a whole, classical client still served" \
+        'since "the \[tls\] settings of .*reload.conf cannot be used" && since "TLS configuration reloaded" &&
+         grep -q "200 OK" <<<"$out" && [ "$(metric "$HP" pqtls_pq_required)" = 0 ]'
+    sed -i -e "/^$tighten\$/d" -e "s|^key = .*|key = $WORK/server.key|" reload.conf
 else
     bad "server for the reload test did not start"; cat reload.log
 fi

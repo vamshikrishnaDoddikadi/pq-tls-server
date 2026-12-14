@@ -153,10 +153,12 @@ int pq_conn_manager_reload(pq_conn_manager_t *mgr);
 /**
  * SIGHUP: apply the [tls] settings of @p fresh (the configuration file read
  * again, with the command-line overrides applied and validated) and rebuild
- * the TLS context. On failure nothing changes. Changed settings outside
- * [tls] are reported as needing a restart. If @p fresh is NULL, re-reading
- * the file failed: @p errors (may be NULL; one message per line) is logged
- * and the running configuration stays active.
+ * the TLS context. Changed settings outside [tls] are reported as needing a
+ * restart. If @p fresh is NULL (re-reading the file failed; @p errors, may
+ * be NULL, one message per line, is logged) or its [tls] settings cannot be
+ * built, the running settings stay and the context is rebuilt from them,
+ * which still re-reads the certificate, key, CA and OCSP files.
+ * @return 0 if the file's settings were applied, -1 otherwise.
  *
  * Must NOT be called while holding the config lock.
  */

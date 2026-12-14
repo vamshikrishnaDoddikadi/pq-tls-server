@@ -1608,8 +1608,10 @@ int pq_conn_manager_metrics_json(pq_conn_manager_t *mgr, char *buf, size_t len) 
 
 /* Build both contexts from @p cfg and swap them in. Caller holds
  * reload_lock, so reloads are applied in order and a context built from an
- * older configuration can never replace a newer one. */
-static int rebuild_contexts(pq_conn_manager_t *mgr, const pq_server_config_t *cfg) {
+ * older configuration can never replace a newer one. A failure is logged
+ * only if @p log_failure is set. */
+static int rebuild_contexts(pq_conn_manager_t *mgr, const pq_server_config_t *cfg,
+                            int log_failure) {
     char groups[PQ_MAX_GROUPS];
     /* Backend context first: build_ssl_ctx publishes PQ/OCSP state on
      * success, which must only happen if the reload goes through. */
@@ -1617,7 +1619,7 @@ static int rebuild_contexts(pq_conn_manager_t *mgr, const pq_server_config_t *cf
     SSL_CTX *new_ctx = new_backend_ctx ? build_ssl_ctx(mgr, cfg, groups, sizeof(groups)) : NULL;
     if (!new_ctx) {
         SSL_CTX_free(new_backend_ctx);
-        LOG_ERROR(mgr, "TLS reload FAILED — keeping the previous configuration");
+        if (log_failure) LOG_ERROR(mgr, "TLS reload FAILED — keeping the previous configuration");
         return -1;
     }
     keep_ticket_keys(mgr, new_ctx, cfg);
@@ -1655,7 +1657,7 @@ int pq_conn_manager_reload(pq_conn_manager_t *mgr) {
     pq_conn_manager_config_rdlock(mgr);
     memcpy(snap, mgr->config, sizeof(*snap));
     pq_conn_manager_config_unlock(mgr);
-    int rc = rebuild_contexts(mgr, snap);
+    int rc = rebuild_contexts(mgr, snap, 1);
     pthread_mutex_unlock(&mgr->reload_lock);
     free(snap);
     return rc;
@@ -1708,7 +1710,15 @@ static const char *restart_only_change(const pq_server_config_t *a, const pq_ser
 int pq_conn_manager_reload_config(pq_conn_manager_t *mgr, const pq_server_config_t *fresh,
                                   const char *errors) {
     if (!mgr) return -1;
-    const char *path = mgr->config->config_file_path;   /* constant after startup */
+    pq_server_config_t *next = malloc(sizeof(*next));
+    if (!next) return -1;
+
+    pthread_mutex_lock(&mgr->reload_lock);
+    pq_conn_manager_config_rdlock(mgr);
+    memcpy(next, mgr->config, sizeof(*next));
+    pq_conn_manager_config_unlock(mgr);
+    const char *path = next->config_file_path;
+    int rc = -1;
     if (!fresh) {
         LOG_ERROR(mgr, "Reload: cannot use %s — keeping the running configuration", path);
         for (const char *p = errors; p && *p; ) {
@@ -1717,22 +1727,28 @@ int pq_conn_manager_reload_config(pq_conn_manager_t *mgr, const pq_server_config
             if (len > 0) LOG_ERROR(mgr, "  %.*s", len, p);
             p = e ? e + 1 : NULL;
         }
-        return -1;
+    } else {
+        LOG_INFO(mgr, "Reloading TLS configuration from %s...", path);
+        const char *other = restart_only_change(next, fresh);
+        if (other)
+            LOG_WARN(mgr, "Reload: settings in %s of %s changed; they take effect after a "
+                     "restart (a reload applies [tls])", other, path);
+        copy_tls_settings(next, fresh);
+        rc = rebuild_contexts(mgr, next, 0);
+        if (rc != 0) {
+            LOG_ERROR(mgr, "Reload: the [tls] settings of %s cannot be used", path);
+            pq_conn_manager_config_rdlock(mgr);
+            memcpy(next, mgr->config, sizeof(*next));
+            pq_conn_manager_config_unlock(mgr);
+        }
     }
-    pq_server_config_t *next = malloc(sizeof(*next));
-    if (!next) return -1;
-
-    pthread_mutex_lock(&mgr->reload_lock);
-    LOG_INFO(mgr, "Reloading TLS configuration from %s...", path);
-    pq_conn_manager_config_rdlock(mgr);
-    memcpy(next, mgr->config, sizeof(*next));
-    pq_conn_manager_config_unlock(mgr);
-    const char *other = restart_only_change(next, fresh);
-    if (other)
-        LOG_WARN(mgr, "Reload: settings in %s of %s changed; they take effect after a "
-                 "restart (a reload applies [tls])", other, path);
-    copy_tls_settings(next, fresh);
-    int rc = rebuild_contexts(mgr, next);
+    if (rc != 0) {
+        /* Still re-read the certificate, key, CA and OCSP files: a renewed
+         * certificate must not wait for a fix to an unrelated mistake. */
+        LOG_WARN(mgr, "Reload: [tls] changes in %s not applied; re-reading the certificate, "
+                 "key, CA and OCSP files with the running settings", path);
+        rebuild_contexts(mgr, next, 1);
+    }
     if (rc == 0) {
         /* The policy checks that connections apply themselves (require_pq,
          * handshake_timeout) follow the new context. */
