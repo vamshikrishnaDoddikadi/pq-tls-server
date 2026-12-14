@@ -248,6 +248,7 @@ add_executable(pq-tls-tests
     tests/test_master_worker.c   # #includes src/core/master_worker.c itself
     tests/test_crypto_hpke.c      # links pq_common (see below)
     tests/test_crypto_providers.c # links pq_common (see below)
+    tests/test_crypto_xcheck.c    # cross-checks against OpenSSL (>= 3.2 / 3.5)
     tests/test_server_config.c
     # Dependencies for the modules under test
     src/http/http_parser.c
