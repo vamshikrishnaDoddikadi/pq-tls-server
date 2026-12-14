@@ -203,12 +203,28 @@ target_include_directories(pq-tls-server PRIVATE
     ${OQS_INCLUDE_DIR}
 )
 
-# Optional: embed frontend assets before building
+# Regenerate src/mgmt/static_assets.c (committed) from src/mgmt/static
 add_custom_target(embed_assets
     COMMAND bash ${CMAKE_SOURCE_DIR}/tools/embed_assets.sh
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     COMMENT "Embedding frontend static assets"
 )
+
+# Refuse to build a server whose embedded dashboard is stale: the check
+# fails when src/mgmt/static_assets.c does not match src/mgmt/static.
+file(GLOB_RECURSE MGMT_STATIC_FILES CONFIGURE_DEPENDS
+     ${CMAKE_SOURCE_DIR}/src/mgmt/static/*)
+add_custom_command(
+    OUTPUT ${CMAKE_BINARY_DIR}/static_assets.checked
+    COMMAND bash ${CMAKE_SOURCE_DIR}/tools/embed_assets.sh --check
+    COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_BINARY_DIR}/static_assets.checked
+    DEPENDS ${MGMT_STATIC_FILES}
+            ${CMAKE_SOURCE_DIR}/src/mgmt/static_assets.c
+            ${CMAKE_SOURCE_DIR}/tools/embed_assets.sh
+    COMMENT "Checking src/mgmt/static_assets.c against src/mgmt/static"
+)
+add_custom_target(check_static_assets DEPENDS ${CMAKE_BINARY_DIR}/static_assets.checked)
+add_dependencies(pq-tls-server check_static_assets)
 
 target_link_libraries(pq-tls-server PRIVATE
     pq_common
