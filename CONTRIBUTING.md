@@ -25,10 +25,10 @@ This project follows the [Contributor Covenant](CODE_OF_CONDUCT.md). Be excellen
 ## Quick Start
 
 ```bash
-# Fork → Clone → Branch
-git clone https://github.com/YOUR_USERNAME/pq-tls-server.git
+# Fork → Clone → Branch (GitHub CLI: origin = your fork, upstream = this repository)
+gh repo fork vamshikrishnaDoddikadi/pq-tls-server --clone
 cd pq-tls-server
-git checkout -b feature/your-feature
+git checkout -b fix/session-cache-race
 
 # Install deps
 sudo apt-get install -y build-essential cmake ninja-build git libssl-dev pkg-config python3 curl
@@ -42,6 +42,18 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build -j
 ```
 
+Without the GitHub CLI, fork the repository on GitHub (the **Fork** button),
+then clone this repository and add your fork as the remote `fork`:
+
+```bash
+git clone https://github.com/vamshikrishnaDoddikadi/pq-tls-server.git
+cd pq-tls-server
+read -rp 'Your GitHub user name: ' GH_USER
+git remote add fork "https://github.com/$GH_USER/pq-tls-server.git"
+git checkout -b fix/session-cache-race
+git push -u fork fix/session-cache-race     # after your first commit
+```
+
 Read the full [Installation Guide](INSTALL.md) for distro-specific steps.
 
 ## CLA Requirement
@@ -53,11 +65,12 @@ The CLA grants the project the right to distribute your contribution under both 
 Two ways to sign:
 
 1. **GitHub App (recommended):** When you open a PR, the CLA Assistant bot will prompt you to sign automatically.
-2. **Manual:** Add `CLA_SIGNED.txt` to your PR root with:
-   ```
-   I, [YOUR FULL NAME], agree to the terms of the PQ-TLS Server CLA.
-   GitHub Username: [YOUR USERNAME]
-   Date: YYYY-MM-DD
+2. **Manual:** Add `CLA_SIGNED.txt` to your PR root. This writes it with your
+   git name, your GitHub user name and today's date (check the name before
+   you commit it):
+   ```bash
+   printf 'I, %s, agree to the terms of the PQ-TLS Server Contributor License Agreement.\nGitHub Username: %s\nDate: %s\n' \
+       "$(git config user.name)" "$(gh api user -q .login)" "$(date +%F)" > CLA_SIGNED.txt
    ```
 
 See [CLA.md](CLA.md) for the full text. Trivial changes (typos, docs under 10 lines) don't require signing.
@@ -93,7 +106,7 @@ The management dashboard is a vanilla JavaScript SPA at `src/mgmt/static/`:
 - **CSS:** `css/main.css` (global palette), `css/charts.css` (HUD grid)
 - **JS:** `js/pages/*.js`, `js/api.js` (REST client), `js/components/*.js`
 - **Embedding:** After frontend changes run `bash tools/embed_assets.sh` and commit `src/mgmt/static_assets.c` with them; the CMake build fails with "static_assets.c is out of date" otherwise. CI and the Docker build do not regenerate it (CI runs `embed_assets.sh --check`).
-- **Testing:** `tests/e2e/frontend.sh build/bin/pq-tls-server` (headless Chrome or Chromium runs the browser checks; set `CHROME=...` if it is not on PATH).
+- **Testing:** `tests/e2e/frontend.sh build/bin/pq-tls-server` (headless Chrome or Chromium runs the browser checks; if it is not on PATH, set `CHROME` to its path, for example `CHROME=/opt/google/chrome/chrome`).
 
 ### Adding a New PQ Algorithm Provider
 
@@ -139,7 +152,7 @@ reads its lists from there (`make`, `make test`, `make test-registry`,
 - **Prefixes:** `PQ_` or `pq_` for public symbols
 - **Comments:** Every function gets a doc comment describing purpose, params, and return
 - **Security:** Use `OPENSSL_cleanse()` for sensitive data, never `memset()`
-- **Headers:** Always include guard with `#ifndef PQ_<MODULE>_H`
+- **Headers:** Always include guard with `#ifndef PQ_<MODULE>_H` (for example `PQ_RATE_LIMITER_H` in `src/security/rate_limiter.h`)
 
 ### Example
 
@@ -165,6 +178,22 @@ We use [Conventional Commits](https://www.conventionalcommits.org/):
 
 <body (optional)>
 <footer (optional)>
+```
+
+A complete message from this repository's history (commit 2742529):
+
+```
+fix(helm): list the ingress hosts as [mgmt] origin
+
+The management port now answers logins and anonymous API requests only
+for a Host that is an IP address, localhost or the host of an [mgmt]
+origin entry (DNS rebinding), and refuses a login whose browser Origin
+matches none of Host, X-Forwarded-Host and those entries. Behind the
+chart's ingress the Host is the ingress host name, so the admin could
+not sign in. The rendered config now has one 'origin =' line per
+ingress host (https:// when ingress.tls is set, else http://).
+
+Rendered with alpine/helm 3.16.3 with and without ingress.
 ```
 
 **Types:**
@@ -217,7 +246,7 @@ security(mgmt): add CSRF protection to config API
 _What does this PR do? Why is it needed?_
 
 ## Related Issue
-_Closes #XYZ_
+_"Closes #" and the issue number, or "None"_
 
 ## Type of Change
 - [ ] Bug fix
@@ -289,9 +318,9 @@ Other variables:
 |----------|--------|
 | `E2E_REQUIRE_PQ=1` | A missing PQ-capable `openssl` CLI fails the checks that need it instead of skipping them (`tls.sh`, `mgmt-api.sh`, `packaging.sh`) |
 | `E2E_REQUIRE_BROWSER=1` | `frontend.sh` fails when no headless Chrome/Chromium starts instead of skipping its browser checks |
-| `CHROME=/path/to/chrome` | The browser `frontend.sh` uses (default: `google-chrome-stable`, `chromium`, ... on PATH) |
+| `CHROME=/opt/google/chrome/chrome` | The browser `frontend.sh` uses (default: the first of `google-chrome-stable`, `google-chrome`, `chromium` and `chromium-browser` on PATH) |
 | `OPENSSL_MODULES=$PWD/vendor/oqs-provider/build/lib` | On OpenSSL < 3.5: lets the `openssl` CLI of the suites negotiate the PQ groups through oqs-provider |
-| `PKG_SECTIONS="..."` | `packaging.sh` sections to run (`modes gencerts pq install-cmake systemd scripts helm docker compose helm-pod install`); a selected section whose tools are missing fails. `docker`, `compose` and `helm-pod` need docker, `helm` needs helm (or docker for `alpine/helm`), `install` needs docker and the network |
+| `PKG_SECTIONS="helm docker"` | `packaging.sh` sections to run (`modes gencerts pq install-cmake systemd scripts helm docker compose helm-pod install`); a selected section whose tools are missing fails. `docker`, `compose` and `helm-pod` need docker, `helm` needs helm (or docker for `alpine/helm`), `install` needs docker and the network |
 
 `mgmt-api.sh` runs its "no configuration file" checks in an unprivileged
 network namespace (`unshare -rn`) and skips them where that is not available.
@@ -336,7 +365,7 @@ Debug, which adds ASan) and run the affected suites yourself.
 
 ### Good First Issues
 
-Look for issues tagged `good-first-issue` — these are smaller, well-scoped tasks ideal for first-time contributors.
+Look for issues labelled [`good first issue`](https://github.com/vamshikrishnaDoddikadi/pq-tls-server/labels/good%20first%20issue) — these are smaller, well-scoped tasks ideal for first-time contributors.
 
 ## Reporting Issues
 
@@ -356,8 +385,7 @@ Include:
 
 ## Getting Help
 
-- **GitHub Issues** — Bug reports and feature requests
-- **GitHub Discussions** — Questions, ideas, community discussion
+- **[GitHub Issues](https://github.com/vamshikrishnaDoddikadi/pq-tls-server/issues)** — Bug reports, feature requests and questions (label `question`)
 - **Documentation** — [INSTALL.md](INSTALL.md), [README.md](README.md)
 
 ---
