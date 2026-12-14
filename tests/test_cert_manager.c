@@ -3,14 +3,19 @@
  *
  * Generated certificates are usable (unencrypted 0600 key, server
  * extensions), PEM data is validated before it is stored or applied
- * (pair, chain order, validity, truncation, encryption), apply keeps a
- * backup that can be restored, and key types are named (ML-DSA).
+ * (pair, chain order, validity, truncation, encryption, no private key in
+ * the certificate data), apply keeps a backup that can be restored and keeps
+ * symlinked files symlinks, store names cannot clobber another entry's key,
+ * concurrent writes use temporary files of their own, and key types are
+ * named (ML-DSA).
  */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <pthread.h>
 #include <sys/stat.h>
 
 #include <openssl/evp.h>
@@ -170,10 +175,13 @@ TEST(test_check_pem) {
     ASSERT(cert_check_pem(pem, n, kpem, kn, err, sizeof(err)) == CERT_OK);
     ASSERT(cert_check_pem(pem, n, NULL, 0, err, sizeof(err)) == CERT_OK);
 
-    /* cert and key in one buffer */
+    /* a private key inside the certificate data (a combined PEM) would be
+     * stored world-readable: refused, whatever the key data */
     char both[49152];
     snprintf(both, sizeof(both), "%s%s", pem, kpem);
-    ASSERT(cert_check_pem(both, strlen(both), both, strlen(both), err, sizeof(err)) == CERT_OK);
+    ASSERT(cert_check_pem(both, strlen(both), kpem, kn, err, sizeof(err)) == CERT_ERR_INPUT);
+    ASSERT(strstr(err, "contains a private key"));
+    ASSERT(cert_check_pem(both, strlen(both), NULL, 0, err, sizeof(err)) == CERT_ERR_INPUT);
 
     /* the key of another pair */
     kn = pem_of(kpem, sizeof(kpem), NULL, NULL, other_key, NULL);
@@ -223,9 +231,12 @@ TEST(test_upload_and_store) {
     ASSERT(file_mode(path) == 0600);
 
     const char *bad[] = { "../x", "a/b", ".hidden", "", "a b",
-                          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" };
+                          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                          "up-key" /* the key file of entry "up" */ };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
         ASSERT(cert_save_upload(store, bad[i], pem, n, NULL, 0, err, sizeof(err)) == CERT_ERR_INPUT);
+    char kbuf[8192];
+    ASSERT(slurp(path, kbuf, sizeof(kbuf)) == kn && memcmp(kbuf, kpem, kn) == 0);
 
     cert_info_t list[CERT_MAX_STORE];
     ASSERT(cert_list_store(store, list, CERT_MAX_STORE) == 1);   /* the key file is not listed */
@@ -281,6 +292,91 @@ TEST(test_apply_backup_restore) {
     PASS("test_apply_backup_restore");
 }
 
+static int is_symlink(const char *path) {
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISLNK(st.st_mode);
+}
+
+/* certbot's layout: live/x/fullchain.pem -> ../../archive/x/fullchain1.pem.
+ * Apply and restore replace the targets; the symlinks stay. */
+TEST(test_apply_keeps_symlinks) {
+    char err[512], a_cert[512], a_key[512], arch_cert[512], arch_key[512];
+    char link_cert[512], link_key[512], dir[512];
+    cert_info_t info;
+    path_of(a_cert, sizeof(a_cert), "a.pem");
+    path_of(a_key, sizeof(a_key), "a-key.pem");
+    const char *dirs[] = { "le", "le/archive", "le/archive/x", "le/live", "le/live/x" };
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        path_of(dir, sizeof(dir), dirs[i]);
+        ASSERT(mkdir(dir, 0700) == 0);
+    }
+    path_of(arch_cert, sizeof(arch_cert), "le/archive/x/fullchain1.pem");
+    path_of(arch_key, sizeof(arch_key), "le/archive/x/privkey1.pem");
+    path_of(link_cert, sizeof(link_cert), "le/live/x/fullchain.pem");
+    path_of(link_key, sizeof(link_key), "le/live/x/privkey.pem");
+    ASSERT(cert_generate_self_signed("le", NULL, NULL, NULL, 5, NULL, arch_cert, arch_key,
+                                     err, sizeof(err)) == 0);
+    ASSERT(symlink("../../archive/x/fullchain1.pem", link_cert) == 0);
+    ASSERT(symlink("../../archive/x/privkey1.pem", link_key) == 0);
+
+    ASSERT(cert_apply(a_cert, a_key, link_cert, link_key, err, sizeof(err)) == CERT_OK);
+    ASSERT(is_symlink(link_cert) && is_symlink(link_key));
+    ASSERT(cert_parse_pem_file(arch_cert, &info) == 0 && strstr(info.subject, "CN=a"));
+    ASSERT(cert_check_files(link_cert, link_key, err, sizeof(err)) == CERT_OK);
+    ASSERT(file_mode(arch_key) == 0600);
+
+    ASSERT(cert_restore_backup(link_cert, link_key, err, sizeof(err)) == CERT_OK);
+    ASSERT(is_symlink(link_cert) && is_symlink(link_key));
+    ASSERT(cert_parse_pem_file(arch_cert, &info) == 0 && strstr(info.subject, "CN=le"));
+    ASSERT(cert_check_files(link_cert, link_key, err, sizeof(err)) == CERT_OK);
+    PASS("test_apply_keeps_symlinks");
+}
+
+/* Writes running at the same time to the same files each use a temporary
+ * file of their own: none fails, none is left behind. */
+static char g_pem[16384], g_kpem[8192];
+static size_t g_pem_n, g_kpem_n;
+
+static void *upload_loop(void *arg) {
+    const char *store = arg;
+    long fails = 0;
+    for (int i = 0; i < 40; i++) {
+        char err[512];
+        if (cert_save_upload(store, "same", g_pem, g_pem_n, g_kpem, g_kpem_n,
+                             err, sizeof(err)) != CERT_OK)
+            fails++;
+    }
+    return (void *)fails;
+}
+
+TEST(test_concurrent_writes) {
+    char store[512];
+    EVP_PKEY *k = ec_key();
+    X509 *x = make_cert("same", k, NULL, NULL, -1, 30);
+    g_pem_n = pem_of(g_pem, sizeof(g_pem), x, NULL, NULL, NULL);
+    g_kpem_n = pem_of(g_kpem, sizeof(g_kpem), NULL, NULL, k, NULL);
+    path_of(store, sizeof(store), "cstore");
+    pthread_t t[4];
+    for (int i = 0; i < 4; i++) ASSERT(pthread_create(&t[i], NULL, upload_loop, store) == 0);
+    long fails = 0;
+    for (int i = 0; i < 4; i++) {
+        void *r;
+        pthread_join(t[i], &r);
+        fails += (long)r;
+    }
+    ASSERT(fails == 0);
+    int files = 0;
+    DIR *d = opendir(store);
+    ASSERT(d);
+    for (struct dirent *e; (e = readdir(d)) != NULL; )
+        if (e->d_name[0] != '.' || strstr(e->d_name, "tmp")) files++;
+    closedir(d);
+    ASSERT(files == 2);   /* same.pem and same-key.pem, no temporary file */
+    X509_free(x);
+    EVP_PKEY_free(k);
+    PASS("test_concurrent_writes");
+}
+
 int run_cert_manager_tests(void) {
     snprintf(g_dir, sizeof(g_dir), "/tmp/pq-cm-test-XXXXXX");
     ASSERT(mkdtemp(g_dir));
@@ -289,6 +385,8 @@ int run_cert_manager_tests(void) {
     test_check_pem();
     test_upload_and_store();
     test_apply_backup_restore();
+    test_apply_keeps_symlinks();
+    test_concurrent_writes();
 
     char cmd[512];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);

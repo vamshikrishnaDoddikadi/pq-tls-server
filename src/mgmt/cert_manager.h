@@ -55,9 +55,9 @@ int cert_store_ensure(const char *store_dir, char *err, size_t errlen);
 /**
  * Check PEM data before it is stored or used: cert_pem must hold a valid,
  * currently valid leaf certificate, optionally followed by its chain (each
- * certificate issued by the next one). If key_pem is given (it may also be
- * inside cert_pem's buffer), it must be an unencrypted private key that
- * belongs to the leaf.
+ * certificate issued by the next one), and no private key (certificate
+ * files are world-readable). If key_pem is given, it must be an unencrypted
+ * private key that belongs to the leaf.
  * @return CERT_OK, or CERT_ERR_INPUT with the reason in err.
  */
 int cert_check_pem(const char *cert_pem, size_t cert_len,
@@ -89,7 +89,8 @@ int cert_generate_self_signed(const char *cn, const char *org,
 /**
  * Install cert_src/key_src as cert_dst/key_dst. The current destination
  * files are copied to "<dst>.bak" first (the key backup keeps mode 0600);
- * each destination is replaced atomically (temporary file + rename).
+ * each destination is replaced atomically (temporary file + rename), a
+ * symlinked one through the link (the symlink stays).
  * Validate the pair (cert_check_files) before calling this.
  * @return CERT_OK, or CERT_ERR_IO with the reason in err; on error the
  *         destination files are unchanged.
@@ -99,15 +100,16 @@ int cert_apply(const char *cert_src, const char *key_src,
                char *err, size_t errlen);
 
 /**
- * Put the "<dst>.bak" copies made by cert_apply() back in place.
+ * Put the "<dst>.bak" copies made by cert_apply() back in place (through
+ * symlinks, like cert_apply()).
  * @return CERT_OK, or CERT_ERR_IO with the reason in err.
  */
 int cert_restore_backup(const char *cert_dst, const char *key_dst, char *err, size_t errlen);
 
 /**
  * Save uploaded PEM data to the cert store directory as <name>.pem and
- * <name>-key.pem (0600). The name must be a plain file-name stem. The data
- * is not validated here; call cert_check_pem() first.
+ * <name>-key.pem (0600). The name must be a plain file-name stem not ending
+ * in "-key". The data is not validated here; call cert_check_pem() first.
  * @return CERT_OK, CERT_ERR_INPUT (bad name) or CERT_ERR_IO, reason in err.
  */
 int cert_save_upload(const char *store_dir, const char *name,

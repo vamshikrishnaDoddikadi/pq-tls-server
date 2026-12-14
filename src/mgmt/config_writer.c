@@ -3,11 +3,12 @@
  * @brief Saves settings changed through the management API into the INI file
  *
  * The file is edited, not regenerated: the keys whose value changed are
- * replaced in place (or added at the end of their section), and every other
- * line is kept, so comments, settings the API does not manage and values that
- * came from the command line are not touched. The result is written to a
- * temporary file, read back with the configuration loader and compared with
- * what was meant to be written before it is renamed over the original.
+ * replaced in place (keeping their inline comments) or added at the end of
+ * their section, and every other line is kept, so comments, settings the API
+ * does not manage and values that came from the command line are not
+ * touched. The result is written to a temporary file of its own, read back
+ * with the configuration loader and compared with what was meant to be
+ * written before it is renamed over the original.
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -111,23 +112,6 @@ int pq_config_format_backend(const pq_upstream_t *u, char *buf, size_t len) {
     return (n < 0 || (size_t)n >= len) ? -1 : 0;
 }
 
-int pq_config_cli_backends(const pq_server_config_t *effective, const pq_server_config_t *file,
-                           pq_upstream_t *out) {
-    int used[PQ_MAX_UPSTREAMS] = {0}, count = 0;
-    char a[1024], b[1024];
-    for (int i = 0; i < effective->upstream_count; i++) {
-        if (pq_config_format_backend(&effective->upstreams[i], a, sizeof(a)) != 0) continue;
-        int found = 0;
-        for (int j = 0; j < file->upstream_count && !found; j++) {
-            if (used[j] || pq_config_format_backend(&file->upstreams[j], b, sizeof(b)) != 0)
-                continue;
-            if (strcmp(a, b) == 0) used[j] = found = 1;
-        }
-        if (!found) out[count++] = effective->upstreams[i];
-    }
-    return count;
-}
-
 /* Append one value; values must not contain control characters, which
  * would let a caller inject extra lines (e.g. a new admin_pass_hash). */
 static int add_val(char *out, size_t cap, size_t *len, int *n, const char *s) {
@@ -142,11 +126,9 @@ static int add_val(char *out, size_t cap, size_t *len, int *n, const char *s) {
     return 0;
 }
 
-/* All values of key k in c, '\n'-separated, into out. Backends listed in
- * skip are left out (each skip entry removes one match).
+/* All values of key k in c, '\n'-separated, into out.
  * @return the number of values, -1 on an invalid or oversized value. */
-static int fmt_key(const pq_server_config_t *c, const key_def_t *k,
-                   const pq_upstream_t *skip, int nskip, char *out, size_t cap) {
+static int fmt_key(const pq_server_config_t *c, const key_def_t *k, char *out, size_t cap) {
     const char *field = (const char *)c + k->off;
     size_t len = 0;
     int n = 0;
@@ -170,20 +152,12 @@ static int fmt_key(const pq_server_config_t *c, const key_def_t *k,
         ADD(c->acl_mode == PQ_ACL_MODE_ALLOWLIST ? "allowlist" :
             c->acl_mode == PQ_ACL_MODE_BLOCKLIST ? "blocklist" : "disabled");
         break;
-    case K_BACKENDS: {
-        int used[PQ_MAX_UPSTREAMS] = {0};
-        char s[1024];
+    case K_BACKENDS:
         for (int i = 0; i < c->upstream_count; i++) {
             if (pq_config_format_backend(&c->upstreams[i], one, sizeof(one)) != 0) return -1;
-            int skipped = 0;
-            for (int j = 0; j < nskip && !skipped; j++) {
-                if (used[j] || pq_config_format_backend(&skip[j], s, sizeof(s)) != 0) continue;
-                if (strcmp(one, s) == 0) used[j] = skipped = 1;
-            }
-            if (!skipped) ADD(one);
+            ADD(one);
         }
         break;
-    }
     case K_PROXIES:
         for (int i = 0; i < c->forwarding_proxy_count; i++) ADD(c->forwarding_proxies[i]);
         break;
@@ -241,31 +215,10 @@ typedef struct {
     int   emitted;
 } change_t;
 
-/* Insert "key = value" lines of change ch at position *at. */
-static int emit(lines_t *out, size_t *at, change_t *ch) {
-    ch->emitted = 1;
-    const char *p = ch->vals;
-    for (int i = 0; i < ch->count; i++) {
-        const char *nl = strchr(p, '\n');
-        size_t vlen = nl ? (size_t)(nl - p) : strlen(p);
-        char line[4096];
-        int w = snprintf(line, sizeof(line), "%s = %.*s", ch->k->key, (int)vlen, p);
-        if (w < 0 || (size_t)w >= sizeof(line)) return -1;
-        if (lines_insert(out, (*at)++, line, (size_t)w) != 0) return -1;
-        p = nl ? nl + 1 : p + vlen;
-    }
-    return 0;
-}
-
-static int flush_section(lines_t *out, size_t at, const char *section,
-                         change_t *ch, int nch) {
-    for (int i = 0; i < nch; i++) {
-        if (!ch[i].emitted && strcmp(ch[i].k->section, section) == 0 &&
-            emit(out, &at, &ch[i]) != 0)
-            return -1;
-    }
-    return 0;
-}
+typedef struct {
+    const char *text;   /* the file as it was */
+    size_t      len;
+} orig_t;
 
 /* Trim in place, like the loader does. */
 static char *trim(char *s) {
@@ -275,30 +228,120 @@ static char *trim(char *s) {
     return s;
 }
 
+enum { L_OTHER, L_SECTION, L_KEY };
+
+/* Classify the line p[0..len): a section header (its name into section), a
+ * "key = value" line (its key into key) or anything else. */
+static int classify(const char *p, size_t len, char *section, size_t scap,
+                    char *key, size_t kcap) {
+    char buf[4096];
+    snprintf(buf, sizeof(buf), "%.*s", (int)(len < sizeof(buf) ? len : sizeof(buf) - 1), p);
+    char *t = trim(buf);
+    if (t[0] == '[' && strchr(t, ']')) {
+        *strchr(t, ']') = '\0';
+        snprintf(section, scap, "%s", trim(t + 1));
+        return L_SECTION;
+    }
+    if (t[0] && t[0] != '#' && t[0] != ';' && strchr(t, '=')) {
+        *strchr(t, '=') = '\0';
+        snprintf(key, kcap, "%s", trim(t));
+        return L_KEY;
+    }
+    return L_OTHER;
+}
+
+/* Inline comment of the "key = value   # note" line p[0..len) the way the
+ * loader cuts it (a '#' after whitespace), with the whitespace before it;
+ * *vlen: the length of the line up to it. */
+static const char *inline_comment(const char *p, size_t len, size_t *vlen) {
+    const char *eq = memchr(p, '=', len), *end = p + len;
+    for (const char *c = eq ? eq + 1 : end; c < end; c++) {
+        if (*c == '#' && isspace((unsigned char)c[-1])) {
+            while (c > eq + 1 && isspace((unsigned char)c[-1])) c--;
+            *vlen = (size_t)(c - p);
+            return c;
+        }
+    }
+    *vlen = len;
+    return end;
+}
+
+/* The inline comment to keep on the new line of key k with value v: that of
+ * the key's line in the file (of a repeatable key: of its line with the same
+ * value), "" if none. */
+static void old_comment(const orig_t *o, const key_def_t *k, const char *v, size_t vl,
+                        char *out, size_t cap) {
+    char section[64] = "", key[64];
+    out[0] = '\0';
+    for (const char *p = o->text, *end = o->text + o->len; p < end; ) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t len = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (classify(p, len, section, sizeof(section), key, sizeof(key)) == L_KEY &&
+            strcmp(section, k->section) == 0 && strcmp(key, k->key) == 0) {
+            size_t upto;
+            const char *c = inline_comment(p, len, &upto);
+            const char *val = (const char *)memchr(p, '=', len) + 1;
+            while (val < p + upto && isspace((unsigned char)*val)) val++;
+            while (upto > (size_t)(val - p) && isspace((unsigned char)p[upto - 1])) upto--;
+            int same = (size_t)(p + upto - val) == vl && memcmp(val, v, vl) == 0;
+            if (k->kind < K_BACKENDS || same) {
+                snprintf(out, cap, "%.*s", (int)(p + len - c), c);
+                return;
+            }
+        }
+        p = nl ? nl + 1 : end;
+    }
+}
+
+/* Insert "key = value" lines of change ch at position *at. */
+static int emit(lines_t *out, size_t *at, change_t *ch, const orig_t *o) {
+    ch->emitted = 1;
+    const char *p = ch->vals;
+    for (int i = 0; i < ch->count; i++) {
+        const char *nl = strchr(p, '\n');
+        size_t vlen = nl ? (size_t)(nl - p) : strlen(p);
+        char line[4096], note[2048];
+        old_comment(o, ch->k, p, vlen, note, sizeof(note));
+        int w = snprintf(line, sizeof(line), "%s = %.*s%s", ch->k->key, (int)vlen, p, note);
+        if (w >= 1022)   /* the loader reads lines of up to 1023 characters */
+            w = snprintf(line, sizeof(line), "%s = %.*s", ch->k->key, (int)vlen, p);
+        if (w < 0 || (size_t)w >= sizeof(line)) return -1;
+        if (lines_insert(out, (*at)++, line, (size_t)w) != 0) return -1;
+        p = nl ? nl + 1 : p + vlen;
+    }
+    return 0;
+}
+
+static int flush_section(lines_t *out, size_t at, const char *section,
+                         change_t *ch, int nch, const orig_t *o) {
+    for (int i = 0; i < nch; i++) {
+        if (!ch[i].emitted && strcmp(ch[i].k->section, section) == 0 &&
+            emit(out, &at, &ch[i], o) != 0)
+            return -1;
+    }
+    return 0;
+}
+
 /* Rebuild the file content: original lines, changed keys replaced in place
  * (all occurrences of a repeatable key collapse into the new list), keys not
  * present yet added at the end of their section or in a new section. */
 static int edit_lines(const char *orig, size_t orig_len, change_t *ch, int nch, lines_t *out) {
-    char section[64] = "";
+    char section[64] = "", next[64] = "", key[64];
     size_t insert_at = 0;
     const char *p = orig, *end = orig + orig_len;
+    const orig_t o = { orig, orig_len };
 
     while (p < end) {
         const char *nl = memchr(p, '\n', (size_t)(end - p));
         size_t len = nl ? (size_t)(nl - p) : (size_t)(end - p);
-        char buf[4096];
-        snprintf(buf, sizeof(buf), "%.*s", (int)(len < sizeof(buf) ? len : sizeof(buf) - 1), p);
-        char *t = trim(buf);
+        int kind = classify(p, len, next, sizeof(next), key, sizeof(key));
 
-        if (t[0] == '[' && strchr(t, ']')) {
-            if (flush_section(out, insert_at, section, ch, nch) != 0) return -1;
-            *strchr(t, ']') = '\0';
-            snprintf(section, sizeof(section), "%s", trim(t + 1));
+        if (kind == L_SECTION) {
+            if (flush_section(out, insert_at, section, ch, nch, &o) != 0) return -1;
+            memcpy(section, next, sizeof(section));
             if (lines_insert(out, out->n, p, len) != 0) return -1;
             insert_at = out->n;
-        } else if (t[0] && t[0] != '#' && t[0] != ';' && strchr(t, '=')) {
-            *strchr(t, '=') = '\0';
-            const char *key = trim(t);
+        } else if (kind == L_KEY) {
             int hit = -1;
             for (int i = 0; i < nch && hit < 0; i++)
                 if (strcmp(ch[i].k->section, section) == 0 && strcmp(ch[i].k->key, key) == 0)
@@ -306,7 +349,7 @@ static int edit_lines(const char *orig, size_t orig_len, change_t *ch, int nch, 
             if (hit >= 0) {
                 if (!ch[hit].emitted) {
                     size_t at = out->n;
-                    if (emit(out, &at, &ch[hit]) != 0) return -1;
+                    if (emit(out, &at, &ch[hit], &o) != 0) return -1;
                 }
             } else if (lines_insert(out, out->n, p, len) != 0) {
                 return -1;
@@ -317,7 +360,7 @@ static int edit_lines(const char *orig, size_t orig_len, change_t *ch, int nch, 
         }
         p = nl ? nl + 1 : end;
     }
-    if (flush_section(out, insert_at, section, ch, nch) != 0) return -1;
+    if (flush_section(out, insert_at, section, ch, nch, &o) != 0) return -1;
 
     const char *last = NULL;
     for (int i = 0; i < nch; i++) {
@@ -329,7 +372,7 @@ static int edit_lines(const char *orig, size_t orig_len, change_t *ch, int nch, 
             last = ch[i].k->section;
         }
         size_t at = out->n;
-        if (emit(out, &at, &ch[i]) != 0) return -1;
+        if (emit(out, &at, &ch[i], &o) != 0) return -1;
     }
     return 0;
 }
@@ -366,9 +409,29 @@ static int read_existing(const char *path, char **data, size_t *len, int *exists
     return 0;
 }
 
+/* The directory of path (for messages). */
+static void dir_of(const char *path, char *out, size_t cap) {
+    const char *slash = strrchr(path, '/');
+    if (!slash) snprintf(out, cap, ".");
+    else snprintf(out, cap, "%.*s", slash == path ? 1 : (int)(slash - path), path);
+}
+
+/* The first message the loader wrote, "line N: ..." for the temporary file. */
+static void loader_message(const char *msgs, const char *tmp, char *out, size_t cap) {
+    const char *m = msgs ? msgs : "";
+    size_t n = strcspn(m, "\n");
+    char pre[PATH_MAX + 48];
+    int pl = snprintf(pre, sizeof(pre), "config: %s:", tmp);
+    if (pl > 0 && (size_t)pl <= n && strncmp(m, pre, (size_t)pl) == 0)
+        snprintf(out, cap, "line %.*s", (int)(n - (size_t)pl), m + pl);
+    else if (n)
+        snprintf(out, cap, "%.*s", (int)n, m);
+    else
+        snprintf(out, cap, "no reason given");
+}
+
 int pq_server_config_save_changes(const pq_server_config_t *live,
                                   const pq_server_config_t *base,
-                                  const pq_upstream_t *cli_backends, int cli_backend_count,
                                   const char *path, char *err, size_t errlen) {
     if (!live || !base || !path || !path[0]) { SET_ERR("no configuration file"); return -1; }
 
@@ -385,15 +448,13 @@ int pq_server_config_save_changes(const pq_server_config_t *live,
 
     /* 1. What changed since the last save. */
     for (size_t i = 0; i < NKEYS; i++) {
-        int na = fmt_key(live, &KEYS[i], NULL, 0, a, VALS_CAP);
-        int nb = fmt_key(base, &KEYS[i], NULL, 0, b, VALS_CAP);
+        int na = fmt_key(live, &KEYS[i], a, VALS_CAP);
+        int nb = fmt_key(base, &KEYS[i], b, VALS_CAP);
         if (na < 0) {
             SET_ERR("invalid value for [%s] %s", KEYS[i].section, KEYS[i].key);
             goto out;
         }
         if (na == nb && strcmp(a, b) == 0) continue;
-        if (KEYS[i].kind == K_BACKENDS)
-            na = fmt_key(live, &KEYS[i], cli_backends, cli_backend_count, a, VALS_CAP);
         ch[nch].k = &KEYS[i];
         ch[nch].count = na;
         ch[nch].vals = strdup(a);
@@ -423,16 +484,20 @@ int pq_server_config_save_changes(const pq_server_config_t *live,
         goto out;
     }
 
-    /* 3. Temporary file next to the target, never world-readable (password
-     *    hash, TOTP secret), created exclusively and never via a symlink. */
-    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", target, (long)getpid());
-    unlink(tmp);
-    fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    /* 3. A temporary file of this save's own next to the target (mkstemp:
+     *    a new name, created exclusively, mode 0600: password hash, TOTP
+     *    secret). */
+    snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", target);
+    fd = mkstemp(tmp);
     if (fd < 0) {
-        SET_ERR("cannot write %s: %s", target, strerror(errno));
+        int e = errno;
+        char dir[PATH_MAX];
+        dir_of(target, dir, sizeof(dir));
+        SET_ERR("cannot write %s: cannot create a file in %s: %s", target, dir, strerror(e));
         tmp[0] = '\0';
         goto out;
     }
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
     (void)fchmod(fd, 0600);
     FILE *fp = fdopen(fd, "w");
     if (!fp) { SET_ERR("cannot write %s: %s", target, strerror(errno)); close(fd); goto out; }
@@ -443,15 +508,25 @@ int pq_server_config_save_changes(const pq_server_config_t *live,
     if (werr) { SET_ERR("cannot write %s: %s", target, strerror(e)); goto out; }
 
     /* 4. Read it back: it must load, and every changed key must come back
-     *    with the value that was written. */
+     *    with the value that was written. The loader's messages (this thread's
+     *    error stream) go into the answer. */
+    char *msgs = NULL;
+    size_t msgs_len = 0;
+    FILE *es = open_memstream(&msgs, &msgs_len);
+    pq_server_config_set_error_stream(es);
     pq_server_config_defaults(check);
-    if (pq_server_config_load(check, tmp) != 0) {
-        SET_ERR("the edited configuration would not load (details in the server log); %s "
-                "was not changed", target);
-        goto out;
+    int loaded = pq_server_config_load(check, tmp) == 0;
+    pq_server_config_set_error_stream(NULL);
+    if (es) fclose(es);
+    if (!loaded) {
+        char why[512];
+        loader_message(msgs, tmp, why, sizeof(why));
+        SET_ERR("the edited configuration would not load (%s); %s was not changed", why, target);
     }
+    free(msgs);
+    if (!loaded) goto out;
     for (int i = 0; i < nch; i++) {
-        int n = fmt_key(check, ch[i].k, NULL, 0, a, VALS_CAP);
+        int n = fmt_key(check, ch[i].k, a, VALS_CAP);
         if (n != ch[i].count || strcmp(a, ch[i].vals) != 0) {
             SET_ERR("[%s] %s would not read back as written; %s was not changed",
                     ch[i].k->section, ch[i].k->key, target);
@@ -483,7 +558,7 @@ int pq_server_config_save(const pq_server_config_t *cfg, const char *path) {
     pq_server_config_t *defaults = malloc(sizeof(*defaults));
     if (!defaults) return -1;
     pq_server_config_defaults(defaults);
-    int rc = pq_server_config_save_changes(cfg, defaults, NULL, 0, path, NULL, 0);
+    int rc = pq_server_config_save_changes(cfg, defaults, path, NULL, 0);
     free(defaults);
     return rc;
 }

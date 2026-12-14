@@ -6,8 +6,8 @@
  * (default "certs", relative to the working directory like every other path
  * in the configuration). It is set by the operator only; the API supplies
  * nothing but a file-name stem, which is checked against a strict allowlist,
- * and every file is created with O_EXCL | O_NOFOLLOW under a temporary name
- * and renamed into place.
+ * and every file is created under a new temporary name (mkstemp) and renamed
+ * into place.
  */
 
 #include "cert_manager.h"
@@ -224,25 +224,26 @@ int cert_store_ensure(const char *store_dir, char *err, size_t errlen) {
 /* Files                                                                     */
 /* ======================================================================== */
 
-/* Write data to path atomically: a temporary file in the same directory
- * (created exclusively, never through a symlink) renamed over path. */
+/* Write data to path atomically: a temporary file of its own in the same
+ * directory (mkstemp: a new name, created exclusively, hidden from the store
+ * listing by its leading '.') renamed over path. */
 static int write_file_atomic(const char *path, const void *data, size_t len, mode_t mode,
                              char *err, size_t errlen) {
     char tmp[PATH_MAX];
     const char *slash = strrchr(path, '/');
     int dirlen = slash ? (int)(slash - path + 1) : 0;
-    if (snprintf(tmp, sizeof(tmp), "%.*s.%s.tmp.%ld", dirlen, path,
-                 slash ? slash + 1 : path, (long)getpid()) >= (int)sizeof(tmp)) {
+    if (snprintf(tmp, sizeof(tmp), "%.*s.%s.tmp.XXXXXX", dirlen, path,
+                 slash ? slash + 1 : path) >= (int)sizeof(tmp)) {
         SET_ERR("path too long: %s", path);
         return CERT_ERR_IO;
     }
-    unlink(tmp);   /* a stale one from a crashed run */
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+    int fd = mkstemp(tmp);
     if (fd < 0) {
         SET_ERR("cannot write %s: %s", path, strerror(errno));
         return CERT_ERR_IO;
     }
-    (void)fchmod(fd, mode);   /* not narrowed by the umask */
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    (void)fchmod(fd, mode);   /* mkstemp creates 0600 */
     const char *p = data;
     size_t left = len;
     while (left > 0) {
@@ -330,6 +331,13 @@ int cert_check_pem(const char *cert_pem, size_t cert_len,
 
     if (!cert_pem || cert_len == 0 || cert_len > CERT_MAX_FILE) {
         SET_ERR("no certificate data");
+        return CERT_ERR_INPUT;
+    }
+    /* Certificate files are world-readable (0644): a key in them (a
+     * combined PEM) would be published. PEM_read_bio_X509 skips such blocks. */
+    if (memmem(cert_pem, cert_len, "PRIVATE KEY-----", 16)) {
+        SET_ERR("the certificate data contains a private key: give the key separately "
+                "(certificate files are readable by everyone)");
         return CERT_ERR_INPUT;
     }
     ERR_clear_error();
@@ -635,6 +643,20 @@ static int backup_path(const char *path, char *out, size_t cap) {
     return snprintf(out, cap, "%s.bak", path) < (int)cap ? 0 : -1;
 }
 
+/* The file to replace for a destination path: a symlink (such as certbot's
+ * live/ directory) stays one, its target is replaced. */
+static int write_target(const char *path, char *out, size_t cap, char *err, size_t errlen) {
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISLNK(st.st_mode))
+        return snprintf(out, cap, "%s", path) < (int)cap ? CERT_OK : CERT_ERR_IO;
+    char real[PATH_MAX];
+    if (!realpath(path, real) || snprintf(out, cap, "%s", real) >= (int)cap) {
+        SET_ERR("cannot resolve the symlink %s: %s", path, strerror(errno));
+        return CERT_ERR_IO;
+    }
+    return CERT_OK;
+}
+
 int cert_apply(const char *cert_src, const char *key_src,
                const char *cert_dst, const char *key_dst,
                char *err, size_t errlen) {
@@ -646,6 +668,10 @@ int cert_apply(const char *cert_src, const char *key_src,
         SET_ERR("path too long");
         return CERT_ERR_IO;
     }
+    char cert_w[PATH_MAX], key_w[PATH_MAX];
+    if (write_target(cert_dst, cert_w, sizeof(cert_w), err, errlen) != CERT_OK ||
+        write_target(key_dst, key_w, sizeof(key_w), err, errlen) != CERT_OK)
+        return CERT_ERR_IO;
 
     /* 1. Back up the files in use (nothing replaced yet if this fails). */
     if (access(cert_dst, F_OK) == 0 &&
@@ -656,11 +682,11 @@ int cert_apply(const char *cert_src, const char *key_src,
         return CERT_ERR_IO;
 
     /* 2. Replace them. If the second step fails, put the first one back. */
-    if (copy_file_atomic(cert_src, cert_dst, 0644, err, errlen) != CERT_OK)
+    if (copy_file_atomic(cert_src, cert_w, 0644, err, errlen) != CERT_OK)
         return CERT_ERR_IO;
-    if (copy_file_atomic(key_src, key_dst, 0600, err, errlen) != CERT_OK) {
+    if (copy_file_atomic(key_src, key_w, 0600, err, errlen) != CERT_OK) {
         if (access(cert_bak, F_OK) == 0)
-            (void)copy_file_atomic(cert_bak, cert_dst, 0644, NULL, 0);
+            (void)copy_file_atomic(cert_bak, cert_w, 0644, NULL, 0);
         return CERT_ERR_IO;
     }
     return CERT_OK;
@@ -673,8 +699,11 @@ int cert_restore_backup(const char *cert_dst, const char *key_dst, char *err, si
         SET_ERR("path too long");
         return CERT_ERR_IO;
     }
-    int rc = copy_file_atomic(cert_bak, cert_dst, 0644, err, errlen);
-    if (rc == CERT_OK) rc = copy_file_atomic(key_bak, key_dst, 0600, err, errlen);
+    char cert_w[PATH_MAX], key_w[PATH_MAX];
+    int rc = write_target(cert_dst, cert_w, sizeof(cert_w), err, errlen);
+    if (rc == CERT_OK) rc = write_target(key_dst, key_w, sizeof(key_w), err, errlen);
+    if (rc == CERT_OK) rc = copy_file_atomic(cert_bak, cert_w, 0644, err, errlen);
+    if (rc == CERT_OK) rc = copy_file_atomic(key_bak, key_w, 0600, err, errlen);
     return rc;
 }
 
@@ -687,16 +716,19 @@ int cert_save_upload(const char *store_dir, const char *name,
         return CERT_ERR_INPUT;
     }
 
-    /* The name becomes part of a file path: a plain file-name stem only. */
+    /* The name becomes part of a file path: a plain file-name stem only,
+     * and not another entry's key file ("x-key.pem" is the key of "x"). */
     size_t n = strlen(name);
-    int ok = n > 0 && n <= 64 && name[0] != '.' && !strstr(name, "..");
+    int ok = n > 0 && n <= 64 && name[0] != '.' && !strstr(name, "..") &&
+             !(n >= 4 && strcmp(name + n - 4, "-key") == 0);
     for (size_t i = 0; ok && i < n; i++) {
         char c = name[i];
         ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
              (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
     }
     if (!ok) {
-        SET_ERR("invalid name (1-64 characters: letters, digits, '-', '_', '.')");
+        SET_ERR("invalid name (1-64 characters: letters, digits, '-', '_', '.'; not ending "
+                "in \"-key\")");
         return CERT_ERR_INPUT;
     }
 

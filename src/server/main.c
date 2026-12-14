@@ -87,12 +87,16 @@ static void reload_config(pq_conn_manager_t *mgr) {
     pq_server_config_t *fresh = malloc(sizeof(*fresh));
     char *errs = NULL;
     size_t errs_len = 0;
+    /* From reading the file to applying it: a [tls] change saved by the
+     * management API meanwhile would otherwise be undone by older values. */
+    pthread_mutex_lock(&mgr->reload_lock);
     FILE *es = open_memstream(&errs, &errs_len);
     pq_server_config_set_error_stream(es);
     int ok = fresh && es && load_config(fresh, path) == 0;
     pq_server_config_set_error_stream(NULL);
     if (es) fclose(es);
     pq_conn_manager_reload_config(mgr, ok ? fresh : NULL, errs && errs[0] ? errs : "out of memory");
+    pthread_mutex_unlock(&mgr->reload_lock);
     free(errs);
     free(fresh);
 }

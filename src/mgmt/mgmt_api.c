@@ -26,6 +26,7 @@
 #include <stdatomic.h>
 #include <stdarg.h>
 #include <limits.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -35,10 +36,6 @@
 #ifndef PQ_TLS_SERVER_VERSION
 #define PQ_TLS_SERVER_VERSION "unknown"
 #endif
-
-/* Where settings are saved when the server was started without a config
- * file (the first path the server loads automatically at startup). */
-#define DEFAULT_CONFIG_PATH "/etc/pq-tls-server/pq-tls-server.conf"
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
@@ -114,14 +111,30 @@ static int require_auth(mgmt_api_ctx_t *ctx) {
     return 1;
 }
 
-/* Values that end up in the INI file or in file paths must not contain
- * control characters (config-line injection). */
+/* Values that end up in certificates must not contain control characters. */
 static int valid_text(const char *s) {
     for (; *s; s++) {
         unsigned char c = (unsigned char)*s;
         if (c < 0x20 || c == 0x7f) return 0;
     }
     return 1;
+}
+
+/* Why the INI file cannot hold value s as it is (NULL: it can). The loader
+ * trims values and cuts them at an inline comment ('#' after a space; the
+ * API also keeps ';', which starts backend options, out), and reads lines of
+ * up to 1023 characters; control characters would inject lines. */
+static const char *unstorable(const char *s) {
+    size_t n = strlen(s);
+    if (n > 1000) return "it is longer than 1000 characters";
+    if (n && (s[0] == ' ' || s[n - 1] == ' ')) return "it starts or ends with a space";
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c == 0x7f) return "it contains a control character such as a line break";
+        if ((c == '#' || c == ';') && (i == 0 || s[i - 1] == ' '))
+            return "a '#' or ';' at its start or after a space would start a comment";
+    }
+    return NULL;
 }
 
 /* TLS server name for a backend: empty, or a DNS name (letters, digits,
@@ -189,67 +202,96 @@ static int valid_groups(const char *s) {
 /* Saving the configuration                                                  */
 /* ======================================================================== */
 
-/* The management API runs on one thread, so these need no lock.
- * g_saved: the settings as last saved (until the first save: as the server
- * started). Only the settings that differ from it are written, so values
- * given on the command line never end up in the file.
- * g_cli_backends: backends given with --backend (not in the file at startup);
- * they are left out when a changed backend list is saved.
- * g_before: the settings before the current request, to undo a change that
- * only takes effect after a restart but could not be saved. */
-static pq_server_config_t g_saved, g_before;
-static pq_upstream_t g_cli_backends[PQ_MAX_UPSTREAMS];
-static int g_cli_backend_count;
+/* The API is served by several worker threads. Requests that can change
+ * state (every method but GET) run one at a time, under g_mutate, held from
+ * the request's first change through apply, save and undo: a save writes the
+ * state its own request left, and an undo restores only the fields its
+ * request changed. Lock order: g_mutate, mgr->reload_lock, config_lock. */
+static pthread_mutex_t g_mutate = PTHREAD_MUTEX_INITIALIZER;
+
+/* (g_mutate) g_saved: the settings as last saved (until the first save: as
+ * the server started). Only the settings that differ from it are written, so
+ * values given on the command line never end up in the file. g_reloads:
+ * mgr->config_reloads when its [tls] part was last taken from the file. */
+static pq_server_config_t g_saved;
+static unsigned g_reloads;
 static int g_saved_ready;
 
-static const char *config_path(const mgmt_api_ctx_t *ctx) {
-    return (ctx->config_path && ctx->config_path[0]) ? ctx->config_path : DEFAULT_CONFIG_PATH;
+/* persist_config() results */
+enum { SAVE_OK = 0, SAVE_FAILED = -1, SAVE_NO_FILE = 1 };
+
+#define NO_FILE_HINT "start the server with --config FILE (a file it can write) to keep changes"
+
+static int has_config_file(const mgmt_api_ctx_t *ctx) {
+    return ctx->config_path && ctx->config_path[0];
 }
 
-static void capture_saved_state(mgmt_api_ctx_t *ctx) {
-    if (g_saved_ready) return;
-    g_saved_ready = 1;
+/* Bring g_saved up to date before a change: the first time from the running
+ * configuration; after a SIGHUP, which applied the file's [tls] settings,
+ * its [tls] part from them. Caller holds g_mutate (for a [tls] change also
+ * reload_lock, so no SIGHUP can come between this and the save). */
+static void sync_saved_state(mgmt_api_ctx_t *ctx) {
     pq_conn_manager_config_rdlock(ctx->mgr);
-    g_saved = *ctx->config;
+    if (!g_saved_ready) {
+        g_saved = *ctx->config;
+        g_saved_ready = 1;
+    } else if (g_reloads != ctx->mgr->config_reloads) {
+        pq_conn_manager_copy_tls_settings(&g_saved, ctx->config);
+    }
+    g_reloads = ctx->mgr->config_reloads;
     pq_conn_manager_config_unlock(ctx->mgr);
-
-    pq_server_config_t *file = malloc(sizeof(*file));
-    if (!file) return;
-    pq_server_config_defaults(file);
-    const char *path = config_path(ctx);
-    /* No file: every backend came from the command line. A file that no
-     * longer loads: assume none did. */
-    if (access(path, F_OK) != 0 || pq_server_config_load(file, path) == 0)
-        g_cli_backend_count = pq_config_cli_backends(&g_saved, file, g_cli_backends);
-    free(file);
 }
 
-/* Save the settings changed since the last save. */
+/* Authenticate a request that changes the configuration, then take the
+ * state it starts from. */
+static int begin_change(mgmt_api_ctx_t *ctx) {
+    if (!require_auth(ctx)) return 0;
+    sync_saved_state(ctx);
+    return 1;
+}
+
+/* Save the settings changed since the last save (caller holds g_mutate).
+ * @return SAVE_OK, SAVE_FAILED (reason in err) or SAVE_NO_FILE (the server
+ *         runs without a configuration file: nothing to save to). */
 static int persist_config(mgmt_api_ctx_t *ctx, char *err, size_t errlen) {
-    capture_saved_state(ctx);
+    if (!has_config_file(ctx)) return SAVE_NO_FILE;
     pq_server_config_t *snap = malloc(sizeof(*snap));
-    if (!snap) { snprintf(err, errlen, "out of memory"); return -1; }
+    if (!snap) { snprintf(err, errlen, "out of memory"); return SAVE_FAILED; }
     pq_conn_manager_config_rdlock(ctx->mgr);
     *snap = *ctx->config;
     pq_conn_manager_config_unlock(ctx->mgr);
-    int rc = pq_server_config_save_changes(snap, &g_saved, g_cli_backends, g_cli_backend_count,
-                                           config_path(ctx), err, errlen);
+    /* --backend replaces the file's list at every start: never write a list
+     * that came from it (or a change to it) over the file's own. */
+    if (snap->backends_from_cli) {
+        memcpy(snap->upstreams, g_saved.upstreams, sizeof(snap->upstreams));
+        snap->upstream_count = g_saved.upstream_count;
+    }
+    int rc = pq_server_config_save_changes(snap, &g_saved, ctx->config_path, err, errlen);
     if (rc == 0) g_saved = *snap;
     OPENSSL_cleanse(snap, sizeof(*snap));
     free(snap);
-    return rc;
+    return rc == 0 ? SAVE_OK : SAVE_FAILED;
 }
 
-/* Can the configuration be saved? (For the UI to warn before a change.) */
-static int config_writable(const char *path) {
-    if (access(path, F_OK) == 0) return access(path, W_OK) == 0;
-    char dir[PATH_MAX];
+/* Can the configuration be saved? (For the UI to warn before a change.) A
+ * save reads the file and replaces it with a new file created in the
+ * directory of its real path, so that directory must be writable. */
+static int config_writable(const mgmt_api_ctx_t *ctx) {
+    if (!has_config_file(ctx)) return 0;
+    char real[PATH_MAX], dir[PATH_MAX];
+    const char *path = ctx->config_path;
+    if (realpath(path, real)) {
+        if (access(real, R_OK) != 0) return 0;
+        path = real;
+    } else if (errno != ENOENT) {
+        return 0;
+    }
     snprintf(dir, sizeof(dir), "%s", path);
     char *slash = strrchr(dir, '/');
-    if (!slash) return access(".", W_OK) == 0;
+    if (!slash) return access(".", W_OK | X_OK) == 0;
     if (slash == dir) slash[1] = '\0';
     else *slash = '\0';
-    return access(dir, W_OK) == 0;
+    return access(dir, W_OK | X_OK) == 0;
 }
 
 /* ======================================================================== */
@@ -374,6 +416,12 @@ void mgmt_api_auth_setup(mgmt_api_ctx_t *ctx) {
         send_error(ctx->client_fd, "400 Bad Request", "Password must be at least 8 characters");
         return;
     }
+    const char *why = unstorable(username);
+    if (why) {
+        send_error_fmt(ctx->client_fd, "400 Bad Request",
+                       "Invalid username: the configuration file cannot store it (%s)", why);
+        return;
+    }
 
     char hash[128];
     if (mgmt_auth_hash_password(password, hash, sizeof(hash)) != 0) {
@@ -381,13 +429,10 @@ void mgmt_api_auth_setup(mgmt_api_ctx_t *ctx) {
         return;
     }
 
-    if (!valid_text(username)) {
-        send_error(ctx->client_fd, "400 Bad Request", "Invalid username");
-        return;
-    }
-
     /* Create the account and save it. An account that cannot be saved is
-     * not created: it would vanish at the next restart and reopen setup. */
+     * not created: it would vanish at the next restart and reopen setup.
+     * Without a configuration file it is kept in memory, with a warning. */
+    sync_saved_state(ctx);
     pq_server_config_t *c = ctx->config;
     char old_user[sizeof(c->mgmt_admin_user)], old_hash[sizeof(c->mgmt_admin_pass_hash)];
     pq_conn_manager_config_wrlock(ctx->mgr);
@@ -400,7 +445,9 @@ void mgmt_api_auth_setup(mgmt_api_ctx_t *ctx) {
     pq_conn_manager_config_unlock(ctx->mgr);
 
     char err[1024];
-    if (persist_config(ctx, err, sizeof(err)) != 0) {
+    int rc = persist_config(ctx, err, sizeof(err));
+    OPENSSL_cleanse(hash, sizeof(hash));
+    if (rc == SAVE_FAILED) {
         pq_conn_manager_config_wrlock(ctx->mgr);
         memcpy(c->mgmt_admin_user, old_user, sizeof(old_user));
         memcpy(c->mgmt_admin_pass_hash, old_hash, sizeof(old_hash));
@@ -409,14 +456,15 @@ void mgmt_api_auth_setup(mgmt_api_ctx_t *ctx) {
         mgmt_auth_audit_log(ctx->client_ip, username, "SETUP_SAVE_FAILED");
         send_error_fmt(ctx->client_fd, "500 Internal Server Error",
                        "The admin account was not created because it could not be saved: %s. "
-                       "Make the configuration file writable by the server (or start the server "
-                       "with --config pointing to a writable file), then run the setup again.",
-                       err);
+                       "Make sure the server can write the configuration file and its directory "
+                       "(or start it with --config pointing to a file it can write), then run "
+                       "the setup again.", err);
         return;
     }
     mgmt_auth_setup_token_clear();
     mgmt_auth_login_rate_check(ctx->client_ip, 1);
-    mgmt_auth_audit_log(ctx->client_ip, username, "SETUP_COMPLETE");
+    mgmt_auth_audit_log(ctx->client_ip, username,
+                        rc == SAVE_OK ? "SETUP_COMPLETE" : "SETUP_COMPLETE_NOT_SAVED");
 
     /* Create session */
     char token[MGMT_TOKEN_HEX_LEN + 1];
@@ -425,9 +473,22 @@ void mgmt_api_auth_setup(mgmt_api_ctx_t *ctx) {
         return;
     }
 
-    char resp[256];
-    snprintf(resp, sizeof(resp), "{\"status\":\"ok\",\"token\":\"%s\"}", token);
+    char resp[1024];
+    json_builder_t jb;
+    jb_init(&jb, resp, sizeof(resp));
+    jb_object_start(&jb);
+    jb_key_str(&jb, "status", "ok");
+    jb_key_str(&jb, "token", token);
+    jb_key_bool(&jb, "saved", rc == SAVE_OK);
+    if (rc == SAVE_NO_FILE)
+        jb_key_str(&jb, "warning", "The server runs without a configuration file: the admin "
+                   "account is kept in memory only and is lost at the next restart (setup is "
+                   "then needed again). To keep it, " NO_FILE_HINT ".");
+    jb_object_end(&jb);
+    jb_finish(&jb);
     send_json(ctx->client_fd, "200 OK", resp);
+    OPENSSL_cleanse(token, sizeof(token));
+    OPENSSL_cleanse(resp, sizeof(resp));
 }
 
 /* ======================================================================== */
@@ -563,8 +624,8 @@ void mgmt_api_config_get(mgmt_api_ctx_t *ctx) {
     jb_key_bool(&jb, "restart_pending", atomic_load(&ctx->mgr->restart_pending));
 
     /* where changes are saved, and whether that can work */
-    jb_key_str(&jb, "config_file", config_path(ctx));
-    jb_key_bool(&jb, "config_writable", config_writable(config_path(ctx)));
+    jb_key_str(&jb, "config_file", has_config_file(ctx) ? ctx->config_path : "");
+    jb_key_bool(&jb, "config_writable", config_writable(ctx));
 
     jb_object_end(&jb);
     pq_conn_manager_config_unlock(ctx->mgr);
@@ -582,54 +643,63 @@ void mgmt_api_config_get(mgmt_api_ctx_t *ctx) {
 /* Config PUT handlers                                                       */
 /* ======================================================================== */
 
-/* Save the change and answer. A change that takes effect only after a
- * restart and cannot be saved is undone (the restart would discard it);
- * other changes are already live and stay so until the next restart. */
-static void save_and_respond(mgmt_api_ctx_t *ctx, int restart_required) {
-    const char *path = config_path(ctx);
-    char err[1024], msg[2048], buf[4096];
+/* Answer a change after persist_config() returned rc (err: its reason).
+ * restart_required: the change takes effect only after a restart; one that
+ * could not be saved has been undone by the caller (the restart would
+ * discard it). Other changes are live and stay so until the next restart.
+ * not_saved: why part of a change stays out of the file (NULL: none). */
+static void respond_save(mgmt_api_ctx_t *ctx, int rc, int restart_required,
+                         const char *err, const char *not_saved) {
+    const char *status = "200 OK";
+    char msg[2048], buf[4096];
     json_builder_t jb;
-
-    if (persist_config(ctx, err, sizeof(err)) != 0) {
-        if (restart_required) {
-            pq_conn_manager_config_wrlock(ctx->mgr);
-            *ctx->config = g_before;
-            pq_conn_manager_config_unlock(ctx->mgr);
+    jb_init(&jb, buf, sizeof(buf));
+    jb_object_start(&jb);
+    if (rc == SAVE_FAILED || (rc == SAVE_NO_FILE && restart_required)) {
+        if (rc == SAVE_NO_FILE) {
+            status = "409 Conflict";
+            snprintf(msg, sizeof(msg), "Not changed: the server runs without a configuration "
+                     "file, and this setting takes effect only after a restart, which starts "
+                     "from the command line again. To change it, " NO_FILE_HINT ".");
+        } else if (restart_required) {
+            status = "500 Internal Server Error";
             snprintf(msg, sizeof(msg), "Not saved: %s. This setting takes effect only after "
                      "a restart, which would discard it, so nothing was changed.", err);
         } else {
+            status = "500 Internal Server Error";
             snprintf(msg, sizeof(msg), "Applied to the running server, but not saved: %s. "
                      "The change will be lost at the next restart.", err);
         }
-        jb_init(&jb, buf, sizeof(buf));
-        jb_object_start(&jb);
         jb_key_str(&jb, "error", msg);
         jb_key_bool(&jb, "applied", !restart_required);
         jb_key_bool(&jb, "saved", 0);
-        jb_key_str(&jb, "config_file", path);
-        jb_object_end(&jb);
-        jb_finish(&jb);
-        send_json(ctx->client_fd, "500 Internal Server Error", buf);
-        return;
+    } else {
+        if (restart_required) atomic_store(&ctx->mgr->restart_pending, 1);
+        jb_key_str(&jb, "status", restart_required ? "saved" : "applied");
+        jb_key_bool(&jb, "restart_required", restart_required);
+        jb_key_bool(&jb, "saved", rc == SAVE_OK && !not_saved);
+        if (rc == SAVE_NO_FILE)
+            jb_key_str(&jb, "warning", "The server runs without a configuration file: this "
+                       "change is live but is lost at the next restart. To keep it, "
+                       NO_FILE_HINT ".");
+        else if (not_saved)
+            jb_key_str(&jb, "warning", not_saved);
     }
-
-    if (restart_required) {
-        atomic_store(&ctx->mgr->restart_pending, 1);
-    }
-
-    jb_init(&jb, buf, sizeof(buf));
-    jb_object_start(&jb);
-    jb_key_str(&jb, "status", restart_required ? "saved" : "applied");
-    jb_key_bool(&jb, "restart_required", restart_required);
-    jb_key_bool(&jb, "saved", 1);
-    jb_key_str(&jb, "config_file", path);
+    jb_key_str(&jb, "config_file", has_config_file(ctx) ? ctx->config_path : "");
     jb_object_end(&jb);
     jb_finish(&jb);
-    send_json(ctx->client_fd, "200 OK", buf);
+    send_json(ctx->client_fd, status, buf);
+}
+
+/* Save a change that is already live, and answer. */
+static void save_and_respond(mgmt_api_ctx_t *ctx) {
+    char err[1024];
+    int rc = persist_config(ctx, err, sizeof(err));
+    respond_save(ctx, rc, 0, err, NULL);
 }
 
 void mgmt_api_config_put_listen(mgmt_api_ctx_t *ctx) {
-    if (!require_auth(ctx)) return;
+    if (!begin_change(ctx)) return;
 
     char address[64];
     long port;
@@ -648,14 +718,25 @@ void mgmt_api_config_put_listen(mgmt_api_ctx_t *ctx) {
         return;
     }
 
+    pq_server_config_t *c = ctx->config;
+    char old_addr[sizeof(c->bind_address)];
     pq_conn_manager_config_wrlock(ctx->mgr);
-    if (have_addr)
-        snprintf(ctx->config->bind_address, sizeof(ctx->config->bind_address), "%s", address);
-    if (have_port)
-        ctx->config->listen_port = (uint16_t)port;
+    memcpy(old_addr, c->bind_address, sizeof(old_addr));
+    uint16_t old_port = c->listen_port;
+    if (have_addr) snprintf(c->bind_address, sizeof(c->bind_address), "%s", address);
+    if (have_port) c->listen_port = (uint16_t)port;
     pq_conn_manager_config_unlock(ctx->mgr);
 
-    save_and_respond(ctx, 1); /* Always requires restart */
+    /* Takes effect only after a restart: undone if it cannot be saved. */
+    char err[1024];
+    int rc = persist_config(ctx, err, sizeof(err));
+    if (rc != SAVE_OK) {
+        pq_conn_manager_config_wrlock(ctx->mgr);
+        memcpy(c->bind_address, old_addr, sizeof(old_addr));
+        c->listen_port = old_port;
+        pq_conn_manager_config_unlock(ctx->mgr);
+    }
+    respond_save(ctx, rc, 1, err, NULL);
 }
 
 void mgmt_api_config_put_tls(mgmt_api_ctx_t *ctx) {
@@ -676,19 +757,30 @@ void mgmt_api_config_put_tls(mgmt_api_ctx_t *ctx) {
 
     if ((has_groups && !valid_groups(groups)) ||
         (has_minver && strcmp(min_ver, "1.2") != 0 && strcmp(min_ver, "1.3") != 0) ||
-        (has_cert && (!cert[0] || !valid_text(cert))) ||
-        (has_key && (!key[0] || !valid_text(key))) ||
-        (has_ca && !valid_text(ca)) ||
+        (has_cert && !cert[0]) || (has_key && !key[0]) ||
         (has_cache && (cache < 0 || cache > 10000000)) ||
         (has_hs && (hs_timeout < 100 || hs_timeout > 600000))) {
         send_error(ctx->client_fd, "400 Bad Request", "Invalid TLS configuration value");
         return;
     }
+    const char *names[] = { "cert", "key", "ca" }, *vals[] = { cert, key, ca };
+    const int given[] = { has_cert, has_key, has_ca };
+    for (int i = 0; i < 3; i++) {
+        const char *why = given[i] ? unstorable(vals[i]) : NULL;
+        if (why) {
+            send_error_fmt(ctx->client_fd, "400 Bad Request", "Invalid TLS configuration value: "
+                           "the configuration file cannot store this %s path (%s)", names[i], why);
+            return;
+        }
+    }
 
     /* Apply, then rebuild the TLS context from it: the new settings go live
      * immediately, and a configuration that cannot be loaded (bad cert path,
      * no usable group, --require-pq without PQ support, ...) is rolled back
-     * instead of being saved and breaking the next restart. */
+     * instead of being saved and breaking the next restart. A SIGHUP, which
+     * re-reads [tls] from the file, waits until the change is saved. */
+    pthread_mutex_lock(&ctx->mgr->reload_lock);
+    sync_saved_state(ctx);
     pq_server_config_t *c = ctx->config;
     pq_conn_manager_config_wrlock(ctx->mgr);
     char old_groups[PQ_MAX_GROUPS], old_cert[PQ_MAX_PATH], old_key[PQ_MAX_PATH], old_ca[PQ_MAX_PATH];
@@ -724,13 +816,17 @@ void mgmt_api_config_put_tls(mgmt_api_ctx_t *ctx) {
         c->require_client_auth = old_cauth;
         c->require_pq = old_req_pq;
         pq_conn_manager_config_unlock(ctx->mgr);
+        pthread_mutex_unlock(&ctx->mgr->reload_lock);
         send_error(ctx->client_fd, "400 Bad Request",
                    invalid ? "client_auth requires a CA file"
                            : "TLS configuration rejected (see server log); previous settings kept");
         return;
     }
 
-    save_and_respond(ctx, 0); /* applied live via hot reload */
+    char err[1024];
+    int rc = persist_config(ctx, err, sizeof(err));   /* applied live via hot reload */
+    pthread_mutex_unlock(&ctx->mgr->reload_lock);
+    respond_save(ctx, rc, 0, err, NULL);
 }
 
 void mgmt_api_config_tls_reload(mgmt_api_ctx_t *ctx) {
@@ -744,7 +840,7 @@ void mgmt_api_config_tls_reload(mgmt_api_ctx_t *ctx) {
 }
 
 void mgmt_api_config_put_upstreams(mgmt_api_ctx_t *ctx) {
-    if (!require_auth(ctx)) return;
+    if (!begin_change(ctx)) return;
 
     long timeout = 0, connect_timeout = 0;
     int has_timeout = json_extract_int(ctx->body, "timeout_ms", &timeout) == 0;
@@ -848,8 +944,9 @@ void mgmt_api_config_put_upstreams(mgmt_api_ctx_t *ctx) {
 
     if (bad == 2) {
         send_error_fmt(ctx->client_fd, "400 Bad Request",
-                       "Invalid backend '%s': the configuration file cannot hold it as entered "
-                       "(unix: backends take no weight)", bad_host);
+                       "Invalid backend '%.300s': the configuration file cannot hold it as "
+                       "entered (written out it would not read back the same; the backend with "
+                       "its options and sni must stay under 512 characters)", bad_host);
         return;
     }
     if (bad || (have_list && count == 0)) {
@@ -870,13 +967,22 @@ void mgmt_api_config_put_upstreams(mgmt_api_ctx_t *ctx) {
         for (int i = 0; i < count; i++)
             atomic_store(&ctx->mgr->upstream_healthy[i], 1);
     }
+    int from_cli = ctx->config->backends_from_cli;
     pq_conn_manager_config_unlock(ctx->mgr);
 
-    save_and_respond(ctx, 0); /* new connections use the new backends */
+    /* New connections use the new backends. A list given with --backend is
+     * never saved (persist_config): the next start uses --backend again. */
+    char err[1024];
+    int rc = persist_config(ctx, err, sizeof(err));
+    respond_save(ctx, rc, 0, err, have_list && from_cli ?
+                 "The backends are set on the command line (--backend), which replaces the "
+                 "configuration file's list at every start: this list is live until the next "
+                 "restart and was not saved (the file keeps its own list). Start the server "
+                 "without --backend to manage the backends here." : NULL);
 }
 
 void mgmt_api_config_put_server(mgmt_api_ctx_t *ctx) {
-    if (!require_auth(ctx)) return;
+    if (!begin_change(ctx)) return;
 
     long workers, max_conns;
     int has_workers = json_extract_int(ctx->body, "workers", &workers) == 0;
@@ -888,62 +994,78 @@ void mgmt_api_config_put_server(mgmt_api_ctx_t *ctx) {
         return;
     }
 
+    pq_server_config_t *c = ctx->config;
     pq_conn_manager_config_wrlock(ctx->mgr);
-    if (has_workers) ctx->config->worker_threads = (int)workers;
-    if (has_max) ctx->config->max_connections = (int)max_conns;
+    int old_workers = c->worker_threads, old_max = c->max_connections;
+    if (has_workers) c->worker_threads = (int)workers;
+    if (has_max) c->max_connections = (int)max_conns;
     pq_conn_manager_config_unlock(ctx->mgr);
 
-    save_and_respond(ctx, 1);
+    /* Takes effect only after a restart: undone if it cannot be saved. */
+    char err[1024];
+    int rc = persist_config(ctx, err, sizeof(err));
+    if (rc != SAVE_OK) {
+        pq_conn_manager_config_wrlock(ctx->mgr);
+        c->worker_threads = old_workers;
+        c->max_connections = old_max;
+        pq_conn_manager_config_unlock(ctx->mgr);
+    }
+    respond_save(ctx, rc, 1, err, NULL);
 }
 
 void mgmt_api_config_put_logging(mgmt_api_ctx_t *ctx) {
-    if (!require_auth(ctx)) return;
+    if (!begin_change(ctx)) return;
 
-    char level[16], file[1024];
-    int access_log, json_log;
-    int restart_needed = 0;
+    static const char *const level_names[] = { "debug", "info", "warn", "error" };
+    char level[16], file[PQ_MAX_PATH];
+    int access_log, json_log, new_level = -1;
+    int has_level  = json_extract_string(ctx->body, "level", level, sizeof(level)) == 0;
+    int has_file   = json_extract_string(ctx->body, "file", file, sizeof(file)) == 0;
+    int has_access = json_extract_bool(ctx->body, "access_log", &access_log) == 0;
+    int has_json   = json_extract_bool(ctx->body, "json", &json_log) == 0;
 
-    if (json_extract_string(ctx->body, "file", file, sizeof(file)) == 0 && !valid_text(file)) {
-        send_error(ctx->client_fd, "400 Bad Request", "Invalid log file path");
+    for (int i = 0; has_level && i < 4; i++)
+        if (strcmp(level, level_names[i]) == 0) new_level = i;
+    if (has_level && new_level < 0) {
+        send_error(ctx->client_fd, "400 Bad Request", "level must be debug, info, warn or error");
+        return;
+    }
+    const char *why = has_file ? unstorable(file) : NULL;
+    if (why) {
+        send_error_fmt(ctx->client_fd, "400 Bad Request",
+                       "Invalid log file path: the configuration file cannot store it (%s)", why);
         return;
     }
 
+    pq_server_config_t *c = ctx->config;
+    char old_file[sizeof(c->log_file)];
     pq_conn_manager_config_wrlock(ctx->mgr);
-    if (json_extract_string(ctx->body, "level", level, sizeof(level)) == 0) {
-        int new_level = -1;
-        if (strcmp(level, "debug") == 0) new_level = 0;
-        else if (strcmp(level, "info") == 0) new_level = 1;
-        else if (strcmp(level, "warn") == 0) new_level = 2;
-        else if (strcmp(level, "error") == 0) new_level = 3;
-
-        if (new_level >= 0) {
-            ctx->config->log_level = new_level;
-            /* Log level can be applied at runtime */
-        }
-    }
-
-    if (json_extract_string(ctx->body, "file", file, sizeof(file)) == 0) {
-        if (strcmp(file, ctx->config->log_file) != 0) {
-            snprintf(ctx->config->log_file, sizeof(ctx->config->log_file), "%s", file);
-            restart_needed = 1;
-        }
-    }
-
-    if (json_extract_bool(ctx->body, "access_log", &access_log) == 0)
-        ctx->config->access_log = access_log;
-    if (json_extract_bool(ctx->body, "json", &json_log) == 0) {
-        if (json_log != ctx->config->json_logging) {
-            ctx->config->json_logging = json_log;
-            restart_needed = 1;
-        }
-    }
+    memcpy(old_file, c->log_file, sizeof(old_file));
+    int old_level = c->log_level, old_access = c->access_log, old_json = c->json_logging;
+    /* the level and the access log apply at runtime, the rest at a restart */
+    int restart_needed = (has_file && strcmp(file, c->log_file) != 0) ||
+                         (has_json && json_log != c->json_logging);
+    if (has_level)  c->log_level = new_level;
+    if (has_file)   snprintf(c->log_file, sizeof(c->log_file), "%s", file);
+    if (has_access) c->access_log = access_log;
+    if (has_json)   c->json_logging = json_log;
     pq_conn_manager_config_unlock(ctx->mgr);
 
-    save_and_respond(ctx, restart_needed);
+    char err[1024];
+    int rc = persist_config(ctx, err, sizeof(err));
+    if (rc != SAVE_OK && restart_needed) {   /* undo the whole request */
+        pq_conn_manager_config_wrlock(ctx->mgr);
+        memcpy(c->log_file, old_file, sizeof(old_file));
+        c->log_level = old_level;
+        c->access_log = old_access;
+        c->json_logging = old_json;
+        pq_conn_manager_config_unlock(ctx->mgr);
+    }
+    respond_save(ctx, rc, restart_needed, err, NULL);
 }
 
 void mgmt_api_config_put_rate_limit(mgmt_api_ctx_t *ctx) {
-    if (!require_auth(ctx)) return;
+    if (!begin_change(ctx)) return;
 
     long per_ip, burst;
     int has_rate = json_extract_int(ctx->body, "per_ip", &per_ip) == 0;
@@ -964,11 +1086,11 @@ void mgmt_api_config_put_rate_limit(mgmt_api_ctx_t *ctx) {
     /* Atomic parameter swap (keeps per-IP state); rate 0 disables. */
     pq_rate_limiter_reinit(rate, b);
 
-    save_and_respond(ctx, 0); /* Runtime reloadable */
+    save_and_respond(ctx); /* Runtime reloadable */
 }
 
 void mgmt_api_config_put_acl(mgmt_api_ctx_t *ctx) {
-    if (!require_auth(ctx)) return;
+    if (!begin_change(ctx)) return;
 
     char mode_str[32];
     pq_conn_manager_config_rdlock(ctx->mgr);
@@ -986,9 +1108,9 @@ void mgmt_api_config_put_acl(mgmt_api_ctx_t *ctx) {
         }
     }
 
-    /* Parse entries into a scratch table; nothing changes unless the whole
-     * list is valid. */
-    static char entries[PQ_MAX_ACL][64];   /* mgmt requests are handled serially */
+    /* Parse entries into a scratch table of this request's own; nothing
+     * changes unless the whole list is valid. */
+    char entries[PQ_MAX_ACL][64];
     int count = 0, too_many = 0, has_entries = 0, bad_entries = 0;
     json_parser_t jp;
     jp_init(&jp, ctx->body, ctx->body_len);
@@ -1061,7 +1183,7 @@ void mgmt_api_config_put_acl(mgmt_api_ctx_t *ctx) {
     ctx->config->acl_count = count;
     pq_conn_manager_config_unlock(ctx->mgr);
 
-    save_and_respond(ctx, 0); /* Runtime reloadable */
+    save_and_respond(ctx); /* Runtime reloadable */
 }
 
 /* ======================================================================== */
@@ -1087,6 +1209,15 @@ static void store_entry(const char *store, const char *name,
         snprintf(key, klen, "%s/%s.key", store, name);
         if (access(key, F_OK) != 0) snprintf(key, klen, "%s/%s-key.pem", store, name);
     }
+}
+
+/* Name of a new store entry: a file-name stem (it names <name>.pem and
+ * <name>-key.pem) that is not another entry's key file ("x-key" would
+ * overwrite the key of entry "x"). */
+static int valid_store_name(const char *name) {
+    size_t n = strlen(name);
+    return n <= 64 && validate_path_name(name) && name[0] != '.' &&
+           !(n >= 4 && strcmp(name + n - 4, "-key") == 0);
 }
 
 static int same_file(const char *a, const char *b) {
@@ -1229,9 +1360,10 @@ void mgmt_api_certs_generate(mgmt_api_ctx_t *ctx) {
         return;
     }
     /* The CN names the files in the store. */
-    if (strlen(cn) > 64 || !validate_path_name(cn) || cn[0] == '.') {
+    if (!valid_store_name(cn)) {
         send_error(ctx->client_fd, "400 Bad Request",
-                   "Invalid common name: 1-64 letters, digits, '-', '_' or '.' (it names the files)");
+                   "Invalid common name: 1-64 letters, digits, '-', '_' or '.', not ending in "
+                   "\"-key\" (it names the files)");
         return;
     }
     if (!valid_text(org) || !valid_text(sans) || days < 1 || days > 3650) {
@@ -1290,9 +1422,10 @@ void mgmt_api_certs_upload(mgmt_api_ctx_t *ctx) {
         send_error(ctx->client_fd, "400 Bad Request", "Certificate name is required");
         return;
     }
-    if (strlen(name) > 64 || !validate_path_name(name) || name[0] == '.') {
+    if (!valid_store_name(name)) {
         send_error(ctx->client_fd, "400 Bad Request",
-                   "Invalid certificate name: 1-64 letters, digits, '-', '_' or '.'");
+                   "Invalid certificate name: 1-64 letters, digits, '-', '_' or '.', not ending "
+                   "in \"-key\"");
         return;
     }
 
@@ -1394,7 +1527,11 @@ void mgmt_api_certs_apply(mgmt_api_ctx_t *ctx) {
                        "Not applied: %s", err);
         return;
     }
+    /* A SIGHUP (which reloads the certificate files) waits until the new
+     * files are in use or the previous ones are back. */
+    pthread_mutex_lock(&ctx->mgr->reload_lock);
     if (cert_apply(cert_src, key_src, cert_dst, key_dst, err, sizeof(err)) != CERT_OK) {
+        pthread_mutex_unlock(&ctx->mgr->reload_lock);
         send_error_fmt(ctx->client_fd, "500 Internal Server Error",
                        "Not applied: %s (the certificate in use was not changed)", err);
         return;
@@ -1404,8 +1541,10 @@ void mgmt_api_certs_apply(mgmt_api_ctx_t *ctx) {
     json_builder_t jb;
     jb_init(&jb, buf, sizeof(buf));
     jb_object_start(&jb);
-    if (pq_conn_manager_reload(ctx->mgr) != 0) {
-        int restored = cert_restore_backup(cert_dst, key_dst, err, sizeof(err)) == CERT_OK;
+    int reloaded = pq_conn_manager_reload(ctx->mgr) == 0;
+    int restored = reloaded || cert_restore_backup(cert_dst, key_dst, err, sizeof(err)) == CERT_OK;
+    pthread_mutex_unlock(&ctx->mgr->reload_lock);
+    if (!reloaded) {
         char msg[6144];
         if (restored)
             snprintf(msg, sizeof(msg), "Not applied: the TLS configuration rejected the new "
@@ -1628,7 +1767,10 @@ static void group_json(json_builder_t *jb, const pq_registry_t *reg,
 
 void mgmt_api_algorithms(mgmt_api_ctx_t *ctx) {
     /* /api/algorithms — public: the registry catalogue plus what TLS really
-     * offers (the TLS key exchange is done by OpenSSL, not the registry). */
+     * offers (the TLS key exchange is done by OpenSSL, not the registry).
+     * Without a session it tells no more than /metrics does: the configured
+     * group list (which may name groups that are not offered) is left out. */
+    int authed = ctx->auth_token && mgmt_auth_validate_session(ctx->auth_token);
     pq_registry_t *reg = ctx->mgr ? ctx->mgr->crypto_registry : NULL;
     if (!reg) {
         send_error(ctx->client_fd, "503 Service Unavailable", "crypto registry not initialized");
@@ -1661,7 +1803,7 @@ void mgmt_api_algorithms(mgmt_api_ctx_t *ctx) {
     jb_key(&jb, "tls");
     jb_object_start(&jb);
     jb_key_str(&jb, "key_exchange", kex);   /* no version string: public endpoint */
-    jb_key_str(&jb, "configured_groups", configured);
+    if (authed) jb_key_str(&jb, "configured_groups", configured);
     jb_key_str(&jb, "offered_groups", offered);
     jb_key_bool(&jb, "require_pq", require_pq);
     jb_key_bool(&jb, "pq_available", atomic_load(&ctx->mgr->pq_available));
@@ -1669,7 +1811,7 @@ void mgmt_api_algorithms(mgmt_api_ctx_t *ctx) {
     jb_array_start(&jb);
     char off_names[64][64], cfg_names[64][64];
     size_t n_off = split_groups(offered, off_names, 64);
-    size_t n_cfg = split_groups(configured, cfg_names, 64);
+    size_t n_cfg = authed ? split_groups(configured, cfg_names, 64) : 0;
     for (size_t i = 0; i < n_off; i++) group_json(&jb, reg, off_names[i], 1);
     for (size_t i = 0; i < n_cfg; i++) {
         int seen = 0;
@@ -1792,18 +1934,10 @@ void mgmt_api_algorithms_negotiations(mgmt_api_ctx_t *ctx) {
 /* Request dispatcher                                                        */
 /* ======================================================================== */
 
-int mgmt_api_dispatch(mgmt_api_ctx_t *ctx) {
+static int route(mgmt_api_ctx_t *ctx) {
     const char *m = ctx->method;
     char p[2048];                       /* route on the path without "?query" */
     snprintf(p, sizeof(p), "%.*s", (int)strcspn(ctx->path, "?"), ctx->path);
-
-    /* Before any handler can change the configuration. */
-    capture_saved_state(ctx);
-    if (strcmp(m, "PUT") == 0) {
-        pq_conn_manager_config_rdlock(ctx->mgr);
-        g_before = *ctx->config;
-        pq_conn_manager_config_unlock(ctx->mgr);
-    }
 
     /* CORS preflight */
     if (strcmp(m, "OPTIONS") == 0) {
@@ -1906,4 +2040,13 @@ int mgmt_api_dispatch(mgmt_api_ctx_t *ctx) {
     }
 
     return 0; /* Not handled */
+}
+
+int mgmt_api_dispatch(mgmt_api_ctx_t *ctx) {
+    /* GETs run concurrently; everything else one at a time (see g_mutate). */
+    if (strcmp(ctx->method, "GET") == 0) return route(ctx);
+    pthread_mutex_lock(&g_mutate);
+    int handled = route(ctx);
+    pthread_mutex_unlock(&g_mutate);
+    return handled;
 }

@@ -593,7 +593,10 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) 
                         sizeof(cfg->ocsp_response_file))) return -1;
             break;
         case 'b':
-            if (!cli_backends++) cfg->upstream_count = 0;
+            if (!cli_backends++) {
+                cfg->upstream_count = 0;
+                cfg->backends_from_cli = 1;
+            }
             if (cfg->upstream_count >= PQ_MAX_UPSTREAMS) {
                 fprintf(err_out(), "too many backends (max %d)\n", PQ_MAX_UPSTREAMS);
                 return -1;
