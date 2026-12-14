@@ -952,6 +952,18 @@ static int no_shared_group(unsigned long err) {
         ;
 }
 
+/* 1 if the client's supported_groups (kept after a failed ClientHello)
+ * name a post-quantum group known here. */
+static int client_offers_pq(SSL *ssl) {
+    int ids[256];
+    int n = (int)SSL_get1_groups(ssl, NULL);
+    if (n <= 0 || n > (int)(sizeof(ids) / sizeof(ids[0])) || SSL_get1_groups(ssl, ids) != n)
+        return 0;
+    for (int i = 0; i < n; i++)
+        if (pq_tls_group_is_pq(SSL_group_to_name(ssl, ids[i]))) return 1;
+    return 0;
+}
+
 static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
                               const struct sockaddr_storage *peer, int slot) {
     pq_connection_t conn;
@@ -1015,9 +1027,16 @@ static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
         else if (err) ERR_error_string_n(err, err_buf, sizeof(err_buf));
         ERR_clear_error();
         atomic_fetch_add(&mgr->total_handshake_failures, 1);
+        /* A client that offers post-quantum groups, just none of ours, is
+         * not counted as one without post-quantum key exchange. */
+        const int pq_client = require_pq && hs == 0 && no_shared_group(err) &&
+                              client_offers_pq(ssl);
+        if (pq_client)
+            snprintf(err_buf, sizeof(err_buf), "none of the post-quantum groups it offers is "
+                     "enabled here (--require-pq)");
         /* Under --require-pq only PQ groups are offered, so a classical-only
          * client fails here rather than in the policy check below. */
-        if (require_pq && hs == 0 && no_shared_group(err)) {
+        if (require_pq && hs == 0 && no_shared_group(err) && !pq_client) {
             atomic_fetch_add(&mgr->rejected_non_pq, 1);
             LOG_WARN(mgr, "Rejected %s:%u: no post-quantum key exchange offered (--require-pq)",
                      conn.client_addr, conn.client_port);

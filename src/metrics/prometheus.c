@@ -85,7 +85,7 @@ int pq_prometheus_format(const pq_conn_manager_t *mgr, char *buf, size_t len) {
         "# TYPE pqtls_classical_negotiations_total counter\n"
         "pqtls_classical_negotiations_total %ld\n"
         "\n"
-        "# HELP pqtls_pq_rejected_total Connections refused because they could not negotiate PQ (--require-pq)\n"
+        "# HELP pqtls_pq_rejected_total Clients refused by --require-pq that offered no post-quantum group\n"
         "# TYPE pqtls_pq_rejected_total counter\n"
         "pqtls_pq_rejected_total %ld\n"
         "\n"

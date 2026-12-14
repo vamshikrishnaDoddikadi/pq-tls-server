@@ -235,6 +235,27 @@ else
     bad "server for the require_pq test did not start"; cat rpq.log
 fi
 stop "$RPQ"
+
+# A client that offers post-quantum groups, only none of the server's, is
+# refused but not counted as one without post-quantum key exchange.
+P=$((PORT + 18)) HP=$((PORT + 19))
+{ conf "$P" "groups = SecP256r1MLKEM768:X25519
+require_pq = true"; health "$HP"; } >rpq2.conf
+start rpq2; RPQ=$SRV
+if [ "$HAVE_PQ" = 1 ] && wait_port "$P" && grep -q "TLS key exchange groups: SecP256r1MLKEM768 " rpq2.log; then
+    sclient "$P" -groups X25519MLKEM768 >/dev/null
+    sleep 0.3
+    rej=$(metric "$HP" pqtls_pq_rejected_total)
+    check "require_pq: PQ client without a PQ group in common refused, not counted as non-PQ ($rej)" \
+        '[ "$rej" = 0 ] && grep -q "none of the post-quantum groups it offers is enabled here" rpq2.log &&
+         ! grep -q "no post-quantum key exchange offered" rpq2.log'
+    sclient "$P" -groups X25519 >/dev/null
+    sleep 0.3
+    check "require_pq: classical client still counted" '[ "$(metric "$HP" pqtls_pq_rejected_total)" = 1 ]'
+else
+    skip "require_pq with no PQ group in common (needs SecP256r1MLKEM768 in the server, PQ in the openssl CLI)"
+fi
+stop "$RPQ"
 fi
 
 # --- key exchange groups ---------------------------------------------------
@@ -305,6 +326,28 @@ if [ "$HAVE_PQ" = 1 ] && openssl_ge_35; then
     stop "$SRV"
 else
     skip "groups = DEFAULT (needs OpenSSL >= 3.5 and a PQ-capable openssl CLI)"
+fi
+
+if [ "$HAVE_PQ" = 1 ] && openssl_ge_35; then
+    gstart gdefpq "groups = DEFAULT
+require_pq = true"
+    check "groups = DEFAULT + require_pq: DEFAULT's PQ group offered, classical refused" \
+        'grep -q "TLS key exchange groups: X25519MLKEM768  (post-quantum required)" gdefpq.log &&
+         [ "$(sgroup $((PORT + 6)) -groups X25519MLKEM768)" = X25519MLKEM768 ] &&
+         [ -z "$(sgroup $((PORT + 6)) -groups X25519)" ]'
+    stop "$SRV"
+    conf $((PORT + 6)) "groups = DEFAULT:-X25519MLKEM768
+require_pq = true" >gdefrm.conf
+    timeout 10 "$BIN" --config gdefrm.conf >gdefrm.log 2>&1
+    check "groups = DEFAULT:-X25519MLKEM768 + require_pq: refused, no PQ group left" \
+        'grep -q "no post-quantum key exchange is available.*contains no post-quantum group" gdefrm.log'
+    gstart gdefrm2 "groups = DEFAULT:-X25519MLKEM768"
+    check "groups = DEFAULT:-X25519MLKEM768: the removal applies, reported as not post-quantum" \
+        'grep -q "POST-QUANTUM KEY EXCHANGE IS NOT AVAILABLE" gdefrm2.log &&
+         [ -z "$(sgroup $((PORT + 6)) -groups X25519MLKEM768)" ] && [ "$(sgroup $((PORT + 6)) -groups X25519)" = X25519 ]'
+    stop "$SRV"
+else
+    skip "DEFAULT and -name entries under require_pq (need OpenSSL >= 3.5 and a PQ-capable openssl CLI)"
 fi
 
 conf $((PORT + 6)) "groups = X25519:P-256

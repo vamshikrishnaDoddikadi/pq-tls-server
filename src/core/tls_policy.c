@@ -100,18 +100,6 @@ static int default_has_pq(void) {
            probe_list("X25519MLKEM768");
 }
 
-int pq_tls_groups_have_pq(const char *groups) {
-    if (!groups) return 0;
-    char tok[128];
-    const char *p = groups;
-    while (next_token(&p, tok, sizeof(tok))) {
-        if (tok[0] == '-') continue;                 /* "-name": removal (3.5+) */
-        if (pq_tls_group_is_pq(tok)) return 1;
-        if (is_default_keyword(tok) && default_has_pq()) return 1;
-    }
-    return 0;
-}
-
 /* OpenSSL accepts several names for the NIST curves. Map them to one
  * canonical spelling so aliases compare equal on every OpenSSL version
  * (3.0 rejects a list containing an alias twice, 3.5+ silently drops it).
@@ -127,6 +115,32 @@ static const char *canonical_group(const char *name) {
         if (strcasecmp(name, aliases[i][0]) == 0) return aliases[i][1];
     }
     return name;
+}
+
+/* 1 if @p list removes @p name with a "-name" entry (OpenSSL >= 3.5). */
+static int list_removes(const char *list, const char *name) {
+    char tok[128];
+    const char *p = list;
+    while (next_token(&p, tok, sizeof(tok)))
+        if (tok[0] == '-' && strcasecmp(canonical_group(tok + 1), canonical_group(name)) == 0)
+            return 1;
+    return 0;
+}
+
+/* The post-quantum group of OpenSSL's DEFAULT list (>= 3.5). */
+#define DEFAULT_PQ_GROUP "X25519MLKEM768"
+
+int pq_tls_groups_have_pq(const char *groups) {
+    if (!groups) return 0;
+    char tok[128];
+    const char *p = groups;
+    while (next_token(&p, tok, sizeof(tok))) {
+        if (tok[0] == '-' || list_removes(groups, tok)) continue;
+        if (pq_tls_group_is_pq(tok)) return 1;
+        if (is_default_keyword(tok) && default_has_pq() &&
+            !list_removes(groups, DEFAULT_PQ_GROUP)) return 1;
+    }
+    return 0;
 }
 
 #define MAX_TRACKED_GROUPS 64
@@ -154,6 +168,7 @@ static int list_is_clean(const char *list) {
     char tok[128];
     const char *p = list;
     while (next_token(&p, tok, sizeof(tok))) {
+        if (tok[0] == '-') return 0;                 /* resolved below */
         if (!is_default_keyword(tok) && !probe_list(tok)) return 0;
         if (group_seen(seen, n, tok) || n >= MAX_TRACKED_GROUPS) return 0;
         group_remember(seen, &n, tok);
@@ -201,17 +216,28 @@ int pq_tls_resolve_groups(const char *requested, int pq_only,
     const int tuples = tuples_supported();
 
     char kept[MAX_TRACKED_GROUPS][128];
-    int nkept = 0, tuple = 0, boundary = 0;
+    int nkept = 0, tuple = 0, boundary = 0, kept_default = 0;
     p = requested;
     while (next_token_ex(&p, tok, sizeof(tok), prefix, sizeof(prefix), &tuple)) {
         if (!tok[0]) continue;
         boundary |= tuple;        /* a tuple boundary survives dropped entries */
 
+        /* "-name" (OpenSSL >= 3.5) removes a group. Applied here to the
+         * names listed; passed on only after DEFAULT, whose members only
+         * OpenSSL knows. It is not a group of its own. */
+        const int removal = tok[0] == '-';
+        if (removal && (pq_only || !kept_default)) continue;
+        if (!removal && list_removes(requested, tok)) continue;
+        /* require_pq: DEFAULT stands for its post-quantum group. */
+        if (pq_only && is_default_keyword(tok) && default_has_pq() &&
+            !list_removes(requested, DEFAULT_PQ_GROUP))
+            snprintf(tok, sizeof(tok), "%s", DEFAULT_PQ_GROUP);
+
         if (pq_only && !pq_tls_group_is_pq(tok)) {
             if (dropped) append_list(dropped->classical, sizeof(dropped->classical), tok);
             continue;
         }
-        if (group_seen(kept, nkept, tok) || nkept >= MAX_TRACKED_GROUPS) {
+        if (!removal && (group_seen(kept, nkept, tok) || nkept >= MAX_TRACKED_GROUPS)) {
             if (dropped) append_list(dropped->duplicate, sizeof(dropped->duplicate), tok);
             continue;
         }
@@ -220,14 +246,16 @@ int pq_tls_resolve_groups(const char *requested, int pq_only,
         int n = snprintf(candidate, out_len, "%s%s%s%s", out,
                          out[0] ? (tuples && boundary ? "/" : ":") : "",
                          tuples ? prefix : "", tok);
-        if (SSL_CTX_set1_groups_list(probe, tok) != 1 || n < 0 || (size_t)n >= out_len ||
-            SSL_CTX_set1_groups_list(probe, candidate) != 1) {
+        if ((!removal && SSL_CTX_set1_groups_list(probe, tok) != 1) || n < 0 ||
+            (size_t)n >= out_len || SSL_CTX_set1_groups_list(probe, candidate) != 1) {
             if (dropped) append_list(dropped->unsupported, sizeof(dropped->unsupported), tok);
             continue;
         }
         memcpy(out, candidate, (size_t)n + 1);
-        group_remember(kept, &nkept, tok);
         boundary = 0;
+        if (removal) continue;
+        kept_default |= is_default_keyword(tok);
+        group_remember(kept, &nkept, tok);
         count++;
     }
 

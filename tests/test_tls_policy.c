@@ -184,6 +184,35 @@ TEST(test_resolve_tuples) {
     PASS("test_resolve_tuples");
 }
 
+TEST(test_resolve_removals_and_default) {
+    char out[256];
+    pq_tls_dropped_t why;
+    /* "-name" removes the group and is not a group of its own. */
+    int n = pq_tls_resolve_groups("X25519:P-256:-X25519", 0, out, sizeof(out), &why);
+    ASSERT(n == 1 && strcmp(out, "P-256") == 0);
+    ASSERT(why.unsupported[0] == '\0');
+    if (supported("X25519MLKEM768")) {
+        const char *rm = "X25519MLKEM768:X25519:-X25519MLKEM768";
+        n = pq_tls_resolve_groups(rm, 1, out, sizeof(out), &why);
+        ASSERT(n == 0 && out[0] == '\0');
+        ASSERT(!pq_tls_groups_have_pq(rm));
+    }
+    /* require_pq: DEFAULT (OpenSSL >= 3.5) stands for its PQ group. */
+    if (supported("DEFAULT")) {
+        const int pq = supported("X25519MLKEM768");
+        n = pq_tls_resolve_groups("DEFAULT", 1, out, sizeof(out), &why);
+        ASSERT(n == pq);
+        if (pq) ASSERT(strcmp(out, "X25519MLKEM768") == 0 && why.classical[0] == '\0');
+        n = pq_tls_resolve_groups("DEFAULT:-X25519MLKEM768", 1, out, sizeof(out), &why);
+        ASSERT(n == 0 && out[0] == '\0');
+        ASSERT(!pq_tls_groups_have_pq("DEFAULT:-X25519MLKEM768"));
+        /* without require_pq OpenSSL applies the removal to DEFAULT */
+        n = pq_tls_resolve_groups("DEFAULT:-X25519MLKEM768", 0, out, sizeof(out), &why);
+        ASSERT(n == 1 && strcmp(out, "DEFAULT:-X25519MLKEM768") == 0);
+    }
+    PASS("test_resolve_removals_and_default");
+}
+
 TEST(test_alpn_select) {
     const unsigned char *sel = NULL;
     unsigned char sel_len = 0;
@@ -207,6 +236,7 @@ int run_tls_policy_tests(void) {
     test_resolve_pq_only();
     test_resolve_empty_and_errors();
     test_resolve_tuples();
+    test_resolve_removals_and_default();
     test_alpn_select();
     return 0;
 }
