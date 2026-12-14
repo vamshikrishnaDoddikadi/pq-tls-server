@@ -187,8 +187,10 @@ P=$PORT HP=$((PORT + 1))
 { conf "$P" "handshake_timeout = 1500"; health "$HP"; } >deadline.conf
 sed -i 's/^max_connections = 64/max_connections = 4/' deadline.conf
 start deadline; DL=$SRV
+SERVER_PQ=1
 if wait_port "$P"; then
     pq_probe "$P"
+    grep -q "POST-QUANTUM KEY EXCHANGE IS NOT AVAILABLE" deadline.log && SERVER_PQ=0
     TR=()
     for i in 1 2 3 4; do python3 trickle.py "$P" 0.5 10 >"tr$i.out" & TR+=($!); done
     sleep 3.5
@@ -209,6 +211,9 @@ stop "$DL"
 echo "== --require-pq refusals"
 P=$((PORT + 2)) HP=$((PORT + 3))
 { conf "$P" "require_pq = true"; health "$HP"; } >rpq.conf
+if [ "$SERVER_PQ" = 0 ]; then
+    skip "--require-pq refusals (this server build offers no post-quantum group)"
+else
 start rpq; RPQ=$SRV
 if wait_port "$P"; then
     sclient "$P" -groups X25519 >/dev/null
@@ -230,6 +235,7 @@ else
     bad "server for the require_pq test did not start"; cat rpq.log
 fi
 stop "$RPQ"
+fi
 
 # --- key exchange groups ---------------------------------------------------
 echo "== key exchange groups"
@@ -244,13 +250,13 @@ if wait_port "$P"; then
         'grep -q "TLS key exchange groups: $want\$" groups.log'
     got=$(sgroup "$P" -groups X25519)
     check "classical-only client still served ($got)" '[ "$got" = X25519 ]'
-    if [ "$HAVE_PQ" = 1 ]; then
+    if [ "$HAVE_PQ" = 1 ] && openssl_ge_35; then
         got=$(sgroup "$P" -groups X25519:X25519MLKEM768)
         check "PQ-capable client sending an X25519 key share ends on PQ ($got)" '[ "$got" = X25519MLKEM768 ]'
         got=$(sgroup "$P" -groups P-256:SecP256r1MLKEM768)
         check "PQ-capable client sending a P-256 key share ends on PQ ($got)" '[ "$got" = SecP256r1MLKEM768 ]'
     else
-        skip "key-share preference checks (no PQ-capable openssl CLI)"
+        skip "key-share preference checks (need OpenSSL >= 3.5 tuples and a PQ-capable openssl CLI)"
     fi
 else
     bad "server with the default groups did not start"; cat groups.log
@@ -276,7 +282,7 @@ stop "$SRV"
 gstart gdup "groups = X25519:P-256:prime256v1"
 check "alias listed twice: reported as such, not as unsupported" \
     'grep -q "Skipping TLS groups prime256v1: the same group is already listed" gdup.log &&
-     ! grep -q "not supported\|oqs-provider not available" gdup.log'
+     ! grep -q "not supported" gdup.log && { ! openssl_ge_35 || ! grep -q "oqs-provider not available" gdup.log; }'
 stop "$SRV"
 
 gstart gopt "groups = ?X25519MLKEM768:?bogus:X25519"
@@ -284,7 +290,7 @@ check "unknown ?optional group reported and not listed as offered" \
     'grep -q "Skipping TLS groups bogus: not supported" gopt.log && grep "TLS key exchange groups:" gopt.log | grep -qv bogus'
 stop "$SRV"
 
-if [ "$HAVE_PQ" = 1 ]; then
+if [ "$HAVE_PQ" = 1 ] && openssl_ge_35; then
     conf $((PORT + 6)) "groups = DEFAULT" >gdef.conf
     health $((PORT + 7)) >>gdef.conf
     start gdef
@@ -298,7 +304,7 @@ if [ "$HAVE_PQ" = 1 ]; then
     fi
     stop "$SRV"
 else
-    skip "groups = DEFAULT (no PQ-capable openssl CLI)"
+    skip "groups = DEFAULT (needs OpenSSL >= 3.5 and a PQ-capable openssl CLI)"
 fi
 
 conf $((PORT + 6)) "groups = X25519:P-256
@@ -374,27 +380,30 @@ if wait_port "$P"; then
         -sess_in sess.pem -ign_eof 2>&1)
     check "TLS session resumed across a reload" 'grep -q "^Reused, TLSv1.3" <<<"$out" && grep -q "200 OK" <<<"$out"'
 
+    # The [tls] change: require_pq, or (without PQ support) a P-256-only list.
+    if [ "$SERVER_PQ" = 1 ]; then tighten="require_pq = true" applied="post-quantum required)" required=1
+    else tighten="groups = P-256" applied="groups: P-256)" required=0; fi
     check "before: classical client served" '[ "$(sgroup "$P" -groups X25519)" = X25519 ]'
-    sed -i 's/^\[tls\]/[tls]\nrequire_pq = true/' reload.conf
+    sed -i "s/^\[tls\]/[tls]\n$tighten/" reload.conf
     hup 2
-    check "require_pq added to the file + SIGHUP: classical client refused" \
-        '[ -z "$(sgroup "$P" -groups X25519)" ] && [ "$(metric "$HP" pqtls_pq_required)" = 1 ]'
-    check "the reload says what it applied" 'grep -q "TLS configuration reloaded (groups: .*post-quantum required)" reload.log'
+    check "'$tighten' added to the file + SIGHUP: X25519 client refused" \
+        '[ -z "$(sgroup "$P" -groups X25519)" ] && [ "$(metric "$HP" pqtls_pq_required)" = $required ]'
+    check "the reload says what it applied" 'grep -q "TLS configuration reloaded (.*$applied" reload.log'
 
     sed -i 's/^\[tls\]/[tls]\nmin_version = 1.1/' reload.conf
     hup 3
     check "invalid value: reported with file:line, running configuration kept" \
         'grep -q "Reload: cannot use" reload.log && grep -q "reload.conf:[0-9]*: invalid value .1.1. for \[tls\] min_version" reload.log &&
-         [ -z "$(sgroup "$P" -groups X25519)" ] && [ "$(metric "$HP" pqtls_pq_required)" = 1 ]'
-    if [ "$HAVE_PQ" = 1 ]; then
+         [ -z "$(sgroup "$P" -groups X25519)" ] && [ "$(metric "$HP" pqtls_pq_required)" = $required ]'
+    if [ "$HAVE_PQ" = 1 ] && [ "$SERVER_PQ" = 1 ]; then
         check "PQ client still served" '[ "$(sgroup "$P" -groups X25519MLKEM768)" = X25519MLKEM768 ]'
     else
-        skip "PQ client still served (no PQ-capable openssl CLI)"
+        skip "PQ client still served (needs PQ in the openssl CLI and the server)"
     fi
 
-    sed -i -e '/^min_version = 1.1/d' -e '/^require_pq = true/d' -e "s/^port = $P/port = $((P + 50))/" reload.conf
+    sed -i -e '/^min_version = 1.1/d' -e "/^$tighten\$/d" -e "s/^port = $P/port = $((P + 50))/" reload.conf
     hup 4
-    check "require_pq removed again: classical client served" '[ "$(sgroup "$P" -groups X25519)" = X25519 ]'
+    check "'$tighten' removed again: classical client served" '[ "$(sgroup "$P" -groups X25519)" = X25519 ]'
     check "a changed [listen] port is reported as needing a restart" \
         'grep -q "settings in \[listen\] .* changed; they take effect after a restart" reload.log'
 else
