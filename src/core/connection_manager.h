@@ -109,7 +109,10 @@ typedef struct {
     atomic_long       rejected_non_pq;         /* refused by --require-pq */
 
     /* Rejections */
+    atomic_long       acl_denied;              /* refused by the [acl] */
     atomic_long       rate_limited_connections;
+    atomic_long       acl_unlogged;            /* refusals not yet in the log */
+    atomic_long       rate_limited_unlogged;
     atomic_long       rejected_overload;       /* max_connections reached */
     atomic_long       bad_requests;            /* 400/408/431 sent by the proxy */
     atomic_long       backend_tls_failures;    /* failed TLS handshakes to backends */
@@ -190,6 +193,10 @@ int pq_conn_manager_metrics_json(pq_conn_manager_t *mgr, char *buf, size_t len);
 
 /** Copy the TLS groups currently offered to clients into buf. */
 void pq_conn_manager_tls_groups(pq_conn_manager_t *mgr, char *buf, size_t len);
+
+/** Connection limit in force: max_connections as changed at runtime,
+ *  capped at the number of slots allocated at startup. */
+int pq_conn_manager_max_connections(const pq_conn_manager_t *mgr);
 
 /** 1 while a valid (unexpired) OCSP response is being stapled. */
 int pq_conn_manager_ocsp_stapling(const pq_conn_manager_t *mgr);

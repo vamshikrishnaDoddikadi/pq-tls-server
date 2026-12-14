@@ -1,6 +1,6 @@
 /**
  * @file rate_limiter.h
- * @brief Per-IP connection rate limiting using token bucket algorithm
+ * @brief Per-client connection rate limiting using token bucket algorithm
  * @author Vamshi Krishna Doddikadi
  */
 
@@ -20,12 +20,14 @@
 void pq_rate_limiter_init(int max_per_sec, int burst);
 
 /**
- * Check if a connection from this IP should be allowed.
- * At most 65536 IPs are tracked; when the table is full and nothing can
- * be evicted losslessly, new IPs are denied (fail closed) and counted in
- * pq_rate_limiter_capacity_denials(). Already tracked IPs are unaffected.
- * @param ip  Client IP address string (e.g., "192.168.1.1")
- * @return 1 if allowed, 0 if rate-limited
+ * Check if a connection from this client should be allowed.
+ * IPv4 clients are limited per address (IPv4-mapped IPv6 counts as IPv4),
+ * IPv6 clients per /64. At most 65536 clients are tracked; when the table
+ * is full the least recently seen one is forgotten to make room (counted
+ * in pq_rate_limiter_evictions()).
+ * @param ip  Client IP address string (e.g., "192.168.1.1", "2001:db8::1")
+ * @return 1 if allowed, 0 if rate-limited or @p ip is not an IP address
+ *         (always 1 while the limiter is disabled)
  */
 int pq_rate_limiter_allow(const char *ip);
 
@@ -48,14 +50,14 @@ void pq_rate_limiter_destroy(void);
 void pq_rate_limiter_reinit(int max_per_sec, int burst);
 
 /**
- * Number of IPs currently tracked.
+ * Number of clients (IPv4 addresses, IPv6 /64 prefixes) currently tracked.
  */
 int pq_rate_limiter_tracked_ips(void);
 
 /**
- * Number of connections from untracked IPs denied because the tracking
- * table was full (or memory allocation failed). Cumulative.
+ * Number of tracked clients forgotten early because the table was full.
+ * Cumulative.
  */
-uint64_t pq_rate_limiter_capacity_denials(void);
+uint64_t pq_rate_limiter_evictions(void);
 
 #endif /* PQ_RATE_LIMITER_H */
