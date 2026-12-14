@@ -3,7 +3,6 @@
 [![CI](https://github.com/vamshikrishnaDoddikadi/pq-tls-server/actions/workflows/ci.yml/badge.svg)](https://github.com/vamshikrishnaDoddikadi/pq-tls-server/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CLA Assistant](https://github.com/vamshikrishnaDoddikadi/pq-tls-server/actions/workflows/cla.yml/badge.svg)](.github/workflows/cla.yml)
-[![Docker](https://img.shields.io/docker/pulls/vamshikrishna/pq-tls-server?label=Docker%20Pulls)]()
 [![TLS 1.3](https://img.shields.io/badge/TLS-1.3-green.svg)]()
 [![Post-Quantum](https://img.shields.io/badge/Post--Quantum-ML--KEM--768-purple.svg)]()
 [![C](https://img.shields.io/badge/language-C-blue.svg)]()
@@ -14,7 +13,7 @@
 
 **Post-Quantum TLS Termination Reverse Proxy**
 
-A production-ready server that terminates TLS 1.3 connections using hybrid post-quantum key exchange (X25519 + ML-KEM-768, FIPS 203) and proxies traffic to your existing backend services. Drop it in front of any HTTP server to protect traffic against "harvest now, decrypt later" attacks — no application changes required.
+A server that terminates TLS 1.3 connections using hybrid post-quantum key exchange (X25519 or P-256 combined with ML-KEM-768, FIPS 203) and proxies the traffic to your existing backend services. Put it in front of an HTTP server to protect traffic against "harvest now, decrypt later" attacks without changing the application.
 
 ## How it works
 
@@ -27,37 +26,37 @@ Clients                    PQ-TLS Server                    Your Backend
   │                              │                               │
 ```
 
-Clients connect with TLS 1.3 using hybrid post-quantum key exchange (X25519MLKEM768 or SecP256r1MLKEM768). The server decrypts the traffic and forwards it to your backend over plain HTTP or TCP. By default, clients that don't support post-quantum algorithms fall back to classical X25519/P-256; with `--require-pq` they are refused instead.
+Clients connect with TLS 1.3 using hybrid post-quantum key exchange (X25519MLKEM768 or SecP256r1MLKEM768). OpenSSL performs the key exchange: natively on OpenSSL 3.5 and later, through oqs-provider on OpenSSL 3.0–3.4. The server decrypts the traffic and forwards it to your backend over plain HTTP or TCP (or re-encrypted, for `tls://` backends). By default, clients that don't support post-quantum groups fall back to classical X25519/P-256; with `--require-pq` they are refused instead.
 
-Every request forwarded to the backend carries authoritative `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto` and `X-PQ-KEM` / `X-PQ-Group` / `X-PQ-Cipher` headers; any client-supplied copies are removed, so your application can trust them.
+In `http` mode (the default) every request forwarded to the backend carries `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto` and `X-PQ-KEM` / `X-PQ-Group` / `X-PQ-Cipher` headers set by the proxy; any client-supplied copies are removed, so the backend can trust them as long as it is reachable only through the proxy.
 
 ## Features
 
-- **Post-Quantum Key Exchange** — ML-KEM-768 (FIPS 203) hybrids with X25519 / P-256, using OpenSSL 3.5's native implementation or oqs-provider on OpenSSL 3.0–3.4
-- **Enforceable PQ Policy** — `--require-pq` offers only PQ groups, forces TLS 1.3 and re-checks every connection; unsupported groups are detected at startup and reported, never silently dropped
-- **Safe Header Forwarding** — Streaming HTTP/1.1 rewriter strips spoofed forwarding headers on every keep-alive request and rejects request-smuggling patterns (CL+TE, obs-fold, bad chunking)
-- **Resilient Connection Handling** — Per-connection threads bounded by `max_connections`, handshake / request-head / idle timeouts, graceful drain on `SIGTERM`, IPv6
-- **Crypto-Agility** — Pluggable provider registry with dynamic algorithm loading, policy engine, and negotiation audit log
-- **Visual Management UI** — Configure everything from a browser — no config files, no CLI flags
-- **HUD Dashboard** — Cyberpunk command-center UI with 3-column grid, real-time charts, SSE streaming, and glow effects
-- **Certificate Management** — Upload, generate self-signed, and hot-reload certs from the UI
-- **Runtime Config Changes** — Rate limiting and ACL changes apply instantly, no restart needed
+- **Post-Quantum Key Exchange** — ML-KEM-768 (FIPS 203) hybrids with X25519 / P-256, using OpenSSL 3.5's native implementation or oqs-provider on OpenSSL 3.0–3.4. The default list puts the hybrids in their own preference tuple, so a PQ-capable client that first sends a classical key share is asked to retry with the PQ group (OpenSSL 3.5+)
+- **Enforceable PQ Policy** — `--require-pq` offers only PQ groups, forces TLS 1.3 and re-checks every connection; refused clients are counted in `pqtls_pq_rejected_total`. Unsupported groups are detected at startup and reported with the reason
+- **Safe Header Forwarding** — Streaming HTTP/1.1 rewriter strips spoofed forwarding headers on every keep-alive request and answers ambiguous or non-HTTP input with `400` (CL+TE, obs-fold, bad chunking, `_` spellings of framing headers, transfer codings with parameters, h2c prior knowledge)
+- **Resilient Connection Handling** — Per-connection threads bounded by `max_connections`; a deadline for the whole TLS handshake (`handshake_timeout`), per-request head and idle timeouts; `502`/`504` when the backend closes or never answers; graceful drain on `SIGTERM`; IPv6
+- **Crypto-Agility** — configurable TLS groups (any group the loaded OpenSSL providers offer), an algorithm registry that backs `/api/algorithms` and the benchmarks, and a negotiation audit log of the most recent 1024 TLS handshakes (`GET /api/algorithms/negotiations`, authenticated). See [Crypto-agility](#crypto-agility) for what this does and does not cover
+- **Management UI** — Browser dashboard for listen address, workers, logging, rate limiting, ACLs, TLS groups and certificate paths, backends and certificates. Some settings (`require_pq`, trusted proxies, OCSP, backend TLS, timeouts, management bind/allow) are set only in the config file or on the command line
+- **HUD Dashboard** — 3-column dashboard with live charts (Chart.js 4.4.1, embedded) fed by a server-sent event stream
+- **Certificate Management** — Upload PEM certificates (validated before they are stored), generate self-signed ones (ECDSA P-256, RSA-2048 or ML-DSA-65), and apply them with validation, `.bak` backups and automatic rollback
+- **Runtime Config Changes** — Rate limiting, ACL, TLS and backend changes made in the dashboard apply without a restart
 - **Prometheus Metrics** — `/metrics` endpoint for Grafana/Prometheus integration
-- **Built-in Benchmarking** — Benchmark ML-KEM, ML-DSA, Ed25519, and crypto-agility registry operations with `benchmark` subcommand and `bench_runner`
-- **Hot Certificate Reload** — `SIGHUP` or UI button reloads TLS certs without dropping connections
-- **Per-IP Rate Limiting** — Token bucket algorithm protects against connection floods
-- **IP Access Control** — CIDR-based allowlist/blocklist ACLs
-- **TLS Session Resumption** — Server-side session cache for faster reconnects
-- **OCSP Stapling** — Staples a pre-fetched OCSP response after checking it is signed for this certificate; stale responses are withdrawn automatically
+- **Built-in Benchmarking** — `benchmark` times what TLS uses (key exchange per TLS group, certificate signatures, full TLS 1.3 handshakes), each row labelled with the implementation measured; `agility` and `bench_runner` (built by CMake as `build/bin/bench_runner`) benchmark the registry providers
+- **Hot Reload** — `SIGHUP` (or `systemctl reload`) re-reads the `[tls]` section of the config file and the certificate, key, CA and OCSP files without dropping connections; the dashboard has a reload button
+- **Per-IP Rate Limiting** — Token bucket per IPv4 address or IPv6 /64; refused connections are closed before the TLS handshake and take no connection slot
+- **IP Access Control** — CIDR allowlist/blocklist for the TLS port; `[mgmt] allow` for the management port
+- **TLS Session Resumption** — Server-side session cache and TLS 1.3 session tickets that survive reloads
+- **OCSP Stapling** — Staples a pre-fetched OCSP response after checking it is for this certificate and signed by its issuer; stale responses are withdrawn automatically
 - **Load-Balancer Aware** — Trusted upstream proxies keep their `X-Forwarded-For` chain and the real client IP is resolved safely
 - **Unix Socket Backends** — Proxy to local Unix domain sockets
 - **TLS to Backends** — `tls://` upstreams with certificate verification, SNI override, mutual TLS and post-quantum key exchange
-- **Weighted Load Balancing** — Weighted round-robin with active health checks
-- **Structured JSON Logging** — Machine-parseable logs for log aggregation pipelines
+- **Weighted Load Balancing** — Weighted round-robin with active health checks every 10 s
+- **Structured JSON Logging** — One JSON object per line, ISO 8601 timestamps with UTC offset
 - **Real-time Log Viewer** — Stream logs in the browser with level filters and search
-- **PQ Negotiation Stats** — Track ML-KEM vs classical X25519 handshake ratios
-- **Single Binary** — Everything embedded, zero runtime dependencies beyond OpenSSL + liboqs
-- **Tested End to End** — Unit suites under ASan/UBSan plus real PQ handshakes in CI on OpenSSL 3.0 + oqs-provider and OpenSSL 3.5 native
+- **PQ Negotiation Stats** — PQ and classical handshake counters, the negotiated group in every handshake log line and in the negotiation audit log
+- **One Binary** — The dashboard is embedded in the server binary; at run time it needs OpenSSL (3.0+), the shared liboqs library and, on OpenSSL 3.0–3.4, oqs-provider
+- **Tested End to End** — Unit suites (also under ASan/UBSan) and end-to-end suites with real PQ handshakes; CI runs the unit tests, `tests/e2e/e2e.sh` and `tests/e2e/packaging.sh` on OpenSSL 3.0 + oqs-provider and OpenSSL 3.5 native (see [Tests](#tests))
 
 ## Quick Start
 
@@ -70,22 +69,31 @@ cmake -S . -B build -GNinja -DCMAKE_BUILD_TYPE=Release && ninja -C build
 scripts/gen-certs.sh
 python3 -m http.server 8080 &
 
-# 3. Run PQ-TLS Server (dashboard on :9090)
+# 3. Run PQ-TLS Server (dashboard on 127.0.0.1:9090)
 ./build/bin/pq-tls-server -c certs/server.crt -k certs/server.key \
     -b 127.0.0.1:8080 -H 9090
 
 # 4. Verify the key exchange — the server logs "group=X25519MLKEM768 pq=yes"
-export OPENSSL_MODULES=$PWD/vendor/oqs-provider/build/lib   # OpenSSL < 3.5 only
 openssl s_client -connect localhost:8443 -groups X25519MLKEM768 </dev/null
+# OpenSSL < 3.5: export OPENSSL_MODULES=$PWD/vendor/oqs-provider/build/lib and add
+#   -provider default -provider oqsprovider to the openssl command
 ```
 
+The TLS port listens on all interfaces (`[listen] address`, default `0.0.0.0`).
+The dashboard/metrics port binds 127.0.0.1 by default; to reach it from another
+host add `--mgmt-bind 0.0.0.0` (or `[mgmt] bind`) together with `[mgmt] allow`
+or a firewall. The first visit asks for the one-time setup token from the
+server log (see [Management Dashboard](#management-dashboard)).
+
 Or run everything (deps, build, tests, demo certificates, backend, server) with
-`scripts/build-and-run.sh`.
+`scripts/build-and-run.sh` (it uses ports 8080, 8443 and 9090 on 127.0.0.1).
 
 > **Which OpenSSL?** OpenSSL 3.5+ implements the hybrid ML-KEM groups natively and
-> needs nothing else. On OpenSSL 3.0–3.4 the server loads `oqsprovider.so`
-> (auto-detected in `vendor/`, or via `OPENSSL_MODULES`). At startup it logs the
-> groups it actually offers and warns loudly if none of them is post-quantum.
+> needs nothing else. On OpenSSL 3.0–3.4 the server loads `oqsprovider.so` when a
+> configured group is not native: from `OPENSSL_MODULES`, from `vendor/` next to
+> the build directory, or from the usual `ossl-modules` directories. At startup it
+> logs the groups it actually offers and warns loudly if none of them is
+> post-quantum.
 
 ## Building
 
@@ -93,60 +101,118 @@ Or run everything (deps, build, tests, demo certificates, backend, server) with
 
 - Linux (Debian 12+/Ubuntu 22.04+, RHEL 9+)
 - OpenSSL 3.0+ with development headers (3.5+ recommended: native ML-KEM)
-- CMake 3.16+, Ninja or Make, GCC or Clang, git, curl
+- CMake 3.16+, Ninja (`scripts/build-deps.sh` builds liboqs with it), GCC or
+  Clang, git, bash, `od` and `awk` (the build checks the embedded dashboard)
 - liboqs 0.15.0 and — for OpenSSL < 3.5 — oqs-provider 0.11.0. Both are built
   by `scripts/build-deps.sh` from the versions and commit hashes pinned in
   `scripts/deps.env`.
+- For the end-to-end tests: the `openssl` CLI, curl and python3
 
 ### Build from source
 
 ```bash
-scripts/build-deps.sh
+scripts/build-deps.sh            # --no-provider on OpenSSL >= 3.5
 cmake -S . -B build -GNinja -DCMAKE_BUILD_TYPE=Release
 ninja -C build
 ```
 
-The binary is at `build/bin/pq-tls-server`. `-DCMAKE_BUILD_TYPE=Debug` enables
-AddressSanitizer and UndefinedBehaviorSanitizer.
+The binaries are in `build/bin/`: `pq-tls-server`, `bench_runner` and the test
+runners. `-DCMAKE_BUILD_TYPE=Debug` enables AddressSanitizer and
+UndefinedBehaviorSanitizer.
+
+The dashboard (Chart.js 4.4.1 included, system fonts, no CDN) is embedded in
+every build from the committed `src/mgmt/static_assets.c`. After editing files
+under `src/mgmt/static`, run `bash tools/embed_assets.sh` and commit the
+regenerated `src/mgmt/static_assets.c`; the build stops with
+"static_assets.c is out of date" until you do.
 
 ### Tests
 
 ```bash
-./build/bin/pq-tls-tests                     # unit tests
-tests/e2e/e2e.sh build/bin/pq-tls-server     # end-to-end: real PQ handshakes,
-                                             # header rewriting, timeouts, reload
+ctest --test-dir build                              # unit + registry tests (CMake < 3.20: cd build && ctest)
+tests/e2e/e2e.sh build/bin/pq-tls-server            # real PQ handshakes, header rewriting, timeouts, reload, OCSP
+tests/e2e/tls.sh build/bin/pq-tls-server            # handshake deadline, require_pq, SIGHUP, OCSP, daemon mode, CLI
+tests/e2e/proxy.sh build/bin/pq-tls-server          # header trust, smuggling, timeouts, half-close, drain, 502/504, backend health
+tests/e2e/security.sh build/bin/pq-tls-server       # ACL, rate limiter, refusal logs, metrics, live max_connections
+tests/e2e/mgmt-server.sh build/bin/pq-tls-server    # management server: availability, auth, CSRF, streams, logging
+tests/e2e/mgmt-api.sh build/bin/pq-tls-server       # certificates, config saves, API validation
+tests/e2e/frontend.sh build/bin/pq-tls-server       # dashboard: embedded assets, setup, every page, 2FA login
+tests/e2e/crypto-bench.sh build/bin/pq-tls-server   # /api/algorithms, negotiation log, benchmarks, plugin loader
+tests/e2e/packaging.sh build/bin/pq-tls-server      # scripts, install, systemd, Docker, compose, Helm
 ```
+
+Each suite starts its own servers on 127.0.0.1, on the port range given in
+its header (`E2E_PORT`, `E2E_BACKEND_PORT` move it). The PQ checks need an `openssl` CLI
+that can negotiate X25519MLKEM768 (OpenSSL 3.5+, or oqs-provider through
+`OPENSSL_MODULES`); without one they are skipped. The browser checks of
+`frontend.sh` need headless Chrome or Chromium (`CHROME=...`). `packaging.sh`
+needs docker and helm for its container sections (`PKG_SECTIONS` selects).
+
+CI runs `ctest`, `e2e.sh` and `packaging.sh` (with `E2E_REQUIRE_PQ=1`, so a
+missing PQ handshake fails the job) on OpenSSL 3.0 + oqs-provider (Debug and
+Release) and OpenSSL 3.5 (Debian 13), plus the Docker image, compose and Helm
+sections of `packaging.sh`. The other suites are not run by CI yet.
 
 ### Install system-wide
 
 ```bash
-sudo ./scripts/install.sh
+sudo scripts/install.sh [--prefix DIR]
 ```
 
-This installs the binary to `/usr/local/bin/`, the default config to `/etc/pq-tls-server/`, and a systemd service file.
+This builds the pinned dependencies and the server as your user (in `vendor/`
+and `build-install/`), then installs `<prefix>/bin/pq-tls-server`,
+`<prefix>/lib/liboqs.so*` and, on OpenSSL < 3.5,
+`<prefix>/lib/ossl-modules/oqsprovider.so` (the unit sets `OPENSSL_MODULES`).
+It also installs `/etc/pq-tls-server/pq-tls-server.conf` (an existing one is
+kept) and the systemd unit, and creates the user `pq-tls`. Then run
+`sudo scripts/gen-certs.sh --group pq-tls /etc/pq-tls-server/certs` (or install
+your own `server.crt`/`server.key`, key group `pq-tls`, mode 0640), set
+`backend` in the config, and run `sudo systemctl enable --now pq-tls-server`.
 
 ### Docker
 
-The image is based on Debian 13 (OpenSSL 3.5, native ML-KEM) and runs the unit
-and end-to-end suites during the build.
+The image is based on Debian 13 (OpenSSL 3.5, native ML-KEM, no oqs-provider)
+and runs the unit tests and `tests/e2e/e2e.sh` during the build. It is not
+published to a registry yet; build it yourself.
 
 ```bash
+scripts/gen-certs.sh
 docker build -t pq-tls-server .
-docker run -p 8443:8443 -p 9090:9090 \
+docker run --user "$(id -u):$(id -g)" --add-host=host.docker.internal:host-gateway \
+    -p 8443:8443 -p 127.0.0.1:9090:9090 \
     -v ./certs:/etc/pq-tls-server/certs:ro \
-    pq-tls-server --config /etc/pq-tls-server/pq-tls-server.conf \
-                  --backend host.docker.internal:8080 --health-port 9090
+    pq-tls-server --backend host.docker.internal:8080
 ```
 
-Or with docker compose:
+- The image runs as UID 10001 and cannot read the 0600 key that
+  `gen-certs.sh` writes; `--user` lets it.
+- The image config (`deploy/docker/pq-tls-server.conf`) has no backend, so
+  `--backend` is required. It enables the dashboard/health port 9090 and binds
+  it to 0.0.0.0 inside the container. Publish 9090 to 127.0.0.1 unless you mean
+  to expose the dashboard.
+- On Linux, `host.docker.internal` needs `--add-host`.
+- The `HEALTHCHECK` is `GET /health` on port 9090.
+
+Or with docker compose (an nginx example backend that is reachable only
+through the proxy; the dashboard is published on 127.0.0.1:9090; variables in
+`.env.example`):
 
 ```bash
-docker compose up
+scripts/gen-certs.sh && PQ_UID=$(id -u) PQ_GID=$(id -g) docker compose up -d --build
 ```
+
+In Docker and Kubernetes the configuration file is read-only, so an admin
+account created in the setup wizard and settings saved in the dashboard last
+only until the container restarts.
 
 ## Configuration
 
-PQ-TLS Server supports configuration via INI file and/or CLI arguments. CLI arguments override config file values.
+PQ-TLS Server is configured with an INI file and/or CLI arguments. CLI
+arguments override config file values. The first `-b`/`--backend` and the
+first `-T`/`--trusted-proxy` replace the file's backend and trusted-proxy
+lists; repeating the option adds more. A boolean switched on in the file
+(`json`, `require_pq`, `daemonize`) cannot be switched off from the command
+line.
 
 ### Config file
 
@@ -154,33 +220,45 @@ PQ-TLS Server supports configuration via INI file and/or CLI arguments. CLI argu
 pq-tls-server --config /etc/pq-tls-server/pq-tls-server.conf
 ```
 
-See `etc/pq-tls-server.conf` for a fully commented example.
+See `etc/pq-tls-server.conf` for a fully commented example. Without `--config`
+the server loads `/etc/pq-tls-server/pq-tls-server.conf`, or else
+`/etc/pq-tls-server.conf`, if it exists. Parsing is strict: an invalid value,
+an unknown section (section names are lower-case) or an unknown key stops the
+server with a `file:line` message. A `#` after whitespace starts a comment.
 
 ### CLI Options
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `-c, --cert FILE` | TLS certificate (PEM) | *required* |
-| `-k, --key FILE` | TLS private key (PEM) | *required* |
-| `-b, --backend ADDR` | Upstream backend (repeatable) | *required* |
-| `-p, --port PORT` | Listen port | 8443 |
-| `-f, --config FILE` | INI config file | `/etc/pq-tls-server/pq-tls-server.conf` if present |
-| `-g, --groups LIST` | TLS key exchange groups, in preference order | X25519MLKEM768:SecP256r1MLKEM768:X25519:P-256 |
-| `-Q, --require-pq` | Refuse clients that cannot negotiate PQ key exchange | off |
+| `-f, --config FILE` | INI config file (`-fFILE` and `--config=FILE` work too) | `/etc/pq-tls-server/pq-tls-server.conf` or `/etc/pq-tls-server.conf` if present |
+| `-c, --cert FILE` | TLS certificate (PEM; chain after the leaf) | *required* |
+| `-k, --key FILE` | TLS private key (PEM, unencrypted) | *required* |
+| `-a, --ca FILE` | CA certificate(s) for client certificates; enable client auth with `[tls] client_auth = true` | none |
+| `-b, --backend ADDR` | Upstream backend (repeatable; the first replaces the file's list) | *required* |
+| `-p, --port PORT` | TLS listen port (the address is `[listen] address`) | 8443 |
+| `-g, --groups LIST` | TLS key exchange groups, in preference order; `/` starts a new preference tuple (OpenSSL >= 3.5) | `X25519MLKEM768:SecP256r1MLKEM768/X25519:P-256` |
+| `-Q, --require-pq` | Refuse clients that cannot negotiate PQ key exchange (TLS 1.3 only) | off |
 | `-m, --mode MODE` | `http` (rewrite forwarding headers) or `tcp` (opaque relay) | http |
-| `-T, --trusted-proxy LIST` | IPs/CIDRs of upstream proxies whose `X-Forwarded-*` headers are kept | none |
+| `-T, --trusted-proxy LIST` | Comma-separated IPs/CIDRs of upstream proxies whose `X-Forwarded-*` headers are kept (repeatable; the first replaces the file's list) | none |
 | `-O, --ocsp-response FILE` | DER OCSP response to staple | none |
 | `--backend-ca FILE` | CA bundle for `tls://` backends | system store |
 | `--backend-cert FILE`, `--backend-key FILE` | Client certificate for `tls://` backends | none |
 | `--backend-no-verify` | Don't verify `tls://` backend certificates (insecure) | off |
-| `-w, --workers N` | Acceptor threads (0 = auto); connections get their own threads | 0 |
+| `-w, --workers N` | Acceptor threads (0 = one per CPU core, at most 4); each connection gets its own thread | 0 |
 | `-l, --log FILE` | Log file | stderr |
 | `-j, --json-log` | Structured JSON logging | off |
-| `-v, --verbose` | Debug logging | off |
-| `-d, --daemon` | Run as daemon | off |
-| `-H, --health-port N` | Dashboard/metrics port | disabled |
-| `-R, --rate-limit N` | Max connections/sec per IP | disabled |
-| `-S, --session-cache N` | TLS session cache size | 20000 |
+| `-v, --verbose` | Debug logging; prints the effective configuration at startup | off |
+| `-d, --daemon` | Run as daemon. Exits 0 once the server listens, 1 if startup fails (errors are printed); relative paths are resolved against the start directory | off |
+| `-P, --pid-file FILE` | Write the process id to FILE (written whenever set; locked while the server runs) | `/run/pq-tls-server.pid` with `-d`, else none |
+| `-H, --health-port N` | Dashboard/metrics/health port (plain HTTP; 0 = off) | off |
+| `--mgmt-bind ADDR` | Address of the dashboard/metrics port | 127.0.0.1 |
+| `-R, --rate-limit N` | Max new connections/sec per IPv4 address or IPv6 /64 (burst 2×N unless `[rate_limit] burst` is set) | off |
+| `-S, --session-cache N` | TLS session cache size (0 = off) | 20000 |
+| `-V, --version` | Print the version, OpenSSL and liboqs, then exit | |
+| `-h, --help` | Show the help | |
+
+Subcommands: `pq-tls-server benchmark ...` and `pq-tls-server agility ...`
+(see [Benchmarking](#benchmarking)).
 
 ### Backend formats
 
@@ -189,13 +267,13 @@ See `etc/pq-tls-server.conf` for a fully commented example.
 --backend 127.0.0.1:8080
 
 # IPv6
---backend [::1]:8080
+--backend '[::1]:8080'
 
-# Multiple weighted backends
---backend 10.0.0.1:8080;weight=3
---backend 10.0.0.2:8080;weight=1
+# Multiple weighted backends (quote ';' in a shell)
+--backend '10.0.0.1:8080;weight=3'
+--backend '10.0.0.2:8080;weight=1'
 
-# Unix domain socket
+# Unix domain socket (;weight=N works here too)
 --backend unix:/var/run/app.sock
 
 # TLS to the backend (re-encrypted, certificate verified)
@@ -219,13 +297,15 @@ backend handshakes are answered with `502` and counted in
 
 | Setting | Behaviour |
 |---------|-----------|
-| default | Offers `X25519MLKEM768:SecP256r1MLKEM768:X25519:P-256`. PQ-capable clients (Chrome, Firefox, Edge, curl/OpenSSL 3.5, Go 1.24+) negotiate a hybrid PQ group; others fall back to a classical group. |
-| `--require-pq` / `[tls] require_pq = true` | Offers only PQ groups and TLS 1.3; classical-only clients fail the handshake, and every connection is re-checked after the handshake. Refuses to start if no PQ group is available. |
+| default | Offers `X25519MLKEM768:SecP256r1MLKEM768/X25519:P-256`. The hybrid PQ groups are their own preference tuple, so a PQ-capable client that sends only an X25519 or P-256 key share gets a HelloRetryRequest and ends on the PQ group (OpenSSL >= 3.5; OpenSSL 3.0-3.4 gets the same list without tuples). Other clients fall back to a classical group. An empty `groups =` means this default. |
+| `--require-pq` / `[tls] require_pq = true` | Offers only PQ groups and TLS 1.3; classical-only clients fail the handshake (logged as `Rejected ...: no post-quantum key exchange offered` and counted in `pqtls_pq_rejected_total`), and every connection is re-checked after the handshake. Refuses to start if no PQ group is available. |
 
-Groups the loaded OpenSSL providers do not support are skipped with a warning.
-The groups actually offered are logged at startup and exposed as
-`tls.effective_groups` in `/api/config`, `tls_groups` in `/api/stats`, and the
-`pqtls_pq_available` / `pqtls_pq_required` metrics.
+Groups the loaded OpenSSL providers do not support are skipped with a warning
+that names the reason (not supported, listed twice, classical-only under
+`--require-pq`). The groups actually offered are logged at startup and exposed
+as `tls.effective_groups` in `/api/config`, `tls_groups` in `/api/stats`, the
+`tls` object of `/api/algorithms`, and the `pqtls_pq_available` /
+`pqtls_pq_required` metrics.
 
 ### Headers sent to your backend
 
@@ -241,7 +321,17 @@ keep-alive connection — is forwarded with:
 
 Client-supplied `X-Forwarded-*`, `X-Real-IP`, `Forwarded` and `X-PQ-*` headers
 are removed (including `_` spellings). Requests with ambiguous framing are
-answered with `400`, oversized heads with `431`, and slow heads with `408`.
+answered with `400`: `Content-Length` together with `Transfer-Encoding`, `_`
+spellings of `Content-Length`/`Transfer-Encoding`, transfer codings with
+parameters such as `chunked;x=1`. Oversized heads get `431`. A request head,
+counting any empty lines before it, must arrive within `handshake_timeout`
+(measured per request), else `408`. Anything that is not an HTTP/1.x request is
+answered with `400` and never relayed: leading whitespace, binary data, the h2c
+prior-knowledge preface `PRI * HTTP/2.0`. `Upgrade: h2c` and `HTTP2-Settings`
+are removed. A connection becomes an opaque tunnel only when the backend
+answers an Upgrade request with `101` or a CONNECT with `2xx`. If the backend
+closes before answering the first request on a connection the client gets
+`502`; if an answer is still owed after `[upstream] timeout` it gets `504`.
 Use `--mode tcp` for non-HTTP protocols.
 
 **Behind a load balancer.** If another proxy sits in front of this server,
@@ -255,9 +345,12 @@ For connections from a trusted address, the incoming `X-Forwarded-For` chain
 is kept and the proxy's address appended, `X-Real-IP` is the right-most
 address in the chain that is not itself a trusted proxy (so a client cannot
 spoof it by prepending addresses), and `X-Forwarded-Proto`/`-Host`/`-Port`
-and `Forwarded` are passed through. `X-PQ-*` always describes this server's
-own handshake. Connections from any other address are treated as above.
-The ACL and rate limiter still see the TCP peer (the load balancer).
+and `Forwarded` are passed through. Only the exact header names are kept from
+trusted proxies; `_` spellings such as `X_Forwarded_For` are always dropped,
+because a load balancer passes them through from its client. `X-PQ-*` always
+describes this server's own handshake. Connections from any other address are
+treated as above. The ACL and rate limiter still see the TCP peer (the load
+balancer).
 
 ### Management Dashboard
 
@@ -265,46 +358,90 @@ The ACL and rate limiter still see the TCP peer (the load balancer).
 pq-tls-server --health-port 9090 ...
 ```
 
-Open `http://localhost:9090` for the full management UI. On first visit, a setup wizard guides you through creating an admin account; it asks for the one-time **setup token** the server prints to its log at startup, so nobody else who can reach the port can claim the account first.
+Open `http://localhost:9090` for the management UI. On first visit, a setup
+wizard creates the admin account; it asks for the one-time **setup token**
+that the server writes to its log at startup (a WARN line "First-run setup:
+... admin account: <32 hex characters>" in the configured log: stderr, the
+`-l` / `[logging] file`, JSON logs and daemon mode included, whatever the log
+level), so nobody else who can reach the port can claim the account first. The
+wizard only creates the admin account; TLS and backend settings stay as
+configured. With `[mgmt] totp_secret` set (a base32 secret you generate and
+add to an authenticator app; there is no enrollment screen), the login form
+also asks for the 6-digit code.
 
-> The dashboard speaks plain HTTP. Keep it on a trusted network (`[mgmt] localhost_only = true` binds it to 127.0.0.1) or put it behind an authenticating TLS reverse proxy.
+> The dashboard speaks plain HTTP and binds 127.0.0.1 by default. To expose it
+> set `[mgmt] bind = 0.0.0.0` (or `--mgmt-bind`), restrict clients with
+> `[mgmt] allow = CIDR` (repeatable; it covers every path on that port,
+> `/health` and `/metrics` included; `[acl]` covers only the TLS port), or put
+> it behind an authenticating TLS reverse proxy that keeps the Host header.
+> `[mgmt] localhost_only` is deprecated: true = bind 127.0.0.1, false = bind
+> 0.0.0.0. `[mgmt] enabled = false` leaves only `/health` and `/metrics` on the
+> port. The login limiter counts failures per TCP peer address: behind a
+> reverse proxy all users share the proxy's address.
 
 **Dashboard pages:**
-- **Dashboard** — HUD-style 3-column grid with 9 real-data panels: TLS config, PQ adoption ring, system info, connection/throughput charts, live handshake terminal, PQ vs classical doughnut, data transfer, upstream health
-- **TLS / SSL** — View cert details, configure groups, reload certificates
-- **Upstreams** — Add/edit/remove backend servers, view health status
+- **Dashboard** — 3-column grid with 9 panels: TLS config, PQ adoption ring, system info, connection/throughput charts, live handshake log, PQ vs classical doughnut, data transfer, upstream health; the status bar shows `PQ: AVAILABLE/REQUIRED/UNAVAILABLE`
+- **TLS / SSL** — View cert details, configure groups (applied live; supports OpenSSL `/` preference tuples), reload certificates
+- **Upstreams** — Add/edit/remove backend servers (applied live), view health status
 - **Security** — Rate limiting + ACL management (changes apply instantly)
-- **Settings** — Listen address, workers, logging configuration (TLS and upstream changes apply live; invalid TLS settings are rolled back)
-- **Certificates** — Upload PEM certs, generate self-signed, apply + reload
-- **Logs** — Real-time log viewer with level filters and search
+- **Settings** — Listen address, workers, max connections, logging configuration (these need a restart, except log level, access log and a lowered max_connections)
+- **Certificates** — Upload PEM certificates (checked before they are stored; request up to 64 KB), generate self-signed (ECDSA P-256, RSA-2048 or ML-DSA-65), apply: the pair is validated, the previous files are kept as `.bak` and restored if the TLS reload fails
+- **Logs** — Real-time log viewer with level filters, search and download
 
-**API routes** (monitoring endpoints require no auth):
+Settings changed in the dashboard are saved to the file given with `--config`
+(without one: `/etc/pq-tls-server/pq-tls-server.conf`, which is loaded
+automatically). Only the changed settings are written; comments and
+command-line options are left alone. If the file cannot be written, the
+dashboard says so; first-run setup then creates no account.
+
+**API routes:**
 
 | Path | Auth | Description |
 |------|------|-------------|
-| `/` | No | Management SPA |
-| `/health` | No | `{"status":"ok"}` for load balancers |
-| `/metrics` | No | Prometheus exposition format |
-| `/api/stats` | No | JSON metrics snapshot |
-| `/api/stream` | No | SSE real-time metrics |
-| `/api/algorithms` | No | Crypto-agility registry (JSON) |
-| `/api/config` | Yes | Full config as JSON |
-| `/api/config/*` | Yes | Config section CRUD |
-| `/api/certs/*` | Yes | Certificate management |
-| `/api/mgmt/*` | Yes | Server management (restart, status) |
-| `/api/logs/*` | Yes | Log streaming and history |
+| `/` and the SPA files | No | Management SPA (embedded) |
+| `GET /health` | No | `{"status":"ok"}` for load balancers |
+| `GET /metrics` | No | Prometheus exposition format |
+| `GET /api/stats` | No | JSON metrics snapshot |
+| `GET /api/stream` | Optional | SSE real-time metrics |
+| `GET /api/algorithms` | No | Registry catalogue plus what TLS offers: configured/offered groups with PQ flags, `require_pq`, key-exchange implementation (JSON) |
+| `GET /api/auth/status` | No | `authenticated`, `needs_setup`, `totp_required` |
+| `POST /api/auth/setup` | Setup token | First-run admin account; returns a session token |
+| `POST /api/auth/login`, `/api/auth/logout` | No | Login returns a session token |
+| `GET /api/algorithms/negotiations` | Yes | Recent TLS negotiations: time, client, group, pq/hybrid, cipher, protocol, client groups, accepted; `?limit=N` (1-1024, default 100) |
+| `GET /api/config` | Yes | Full config as JSON, plus `config_file` and `config_writable` |
+| `PUT /api/config/{listen,tls,upstreams,server,logging,rate_limit,acl}`, `POST /api/config/tls/reload` | Yes | Change a section / reload certificates |
+| `/api/certs`, `/api/certs/{upload,generate}`, `/api/certs/NAME/{apply,details}` | Yes | Certificate management |
+| `GET /api/mgmt/status`, `POST /api/mgmt/restart` | Yes | Version, `pq_available`, `pq_source` (`native`, `oqs-provider`, `native+oqs-provider` or `none`), OpenSSL version; restart |
+| `GET /api/logs/stream`, `GET /api/logs/recent?lines=N` | Yes | Log streaming and history |
 
-To embed the full SPA frontend into the binary:
+API requests authenticate only with `Authorization: Bearer <token>` (the
+token from `/api/auth/login` or setup); no cookie is set or accepted. Requests
+other than GET from another browser origin (`Origin` not matching `Host`, or
+`Sec-Fetch-Site` other than `same-origin`) get `403`. Unknown `/api/` paths
+return a JSON `404`. `/api/stream` accepts an optional Bearer token: 8 stream
+slots are reserved for logged-in clients; anonymous streams share 8 (4 per
+client address) and end after 10 minutes (EventSource reconnects). With 2FA,
+every failed login answers `{"error":"Invalid credentials","totp_required":true}`.
+`/api/mgmt/status` still carries `oqs_available` as a deprecated alias of
+`pq_available`. Saves answer `{"saved":true,...}`, or `500` with
+`saved:false` when the file could not be written.
 
-```bash
-bash tools/embed_assets.sh
-make server  # or cmake --build build
-```
+The management server reads requests in one `poll()` loop with a 10 s deadline
+per request and answers `/health`, `/metrics`, `/api/stats` and static files
+itself, so slow or silent clients do not block probes; API requests run on 4
+worker threads. Five login attempts from one address within 60 s without a
+success lock it out for 300 s (the fifth attempt is refused with `429`); a
+further lockout within 900 s of the previous one lasts 900 s. Authentication
+events (`LOGIN_SUCCESS`, `LOGIN_FAIL`, `LOGIN_BLOCKED`, `TOTP_FAIL`,
+`SETUP_TOKEN_FAIL`, `SETUP_COMPLETE`, `SETUP_SAVE_FAILED`) are logged as
+`AUDIT event=LOGIN_FAIL ip=... user="..."` (WARN for failures, INFO for
+successes, at any log level; control characters and quotes in the user name
+are escaped).
 
 ### Rate Limiting
 
 ```bash
-# Allow 50 connections/sec per IP, burst of 100
+# Allow 50 new connections/sec per client, burst of 100
 pq-tls-server --rate-limit 50 ...
 ```
 
@@ -316,6 +453,16 @@ per_ip = 50
 burst = 100
 ```
 
+IPv4 clients are limited per address (an IPv4-mapped IPv6 address counts as
+the IPv4 address), IPv6 clients per /64, because one IPv6 host usually controls
+a whole /64. Refused connections are closed right after `accept()`, before the
+TLS handshake, and take no connection slot (the client sees the connection
+closed; there is no TLS alert or HTTP 429). They are counted in
+`pqtls_rate_limited_total` and logged at most once a second with a count. The
+limiter tracks up to 65536 clients; when the table is full it forgets the least
+recently seen one (`pqtls_rate_limiter_evictions_total`), so a flood of new
+addresses never locks new clients out.
+
 ### Access Control Lists
 
 ```ini
@@ -325,14 +472,31 @@ entry = 10.0.0.0/8
 entry = 192.168.1.0/24
 ```
 
-### Hot Certificate Reload
+Entries are IPv4 or IPv6 addresses or CIDR ranges; a malformed entry stops the
+server with a `file:line` message. Denied connections are closed at once,
+counted in `pqtls_acl_denied_total`, and logged at info level at most once a
+second with a count. The ACL applies to the TLS port; the management port has
+`[mgmt] allow`.
+
+### Hot Reload
 
 ```bash
-# Reload TLS certificates and TLS settings without downtime
-kill -HUP $(cat /var/run/pq-tls-server.pid)
+# Re-read the [tls] section of the config file and the certificate, key, CA
+# and OCSP files without downtime
+sudo systemctl reload pq-tls-server        # systemd unit (sends SIGHUP)
+kill -HUP $(cat /run/pq-tls-server.pid)    # daemon mode (or the --pid-file you set)
+kill -HUP <pid>                            # otherwise
 ```
 
-Existing connections continue with the old certificate. New connections use the reloaded certificate. If the new configuration fails to load, the previous one stays active.
+Existing connections continue with the old certificate. New connections use
+the reloaded settings. Settings outside `[tls]` need a restart; the log names
+the changed section. An invalid file is logged with `file:line` and the
+running configuration stays active. TLS 1.3 session tickets stay valid across
+reloads; the ticket keys are renewed when `client_auth` or the CA file changes
+and at the first reload after 12 hours. A pid file is written only with `-d`,
+`--pid-file` or `[server] pid_file`; `/run` is writable only by root, so a
+non-root daemon needs `--pid-file` (under the systemd unit, which needs none,
+use `/run/pq-tls-server/pq-tls-server.pid` if you want one).
 
 ### OCSP Stapling
 
@@ -353,194 +517,261 @@ ocsp_response = /etc/pq-tls-server/server.ocsp
 Refresh the file before its `nextUpdate` (for example from cron every few
 hours); write it to a temporary name and `mv` it into place. The server
 notices the new file within about 10 seconds and reloads (`SIGHUP` works too).
-At load time the response must be a successful
-response for this certificate, signed by its issuer or a delegated responder;
-otherwise the server refuses to start (or keeps the previous configuration on
-reload). A response that has expired or says the certificate is revoked is not
-stapled and a warning is logged. A stapled response is withdrawn as soon as its
-`nextUpdate` passes. `pqtls_ocsp_next_update_timestamp_seconds` makes a good
-alert: `pqtls_ocsp_next_update_timestamp_seconds - time() < 3600`.
+At load time the file must hold a successful DER OCSP response, and the
+certificate file must contain the issuing CA; otherwise the server refuses to
+start (or keeps the previous configuration on reload). A response that is for
+another certificate (for example the previous one, right after a renewal), is
+not signed by the issuer or a delegated responder, has expired, or says the
+certificate is revoked is not stapled and a warning is logged; the server
+starts and serves the new certificate. On renewal: deploy the new certificate
+and key, reload, then fetch the new OCSP response. A stapled response is
+withdrawn as soon as its `nextUpdate` passes. A good alert:
+`pqtls_ocsp_stapling == 0 or pqtls_ocsp_next_update_timestamp_seconds - time() < 3600`
+(the gauge is 0 when no response is loaded and +Inf when the response has no
+nextUpdate).
 
 ### Graceful Shutdown
 
-On `SIGTERM`/`SIGINT` the server stops accepting, lets in-flight connections finish for up to `[server] drain_timeout` (default 10 s), then closes the rest. Idle keep-alive connections are closed immediately.
+On `SIGTERM`/`SIGINT` the server stops accepting and lets in-flight
+connections finish for up to `[server] drain_timeout` (default 10 s), then
+closes the rest. In http mode a connection is closed as soon as no request on
+it is in progress or unanswered, so idle keep-alive connections close within
+about a second, and a request already sent to a slow backend still completes
+if it finishes within `drain_timeout`. tcp-mode connections and
+WebSocket/CONNECT tunnels are closed after one idle second.
+
+### Logging
+
+Log lines look like `[2026-12-14T09:00:00+01:00] [INFO] Handshake OK
+1.2.3.4:5678  proto=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384 group=X25519MLKEM768
+pq=yes  3.8ms` (ISO 8601 with UTC offset). With `-j` each line is
+`{"ts":"2026-12-14T09:00:00+01:00","level":"INFO","msg":"..."}`. With
+`access_log = true` (the default) every connection also gets a `CLOSE` line
+with the backend, request count and bytes. Backend connect details are logged
+at debug level.
 
 ### Benchmarking
 
 ```bash
-# Run PQ algorithm benchmarks
+# What TLS uses here: key exchange per group, signatures, TLS 1.3 handshakes
 pq-tls-server benchmark --iterations 5000 --format table
 
-# Output as JSON (for CI pipelines)
-pq-tls-server benchmark --format json
+# One JSON object on stdout (the banner and progress go to stderr)
+pq-tls-server benchmark --format json > benchmark.json
 
-# Output as CSV
-pq-tls-server benchmark --format csv
+# CSV with the header on line 1
+pq-tls-server benchmark --format csv > benchmark.csv
+
+# The crypto-agility registry providers (liboqs ML-KEM/ML-DSA)
+pq-tls-server agility -n 1000 -r 3 -j agility.json
 ```
 
-Benchmarks ML-KEM-512/768/1024 (keygen, encapsulate, decapsulate), ML-DSA-44/65 (keygen, sign, verify), and Ed25519 for comparison.
+`benchmark` times key exchange for X25519, P-256, ML-KEM-512/768/1024,
+X25519MLKEM768, SecP256r1MLKEM768 and SecP384r1MLKEM1024; signatures for
+ML-DSA-44/65/87, Ed25519 and ECDSA P-256; and full TLS 1.3 handshakes per group
+(client + server CPU, in memory). `--impl auto` (default) measures the
+implementation TLS uses on the host (OpenSSL's native ML-KEM on 3.5+);
+`--impl liboqs|openssl|all` selects others. Invalid arguments exit 2, failures
+exit 1. Options: `--iterations`, `--warmup`, `--handshakes`, `--format`,
+`--impl` (`benchmark --help`).
+
+Measured on an AMD Ryzen 7 3700X with OpenSSL 3.6.3 (powersave governor, not
+pinned): a full TLS 1.3 handshake costs about 0.42 ms of CPU with X25519 and
+0.57–0.59 ms with X25519MLKEM768 (client and server together), so the hybrid
+adds about 0.16 ms. More numbers and the method are in
+[RESEARCH-FINDINGS.md](RESEARCH-FINDINGS.md#7-performance-measured); expect
+other numbers on other hardware and measure your own.
 
 ## Load Testing
 
-PQ-TLS Server includes a built-in mesh load test script that validates server performance under realistic conditions.
+`scripts/mesh-load-test.sh` drives load through a running server with curl.
 
 ```bash
 # Full 5-phase test (server must be running)
-bash scripts/mesh-load-test.sh
+scripts/mesh-load-test.sh
 
 # Single phase
-bash scripts/mesh-load-test.sh --phase burst
+scripts/mesh-load-test.sh --phase burst
 
-# Custom parameters
-bash scripts/mesh-load-test.sh -c 40 -d 60 --nodes 8 -r 400
+# Custom parameters (-p TLS port, -m management port)
+scripts/mesh-load-test.sh -c 40 -d 60 --nodes 8 -r 400
 
 # Verbose (see every request)
-bash scripts/mesh-load-test.sh -v --phase burst --burst 10
+scripts/mesh-load-test.sh -v --phase burst --burst 10
 
 # Custom target
-bash scripts/mesh-load-test.sh -t 192.168.1.100
+scripts/mesh-load-test.sh -t 192.168.1.100
 ```
 
 **Test phases:**
 
 | Phase | Description |
 |-------|-------------|
-| Recon | Connectivity check (5x retry), TLS cipher probe, mgmt API check, baseline snapshot |
+| Recon | Connectivity check (5x retry), TLS protocol/cipher/group probe, mgmt API check, baseline snapshot |
 | Burst | N simultaneous connections (default 50) |
 | Sustained | Continuous load at fixed concurrency for N seconds (default 20 conc x 30s) |
 | Ramp-Up | Staircase 5→40 concurrency, prints ok/fail/latency per level |
 | Mesh | N simulated nodes (default 4), each with different traffic pattern |
 
-The final report includes success rate, PQ vs classical negotiation counts, and latency percentiles (min/avg/p50/p95/p99/max).
+The final report includes success rate, PQ vs classical negotiation counts
+(from the server's `/api/stats`), and latency percentiles
+(min/avg/p50/p95/p99/max).
 
 **Cross-distro testing (WSL2):** All WSL2 distros share the same Linux VM, so the server is reachable at `127.0.0.1` from any distro. Run the server in one distro and the load test from another to simulate multi-node traffic.
 
 ## Architecture
 
 ```
-┌──────────────────────────────────────────────────────────────┐
-│                        PQ-TLS Server                          │
-│                                                               │
-│  ┌──────────────┐   ┌───────────────────────────┐            │
-│  │  Accept Loop  │   │   Worker Thread Pool       │            │
-│  │  (SO_REUSEPORT)──>│   (N = CPU cores)          │            │
-│  └──────────────┘   │                             │            │
-│                      │  ┌──────────────────────┐  │            │
-│                      │  │ ACL Check            │  │            │
-│                      │  │ Rate Limiter Check   │  │            │
-│                      │  │ TLS Handshake (OQS)  │  │            │
-│                      │  │ PQ Negotiation Track │  │            │
-│                      │  └──────────┬───────────┘  │            │
-│                      │             │               │            │
-│                      │  ┌──────────▼───────────┐  │  ┌───────┐│
-│                      │  │ Weighted LB + Proxy   │──┼─>│Backend││
-│                      │  │ (bidirectional relay) │  │  │Servers││
-│                      │  └──────────────────────┘  │  └───────┘│
-│                      └───────────────────────────┘            │
-│                                                               │
-│  ┌──────────────┐  ┌───────────────┐  ┌────────────────┐     │
-│  │ Dashboard    │  │ Health Checks │  │ SIGHUP Reload  │     │
-│  │ :9090       │  │ (10s interval)│  │ (cert hot-swap)│     │
-│  └──────────────┘  └───────────────┘  └────────────────┘     │
-└──────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────┐
+│                            PQ-TLS Server                             │
+│                                                                      │
+│  ┌────────────────────────────┐   ┌───────────────────────────────┐  │
+│  │ Acceptor threads           │   │ One thread per connection     │  │
+│  │ (workers; 0 = one per CPU  │   │ (at most max_connections)     │  │
+│  │  core, at most 4)          │   │                               │  │
+│  │                            │   │ TLS handshake (OpenSSL)       │  │
+│  │ accept()                   │──>│ PQ policy + negotiation count │  │
+│  │ ACL check                  │   │ + negotiation audit log       │  │   ┌─────────┐
+│  │ rate limiter               │   │ Weighted LB + proxy relay     │──┼──>│ Backend │
+│  │ max_connections slot       │   │ (HTTP rewriter or tcp relay)  │  │   │ Servers │
+│  └────────────────────────────┘   └───────────────────────────────┘  │   └─────────┘
+│                                                                      │
+│  ┌──────────────────┐  ┌────────────────┐  ┌──────────────────────┐  │
+│  │ Management :9090 │  │ Health checks  │  │ SIGHUP reload        │  │
+│  │ (poll loop +     │  │ (10 s interval)│  │ ([tls] + cert files) │  │
+│  │  4 API workers)  │  └────────────────┘  └──────────────────────┘  │
+│  └──────────────────┘                                                │
+└──────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Multi-threaded**: Worker threads accept and handle connections independently using `SO_REUSEPORT` for kernel-level load distribution
-- **PQ Key Exchange**: X25519MLKEM768 (hybrid classical + post-quantum) with automatic fallback
-- **Bidirectional proxy**: Uses `poll()` for efficient data shuttling between TLS frontend and TCP backend
-- **Zero application changes**: Your backend sees normal HTTP — all PQ-TLS happens at the proxy layer
+- **Multi-threaded**: a few acceptor threads (`workers`, 0 = one per CPU core, at most 4) share one listening socket. They refuse clients that the ACL or the rate limiter turns away before anything is allocated, and hand every other connection to its own thread, at most `max_connections` at a time.
+- **PQ Key Exchange**: OpenSSL negotiates X25519MLKEM768 or SecP256r1MLKEM768 (hybrid classical + post-quantum), with a classical fallback unless `--require-pq` is set
+- **Bidirectional proxy**: Uses `poll()` to move data between the TLS frontend and the backend; in http mode a streaming rewriter tracks every request and response
+- **No application changes**: Your backend sees normal HTTP — all PQ-TLS happens at the proxy layer
 
 ## Supported PQ Algorithms
 
-| Algorithm | Type | Security Level | Status |
-|-----------|------|---------------|--------|
-| ML-KEM-512 | KEM | NIST Level 1 | Registry provider |
-| ML-KEM-768 | Hybrid KEM (TLS: X25519MLKEM768, SecP256r1MLKEM768) | NIST Level 3 | **Default** |
-| ML-KEM-1024 | KEM | NIST Level 5 | Registry provider |
-| HQC-128 | KEM (code-based) | NIST Level 1 | Registry provider (needs a liboqs build with HQC) |
-| HQC-192 | KEM (code-based) | NIST Level 3 | Registry provider (needs a liboqs build with HQC) |
-| HQC-256 | KEM (code-based) | NIST Level 5 | Registry provider (needs a liboqs build with HQC) |
-| ML-DSA-44 | Signature | NIST Level 2 | Registry provider |
-| ML-DSA-65 | Signature | NIST Level 3 | Registry provider |
-| ML-DSA-87 | Signature | NIST Level 5 | Registry provider |
-| X25519 | Classical ECDH | ~128-bit | Fallback |
-| P-256 | Classical ECDH | ~128-bit | Registry provider |
-| Ed25519 | Classical Sig | ~128-bit | Benchmark baseline |
+| Algorithm | Type | Security Level | Where it is used |
+|-----------|------|---------------|------------------|
+| X25519MLKEM768 | Hybrid KEM (X25519 + ML-KEM-768) | NIST Level 3 (ML-KEM part) | TLS group, **default** (first preference) |
+| SecP256r1MLKEM768 | Hybrid KEM (P-256 + ML-KEM-768) | NIST Level 3 (ML-KEM part) | TLS group, **default** |
+| SecP384r1MLKEM1024 | Hybrid KEM (P-384 + ML-KEM-1024) | NIST Level 5 (ML-KEM part) | TLS group on OpenSSL 3.5+ (not in the default list; add it with `-g`); registry provider |
+| ML-KEM-512 / 768 / 1024 | KEM | NIST Level 1 / 3 / 5 | Registry providers and benchmarks; in TLS only inside the hybrid groups |
+| ML-DSA-44 / 65 / 87 | Signature | NIST Level 2 / 3 / 5 | Registry providers and benchmarks; certificates when the loaded OpenSSL supports them (the dashboard can generate ML-DSA-65) |
+| X25519 | Classical ECDH | ~128-bit | TLS group (classical fallback); registry provider |
+| P-256 | Classical ECDH | ~128-bit | TLS group (classical fallback); registry provider |
+| P-384 | Classical ECDH | ~192-bit | Registry provider (component of SecP384r1MLKEM1024) |
+| Ed25519, ECDSA P-256 | Classical signatures | ~128-bit | Benchmark baselines; ECDSA P-256 is the dashboard's default self-signed key |
+| HQC-128 / 192 / 256 | KEM (code-based) | NIST Level 1 / 3 / 5 | Benchmark only (`bench_runner`, needs a liboqs build with HQC; the pinned liboqs 0.15 has none, see H-2 in [SECURITY-ASSESSMENT.md](SECURITY-ASSESSMENT.md)); not registered by the server |
 
-The server uses ML-KEM-768 (FIPS 203, formerly Kyber) for key encapsulation, combined with X25519 or P-256 in the hybrid TLS groups from draft-ietf-tls-ecdhe-mlkem. An attacker must break both the classical and the post-quantum component to recover the session keys.
+The hybrid TLS groups (draft-ietf-tls-ecdhe-mlkem) combine ML-KEM (FIPS 203, formerly Kyber) with X25519 or an NIST curve. An attacker must break both the classical and the post-quantum component to recover the session keys.
 
-All algorithms are managed through the **crypto-agility registry**, which supports runtime provider registration, dynamic plugin loading, policy-based filtering, and negotiation audit logging. Additional algorithms can be added via shared library plugins without recompiling the server.
+## Crypto-agility
+
+TLS key exchange and certificate signatures are performed by OpenSSL (natively
+on 3.5+, through oqs-provider on 3.0–3.4); `[tls] groups` / `-g` selects the
+groups and `[tls] require_pq` / `-Q` sets the policy. Changing the group list
+needs no rebuild, only a reload, and works for any group the loaded OpenSSL
+providers implement.
+
+The crypto-agility registry (`src/common/crypto_registry.c`) is a catalogue
+and benchmark library. In the server it describes the algorithms and the TLS
+groups in `/api/algorithms` and holds the negotiation audit log (the last 1024
+handshakes in memory, lost at restart; the per-handshake log line is the
+durable record). Its providers are never called during a handshake. The
+`agility` subcommand and `bench_runner` benchmark them. Shared-library plugins
+are loaded only by `bench_runner -p DIR`; the server does not load plugins, and
+a plugin cannot add a TLS group. DIR must be absolute, and DIR and the files
+must be owned by root or the current user and not group- or world-writable.
 
 ## Project Structure
 
 ```
 pq-tls-server/
-├── CMakeLists.txt            # Build system
-├── Makefile                  # GNU Make build system
-├── Dockerfile                # Docker build
-├── docker-compose.yml        # Docker Compose example
+├── CMakeLists.txt            # Build system (documented build)
+├── Makefile                  # Alternative GNU Make build
+├── Dockerfile                # Docker image (Debian 13, OpenSSL 3.5)
+├── docker-compose.yml        # Docker Compose example (nginx backend)
+├── deploy/
+│   ├── docker/pq-tls-server.conf   # Configuration baked into the Docker image
+│   └── helm/                 # Helm chart
 ├── etc/
-│   ├── pq-tls-server.conf   # Default configuration
+│   ├── pq-tls-server.conf   # Default configuration (every key documented)
 │   └── systemd/
 │       └── pq-tls-server.service
 ├── scripts/
+│   ├── build-deps.sh         # Pinned liboqs / oqs-provider build (deps.env)
 │   ├── install.sh            # System installer
 │   ├── gen-certs.sh          # Certificate generator
-│   ├── build-and-run.sh      # All-in-one WSL build + launch
+│   ├── build-and-run.sh      # All-in-one build + local demo
+│   ├── benchmark-suite.sh    # Benchmark suite (bench_runner + per-group TLS runs)
 │   └── mesh-load-test.sh     # 5-phase load testing tool
 ├── tools/
-│   └── embed_assets.sh       # Embed frontend assets into binary
+│   └── embed_assets.sh       # Regenerate src/mgmt/static_assets.c
+├── tests/
+│   ├── test_*.c              # Unit tests (ctest)
+│   └── e2e/                  # End-to-end suites (e2e.sh, tls.sh, proxy.sh, ...,
+│                             #   packaging.sh: Docker, compose, Helm, install.sh, systemd)
 └── src/
     ├── common/               # PQ crypto library + crypto-agility registry
     │   ├── pq_kem.*          # ML-KEM key encapsulation
     │   ├── pq_sig.*          # ML-DSA signatures
     │   ├── hpke.*            # Hybrid Public Key Encryption (RFC 9180)
     │   ├── hybrid_kex.*      # Hybrid key exchange
-    │   ├── crypto_registry.* # Crypto-agility algorithm registry (NEW in v2.2)
-    │   ├── crypto_builtins.c # Built-in provider registration (NEW in v2.2)
-    │   ├── kem_mlkem.*       # ML-KEM-512/768/1024 providers (NEW in v2.2)
-    │   ├── kem_classical.*   # X25519, P-256 providers (NEW in v2.2)
-    │   ├── kem_hqc.*         # HQC-128/192/256 providers (NEW in v2.2)
-    │   ├── sig_providers.*   # ML-DSA, Ed25519 providers (NEW in v2.2)
-    │   └── hybrid_combiner.* # KDF-Concat, XOR combiners (NEW in v2.2)
+    │   ├── crypto_registry.* # Algorithm registry, plugin loader, negotiation log
+    │   ├── crypto_builtins.c # Built-in provider registration
+    │   ├── kem_mlkem.*       # ML-KEM-512/768/1024 providers
+    │   ├── kem_classical.*   # X25519, P-256, P-384 providers
+    │   ├── kem_hqc.*         # HQC providers (only with an HQC-enabled liboqs)
+    │   ├── sig_providers.*   # ML-DSA, Ed25519 providers
+    │   └── hybrid_combiner.* # TLS concatenation, KDF-Concat, XOR combiners
     ├── core/
     │   ├── server_config.*   # Configuration parsing (INI + CLI)
-    │   └── connection_manager.*  # Multi-threaded connection handling
+    │   ├── connection_manager.*  # Acceptors, connection threads, reload, logging
+    │   ├── tls_policy.*      # TLS group resolution and PQ policy
+    │   └── ocsp_staple.*     # OCSP stapling
     ├── proxy/
-    │   └── http_proxy.*      # Bidirectional TCP/HTTP relay
-    ├── mgmt/                 # Management dashboard (NEW in v2.0)
-    │   ├── mgmt_server.*     # HTTP listener, router, static serving
+    │   ├── http_proxy.*      # Bidirectional TCP/HTTP relay
+    │   └── http_rewriter.*   # Streaming HTTP/1.1 rewriter
+    ├── http/                 # Library modules with unit tests, not used by the server (see below)
+    ├── mgmt/                 # Management dashboard
+    │   ├── mgmt_server.*     # HTTP listener (poll loop), router, static serving
     │   ├── mgmt_api.*        # REST API endpoints
-    │   ├── mgmt_auth.*       # PBKDF2 auth + session management
-    │   ├── config_writer.*   # INI serializer with atomic save
+    │   ├── mgmt_auth.*       # PBKDF2 auth, sessions, TOTP, login limiter
+    │   ├── config_writer.*   # Line-preserving INI editor with atomic save
     │   ├── json_helpers.*    # JSON parser/builder
     │   ├── cert_manager.*    # X.509 operations
     │   ├── log_streamer.*    # Ring buffer + SSE log streaming
-    │   ├── static_assets.*   # Embedded frontend assets
-    │   └── static/           # Frontend SPA (HTML/CSS/JS)
-    ├── dashboard/
-    │   └── dashboard.*       # Legacy dashboard (fallback)
+    │   ├── static_assets.*   # Embedded frontend assets (generated, committed)
+    │   └── static/           # Frontend SPA (HTML/CSS/JS, Chart.js)
     ├── metrics/
     │   └── prometheus.*      # Prometheus metrics exporter
     ├── security/
-    │   ├── rate_limiter.*    # Per-IP token bucket rate limiter
-    │   └── acl.*             # IP/CIDR access control lists
+    │   ├── rate_limiter.*    # Per-client token bucket rate limiter (IPv4 address, IPv6 /64)
+    │   ├── acl.*             # IP/CIDR access control lists
+    │   └── cidr.*            # IPv4/IPv6 CIDR parsing
     ├── benchmark/
-    │   ├── bench.*           # PQ algorithm benchmarking suite
-    │   ├── bench_agility.*   # Crypto-agility benchmarks (NEW in v2.2)
-    │   └── bench_runner.c    # Standalone benchmark runner (NEW in v2.2)
+    │   ├── bench.*           # `benchmark` subcommand
+    │   ├── bench_agility.*   # Registry benchmarks (`agility`, bench_runner)
+    │   └── bench_runner.c    # Standalone registry benchmark runner
     └── server/
         └── main.c            # Entry point
 ```
+
+`src/http/` (`http_parser`, `conn_pool`, `h2_frame`, `hpack`) and
+`src/core/master_worker.*`, `graceful_drain.*` and `epoll_reactor.*` are
+compiled and unit-tested but have no caller in the server: it uses its own
+acceptor and thread-per-connection code, its own drain in
+`connection_manager.c`, the rewriter in `src/proxy/`, and no backend
+connection pooling or HTTP/2.
 
 ## systemd
 
 ```bash
 # Enable and start
-sudo systemctl enable pq-tls-server
-sudo systemctl start pq-tls-server
+sudo systemctl enable --now pq-tls-server
 
-# Reload certificates without restart
+# Re-read [tls] and the certificate files without restart
 sudo systemctl reload pq-tls-server
 
 # Check status
@@ -549,6 +780,10 @@ sudo systemctl status pq-tls-server
 # View logs
 sudo journalctl -u pq-tls-server -f
 ```
+
+The unit runs the server in the foreground as user `pq-tls` (do not set
+`daemonize` under it), with `/etc/pq-tls-server` and `/var/log/pq-tls-server`
+writable and the rest of the file system read-only.
 
 ## Prometheus / Grafana
 
@@ -562,15 +797,15 @@ scrape_configs:
     metrics_path: '/metrics'
 ```
 
-Available metrics: `pqtls_connections_total`, `pqtls_connections_active`, `pqtls_handshake_failures_total`, `pqtls_bytes_received_total`, `pqtls_bytes_sent_total`, `pqtls_pq_negotiations_total`, `pqtls_classical_negotiations_total`, `pqtls_pq_rejected_total`, `pqtls_rate_limited_total`, `pqtls_overload_rejected_total`, `pqtls_bad_requests_total`, `pqtls_backend_tls_failures_total`, `pqtls_pq_available`, `pqtls_pq_required`, `pqtls_ocsp_stapling`, `pqtls_ocsp_next_update_timestamp_seconds`, `pqtls_max_connections`, `pqtls_workers`, `pqtls_uptime_seconds`, `pqtls_build_info`.
+Available metrics: `pqtls_connections_total`, `pqtls_connections_active`, `pqtls_handshake_failures_total`, `pqtls_bytes_received_total`, `pqtls_bytes_sent_total`, `pqtls_pq_negotiations_total`, `pqtls_classical_negotiations_total`, `pqtls_pq_rejected_total`, `pqtls_acl_denied_total`, `pqtls_rate_limited_total`, `pqtls_rate_limiter_tracked_ips`, `pqtls_rate_limiter_evictions_total`, `pqtls_overload_rejected_total`, `pqtls_bad_requests_total`, `pqtls_backend_tls_failures_total`, `pqtls_pq_available`, `pqtls_pq_required`, `pqtls_ocsp_stapling`, `pqtls_ocsp_next_update_timestamp_seconds`, `pqtls_max_connections`, `pqtls_workers`, `pqtls_uptime_seconds`, `pqtls_build_info`, `pqtls_upstream_up{backend="host:port"}` (1 while the backend is in rotation, 0 while a failed connect or the health check has it marked down). [INSTALL.md](INSTALL.md#prometheus-metrics) describes each one.
 
-A useful alert: `pqtls_pq_available == 0` (the server is running without post-quantum key exchange).
+Useful alerts: `pqtls_pq_available == 0` (the server is running without post-quantum key exchange) and `pqtls_upstream_up == 0`.
 
 ## Why Post-Quantum?
 
-Quantum computers capable of breaking RSA and ECC are expected within the next 10-20 years. The "harvest now, decrypt later" threat means adversaries can record today's encrypted traffic and decrypt it once quantum computers arrive. PQ-TLS Server protects against this by using ML-KEM-768 (standardized as FIPS 203), a lattice-based key encapsulation mechanism that is resistant to both classical and quantum attacks.
+A large enough quantum computer would break RSA and elliptic-curve key exchange; estimates of when one may exist vary widely. The "harvest now, decrypt later" threat means adversaries can record today's encrypted traffic and decrypt it once such computers arrive. PQ-TLS Server addresses this by using ML-KEM-768 (standardized as FIPS 203), a lattice-based key encapsulation mechanism designed to resist both classical and quantum attacks.
 
-The hybrid approach (X25519 + ML-KEM-768) ensures that even if ML-KEM is somehow broken, the classical X25519 component still provides security. You get the best of both worlds.
+The hybrid approach (X25519 + ML-KEM-768) means that even if ML-KEM were broken, the classical X25519 component would still protect the session as it does today.
 
 ## Community & Governance
 
@@ -592,7 +827,7 @@ PQ-TLS Server uses a **benevolent-dictator-for-life (BDFL)** governance model wi
 
 ### Versioning
 
-This project follows [Semantic Versioning 2.0.0](https://semver.org/). Breaking changes to public API increment the major version. The current release is **v2.3.0**.
+This project follows [Semantic Versioning 2.0.0](https://semver.org/). Breaking changes to public API increment the major version. The version in this tree is **2.3.0**, which is not released yet (see [CHANGELOG.md](CHANGELOG.md)).
 
 ### Roadmap
 
@@ -623,10 +858,10 @@ Built with:
 
 ### AI-Assisted Development
 
-This project was built with the assistance of state-of-the-art AI systems:
+This project was built with the assistance of AI systems:
 
 - **Claude** (Anthropic) — code generation, security auditing, architecture design
 - **Hermes Agent** (Nous Research) — autonomous multi-agent orchestration, C/C++ vulnerability auditing, systematic debugging
 - **DeepSeek** — reasoning and planning for complex cryptographic implementations
 
-All AI-generated code was reviewed, tested, and validated by the author. The 37-finding security audit that hardened this codebase was performed by an automated C/C++ vulnerability auditing agent running on Hermes.
+All AI-generated code was reviewed, tested, and validated by the author. The 37-finding security audit of v2.2 was performed by an automated C/C++ vulnerability auditing agent running on Hermes; the audit of the 2.3.0 changes and its fixes are summarised in [SECURITY-ASSESSMENT.md](SECURITY-ASSESSMENT.md).
