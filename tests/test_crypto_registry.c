@@ -25,6 +25,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -629,6 +631,73 @@ TEST(negotiation_log_copies_and_wraps)
     pq_registry_destroy(reg);
 }
 
+/* CB-10: handshake threads write the log while API requests read it.
+ * Each entry carries its writer and sequence number in three fields; a
+ * torn copy (reader not holding the lock) mixes them, and within one
+ * snapshot a writer's entries must come oldest first. */
+#define RING_WRITERS 16
+#define RING_PER_WRITER 20000
+static pq_registry_t *g_ring;
+static atomic_int g_ring_stop, g_ring_bad;
+
+static void *ring_writer(void *arg)
+{
+    long id = (long)arg;
+    pq_negotiation_log_entry_t e;
+    for (int i = 0; i < RING_PER_WRITER; i++) {
+        memset(&e, 0, sizeof(e));
+        snprintf(e.client, sizeof(e.client), "w%ld:%d", id, i);
+        snprintf(e.group, sizeof(e.group), "w%ld:%d", id, i);
+        snprintf(e.cipher, sizeof(e.cipher), "w%ld:%d", id, i);
+        e.nist_level = (int)(id % 6);
+        pq_registry_log_negotiation(g_ring, &e);
+    }
+    return NULL;
+}
+
+static void *ring_reader(void *arg)
+{
+    (void)arg;
+    pq_negotiation_log_entry_t *out = malloc(sizeof(*out) * PQ_REGISTRY_NEGOTIATION_LOG_SIZE);
+    assert(out);
+    while (!atomic_load(&g_ring_stop)) {
+        int last[RING_WRITERS];
+        for (int w = 0; w < RING_WRITERS; w++) last[w] = -1;
+        size_t n = pq_registry_get_negotiation_log(g_ring, out, PQ_REGISTRY_NEGOTIATION_LOG_SIZE);
+        for (size_t i = 0; i < n; i++) {
+            long w;
+            int seq;
+            if (sscanf(out[i].client, "w%ld:%d", &w, &seq) != 2 || w < 0 || w >= RING_WRITERS ||
+                strcmp(out[i].client, out[i].group) != 0 || strcmp(out[i].client, out[i].cipher) != 0 ||
+                out[i].nist_level != (int)(w % 6) || seq <= last[w]) {
+                atomic_fetch_add(&g_ring_bad, 1);
+                break;
+            }
+            last[w] = seq;
+        }
+    }
+    free(out);
+    return NULL;
+}
+
+TEST(negotiation_log_concurrent)
+{
+    g_ring = pq_registry_create();
+    atomic_store(&g_ring_stop, 0);
+    atomic_store(&g_ring_bad, 0);
+    pthread_t w[RING_WRITERS], r[4];
+    for (long i = 0; i < 4; i++) assert(pthread_create(&r[i], NULL, ring_reader, NULL) == 0);
+    for (long i = 0; i < RING_WRITERS; i++) assert(pthread_create(&w[i], NULL, ring_writer, (void *)i) == 0);
+    for (int i = 0; i < RING_WRITERS; i++) pthread_join(w[i], NULL);
+    atomic_store(&g_ring_stop, 1);
+    for (int i = 0; i < 4; i++) pthread_join(r[i], NULL);
+    assert(atomic_load(&g_ring_bad) == 0);
+    assert(pq_registry_negotiation_total(g_ring) == (uint64_t)RING_WRITERS * RING_PER_WRITER);
+    pq_negotiation_log_entry_t one;
+    assert(pq_registry_get_negotiation_log(g_ring, &one, 1) == 1);
+    pq_registry_destroy(g_ring);
+}
+
 TEST(registry_to_json)
 {
     pq_registry_t *reg = pq_registry_create();
@@ -989,6 +1058,7 @@ int main(void)
     RUN(registry_policy);
     RUN(registry_negotiation_log);
     RUN(negotiation_log_copies_and_wraps);
+    RUN(negotiation_log_concurrent);
     RUN(registry_to_json);
     RUN(registry_duplicate_registration);
     RUN(registry_rejects_invalid_providers);
