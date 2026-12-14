@@ -28,8 +28,13 @@ var Table = {
             if (actions) {
                 html += '<td class="btn-group">';
                 actions.forEach(function(act) {
-                    html += '<button class="btn btn-sm" onclick="' +
-                            act.handler + '(' + idx + ')">' + act.label + '</button>';
+                    /* act.disabled(row): a string (the reason, shown as a
+                     * tooltip) disables the button */
+                    var off = act.disabled ? act.disabled(row) : '';
+                    html += '<button class="btn btn-sm" data-on-click="' + act.handler +
+                            '" data-arg="' + idx + '"' +
+                            (off ? ' disabled title="' + escHtml(off) + '"' : '') + '>' +
+                            act.label + '</button>';
                 });
                 html += '</td>';
             }

@@ -20,7 +20,7 @@ var LoginPage = {
             '<input type="text" id="loginTotp" placeholder="6-digit code" inputmode="numeric" ' +
             'autocomplete="one-time-code" maxlength="6">' +
             '</div>' +
-            '<button class="btn btn-primary" style="width:100%;justify-content:center;margin-top:8px" onclick="LoginPage.submit()">Sign In</button>' +
+            '<button class="btn btn-primary" style="width:100%;justify-content:center;margin-top:8px" data-on-click="LoginPage.submit">Sign In</button>' +
             '</div>';
     },
 

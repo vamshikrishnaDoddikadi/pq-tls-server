@@ -8,6 +8,23 @@ window.escHtml = function(s) {
                     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 };
 
+/* Event handlers are named in the markup, not written into it:
+ * data-on-click="Page.method" (also data-on-change, -input, -dragstart,
+ * -dragend, -dragover, -drop). The method is called with data-arg (a
+ * string) if the element has one, else with the event, and the element.
+ * No inline script, so the CSP can forbid it (script-src 'self'). */
+['click', 'change', 'input', 'dragstart', 'dragend', 'dragover', 'drop'].forEach(function(type) {
+    document.addEventListener(type, function(e) {
+        var el = e.target && e.target.closest ? e.target.closest('[data-on-' + type + ']') : null;
+        if (!el || el.disabled) return;
+        var name = el.getAttribute('data-on-' + type).split('.');
+        var obj = name.length === 2 ? window[name[0]] : null;
+        var fn = obj && obj[name[1]];
+        if (typeof fn !== 'function') return;
+        fn.call(obj, el.hasAttribute('data-arg') ? el.getAttribute('data-arg') : e, el);
+    });
+});
+
 var PQ = (function() {
     var currentPage = null;
     var pages = {
@@ -67,6 +84,19 @@ var PQ = (function() {
             if (cfg.restart_pending) {
                 document.getElementById('restartBanner').style.display = 'flex';
             }
+            /* Warn before a change is made, not after it fails to save */
+            var b = document.getElementById('configBanner');
+            if (cfg.config_writable === false) {
+                document.getElementById('configBannerText').textContent =
+                    'Changes made here cannot be saved' +
+                    (cfg.config_file ? ' to ' + cfg.config_file : '') +
+                    ': they apply to the running server and are lost at the next restart. ' +
+                    'Make the file writable by the server, or start it with --config FILE ' +
+                    '(a writable file).';
+                b.style.display = 'flex';
+            } else {
+                b.style.display = 'none';
+            }
         }).catch(function() {});
     }
 
@@ -105,6 +135,10 @@ var PQ = (function() {
 
         showRestartBanner: function() {
             document.getElementById('restartBanner').style.display = 'flex';
+        },
+
+        hideBanner: function(id) {
+            document.getElementById(id).style.display = 'none';
         },
 
         restartServer: function() {

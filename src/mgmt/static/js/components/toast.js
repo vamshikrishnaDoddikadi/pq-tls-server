@@ -22,5 +22,5 @@ var Toast = {
     success: function(msg) { this.show(msg, 'success'); },
     error: function(msg) { this.show(msg, 'error', 5000); },
     info: function(msg) { this.show(msg, 'info'); },
-    warning: function(msg) { this.show(msg, 'warning'); }
+    warning: function(msg) { this.show(msg, 'warning', 8000); }
 };

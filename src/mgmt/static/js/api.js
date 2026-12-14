@@ -2,7 +2,9 @@
  * API client — fetch wrappers for all management endpoints
  */
 var API = (function() {
-    var token = localStorage.getItem('mgmt_token') || '';
+    /* sessionStorage: the token ends with the tab, not with a logout that
+     * never happens, and other tabs do not share it. */
+    var token = sessionStorage.getItem('mgmt_token') || '';
 
     function headers(extra) {
         var h = { 'Content-Type': 'application/json' };
@@ -19,7 +21,7 @@ var API = (function() {
      * setup is just a wrong answer and is left to the form to show. */
     function sessionExpired() {
         token = '';
-        localStorage.removeItem('mgmt_token');
+        sessionStorage.removeItem('mgmt_token');
         PQ.showLogin();
     }
 
@@ -44,12 +46,29 @@ var API = (function() {
     return {
         setToken: function(t) {
             token = t;
-            localStorage.setItem('mgmt_token', t);
+            sessionStorage.setItem('mgmt_token', t);
         },
 
         clearToken: function() {
             token = '';
-            localStorage.removeItem('mgmt_token');
+            sessionStorage.removeItem('mgmt_token');
+        },
+
+        /* Toast for a save the server accepted (2xx). When the change could
+         * not be written to the configuration file (no --config, file not
+         * writable) the answer has "saved": false and a "warning" that says
+         * how to keep it: that is shown instead of a success. */
+        notifySaved: function(r, done) {
+            r = r || {};
+            if (r.restart_required) PQ.showRestartBanner();
+            if (r.saved === false || r.warning) {
+                Toast.warning(r.warning || 'Applied to the running server, but not saved: ' +
+                              'the change is lost at the next restart.');
+            } else if (r.restart_required) {
+                Toast.warning('Saved. Restart required to apply.');
+            } else {
+                Toast.success(done);
+            }
         },
 
         getToken: function() { return token; },

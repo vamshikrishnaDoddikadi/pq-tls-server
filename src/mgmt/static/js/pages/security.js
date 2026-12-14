@@ -33,7 +33,7 @@ var SecurityPage = {
             '<div class="form-group"><label>Burst Capacity</label>' +
             '<input type="number" id="rlBurst" value="' + (rl.burst || 0) + '"></div>' +
             '</div>' +
-            '<button class="btn btn-success" onclick="SecurityPage.saveRateLimit()">Apply Rate Limit</button>' +
+            '<button class="btn btn-success" data-on-click="SecurityPage.saveRateLimit">Apply Rate Limit</button>' +
             '</div>';
 
         /* ACL */
@@ -49,10 +49,10 @@ var SecurityPage = {
             '<div id="aclTable"></div>' +
             '<div class="inline-flex mt-4">' +
             '<input type="text" id="aclNewEntry" placeholder="192.168.1.0/24" style="width:250px">' +
-            '<button class="btn btn-sm" onclick="SecurityPage.addAclEntry()">Add Entry</button>' +
+            '<button class="btn btn-sm" data-on-click="SecurityPage.addAclEntry">Add Entry</button>' +
             '</div>' +
             '<div class="mt-4">' +
-            '<button class="btn btn-success" onclick="SecurityPage.saveAcl()">Apply ACL</button>' +
+            '<button class="btn btn-success" data-on-click="SecurityPage.saveAcl">Apply ACL</button>' +
             '</div></div>';
 
         document.getElementById('securityContent').innerHTML = html;
@@ -87,12 +87,7 @@ var SecurityPage = {
             per_ip: Form.getInt('rlPerIp'),
             burst: Form.getInt('rlBurst')
         }).then(function(r) {
-            if (r.restart_required) {
-                Toast.warning('Saved. Restart required.');
-                PQ.showRestartBanner();
-            } else {
-                Toast.success('Rate limit applied');
-            }
+            API.notifySaved(r, 'Rate limit applied');
         }).catch(function(e) { Toast.error('Failed to apply rate limit: ' + e.message); });
     },
 
@@ -101,12 +96,7 @@ var SecurityPage = {
             mode: Form.getValue('aclMode'),
             entries: this.aclEntries
         }).then(function(r) {
-            if (r.restart_required) {
-                Toast.warning('Saved. Restart required.');
-                PQ.showRestartBanner();
-            } else {
-                Toast.success('ACL applied');
-            }
+            API.notifySaved(r, 'ACL applied');
         }).catch(function(e) { Toast.error('Failed to apply ACL: ' + e.message); });
     },
 

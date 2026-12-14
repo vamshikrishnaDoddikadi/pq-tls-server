@@ -80,11 +80,12 @@ static long now_ms(void) {
 /* HTTP helpers                                                             */
 /* ======================================================================== */
 
-/* The dashboard builds some markup with inline event handlers, hence
- * 'unsafe-inline' for scripts; everything else is locked to this origin
- * (all assets, Chart.js included, are embedded; fonts are system fonts),
- * and framing / plugins / foreign form targets are refused. */
-#define MGMT_CSP "default-src 'self'; script-src 'self' 'unsafe-inline'; " \
+/* Scripts only from this origin, no inline script: the dashboard names its
+ * event handlers in data-on-* attributes and binds them from its own
+ * script. Inline style attributes are still used. Everything is locked to
+ * this origin (all assets, Chart.js included, are embedded; fonts are
+ * system fonts), and framing / plugins / foreign form targets are refused. */
+#define MGMT_CSP "default-src 'self'; script-src 'self'; " \
                  "style-src 'self' 'unsafe-inline'; " \
                  "font-src 'self'; img-src 'self' data:; " \
                  "connect-src 'self'; object-src 'none'; base-uri 'none'; " \

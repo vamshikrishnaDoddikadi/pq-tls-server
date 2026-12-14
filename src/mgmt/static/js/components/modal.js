@@ -19,7 +19,7 @@ var Modal = {
             '<h3>' + escHtml(title) + '</h3>' +
             '<p style="color:var(--text-secondary);margin-bottom:16px">' + escHtml(message) + '</p>' +
             '<div class="modal-footer">' +
-            '<button class="btn" onclick="Modal.hide()">Cancel</button>' +
+            '<button class="btn" data-on-click="Modal.hide">Cancel</button>' +
             '<button class="btn btn-danger" id="modalConfirmBtn">Confirm</button>' +
             '</div>'
         );
