@@ -7,19 +7,24 @@ Usage: proxy_backend.py MODE PORT LOGFILE
           Content-Length and chunked request bodies, keep-alive like Go or
           Node. Every request it parses is appended to LOGFILE as one JSON
           line {"method", "target", "headers": [[name, value], ...]}.
-            CONNECT          -> 405, connection kept open
+            CONNECT          -> 200 with a body, connection kept open as
+                                plain HTTP (like a Go catch-all handler)
             /ws + Upgrade    -> 101, then echoes bytes
             /sleep?ms=N      -> 200 after N ms
             /close           -> closes without answering
             /hang            -> never answers
+            /partial         -> head and part of the body, then hangs
+            /big?n=N         -> 200 with an N-byte body
             /chunked         -> 200 with a chunked body and a trailer
             anything else    -> 200 "conn=<n> <method> <target>"
+          HEAD responses carry no body.
   pyhttp  Python http.server (it tolerates leading whitespace before the
           request line); logs requests like rfc.
   count   reads until EOF, then appends {"bytes": N} to LOGFILE.
   echo    TCP echo; passes the client's half-close on after echoing.
   banner  sends "BANNER\\n", half-closes, reads until EOF, then appends
           {"bytes": N} to LOGFILE.
+  source  sends 16 MiB, then closes.
 """
 import http.server, itertools, json, socket, socketserver, sys, threading, time
 from urllib.parse import parse_qs, urlparse
@@ -58,8 +63,9 @@ class Conn:
         d, self.buf = self.buf[:n], self.buf[n:]
         return d
 
-    def send(self, code, reason, body=b""):
-        self.s.sendall(b"HTTP/1.1 %d %s\r\nContent-Length: %d\r\n\r\n" % (code, reason, len(body)) + body)
+    def send(self, code, reason, body=b"", head=False):
+        self.s.sendall(b"HTTP/1.1 %d %s\r\nContent-Length: %d\r\n\r\n" % (code, reason, len(body))
+                       + (b"" if head else body))
 
     def serve(self):
         while True:
@@ -99,7 +105,7 @@ class Conn:
             log({"method": method, "target": target, "headers": headers})
             u = urlparse(target)
             if method == "CONNECT":
-                self.send(405, b"Method Not Allowed")
+                self.send(200, b"OK", b"hello\n")
             elif u.path == "/ws" and any(k == "upgrade" for k, _ in low):
                 self.s.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
                                b"Connection: Upgrade\r\n\r\n" + self.buf)
@@ -115,11 +121,22 @@ class Conn:
                 return
             elif u.path == "/hang":
                 time.sleep(3600)
+            elif u.path == "/partial":
+                self.s.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
+                time.sleep(3600)
+            elif u.path == "/big":
+                n = int(parse_qs(u.query)["n"][0])
+                self.s.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % n)
+                while n > 0:
+                    k = min(n, 65536)
+                    self.s.sendall(b"b" * k)
+                    n -= k
             elif u.path == "/chunked":
                 self.s.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
                                b"5;x=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: 1\r\n\r\n")
             else:
-                self.send(200, b"OK", b"conn=%d %s %s\n" % (self.cid, method.encode(), target.encode()))
+                self.send(200, b"OK", b"conn=%d %s %s\n" % (self.cid, method.encode(), target.encode()),
+                          head=method == "HEAD")
 
 
 class PyHandler(http.server.BaseHTTPRequestHandler):
@@ -172,6 +189,9 @@ def handle(s):
                     break
                 n += len(d)
             log({"bytes": n})
+        elif MODE == "source":
+            for _ in range(256):
+                s.sendall(b"s" * 65536)
     except Exception:
         pass
     finally:

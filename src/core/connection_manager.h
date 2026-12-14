@@ -115,7 +115,7 @@ typedef struct {
     atomic_long       acl_unlogged;            /* refusals not yet in the log */
     atomic_long       rate_limited_unlogged;
     atomic_long       rejected_overload;       /* max_connections reached */
-    atomic_long       bad_requests;            /* 400/408/431 sent by the proxy */
+    atomic_long       bad_requests;            /* 400/405/408/431 sent by the proxy */
     atomic_long       backend_tls_failures;    /* failed TLS handshakes to backends */
 
     /* Per-instance upstream health (avoids global state) */

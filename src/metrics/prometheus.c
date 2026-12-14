@@ -109,7 +109,7 @@ int pq_prometheus_format(const pq_conn_manager_t *mgr, char *buf, size_t len) {
         "# TYPE pqtls_overload_rejected_total counter\n"
         "pqtls_overload_rejected_total %ld\n"
         "\n"
-        "# HELP pqtls_bad_requests_total Requests rejected by the proxy (400/408/431)\n"
+        "# HELP pqtls_bad_requests_total Requests rejected by the proxy (400/405/408/431)\n"
         "# TYPE pqtls_bad_requests_total counter\n"
         "pqtls_bad_requests_total %ld\n"
         "\n"

@@ -8,7 +8,9 @@
  *
  *   - Client-supplied X-Forwarded-For / X-Forwarded-Proto / X-Forwarded-Host /
  *     X-Forwarded-Port / X-Real-IP / Forwarded and all X-PQ-* headers are
- *     removed, and authoritative values are appended. If the peer is a
+ *     removed (also when spelled with other separators, such as
+ *     X_Forwarded_For or X.Forwarded.For), and authoritative values are
+ *     appended. If the peer is a
  *     configured trusted proxy, its X-Forwarded-* and Forwarded headers are
  *     kept instead: the peer address is appended to X-Forwarded-For and
  *     X-Real-IP is resolved from the chain (see
@@ -21,7 +23,7 @@
  *     or carries parameters, '_' spellings of Content-Length /
  *     Transfer-Encoding, whitespace before the colon, obs-fold, bare CR/LF,
  *     invalid chunk sizes.
- *   - Oversized request heads are rejected with 431.
+ *   - Oversized request heads are rejected with 431, CONNECT with 405.
  *   - Anything that is not an HTTP/1.x request (a first byte that is not a
  *     method character, the h2c prior-knowledge preface "PRI * HTTP/2.0")
  *     is rejected with 400; "h2c" is removed from Upgrade (HTTP2-Settings is
@@ -30,9 +32,9 @@
  * The backend's responses are followed too (status line, Content-Length /
  * chunked / close-delimited bodies, 1xx, HEAD, 204, 304), so the relay knows
  * whether a request is still unanswered (graceful drain, 502/504) and the
- * answer to an Upgrade/CONNECT request is told apart from the answers to
- * requests pipelined before it. Only a successful Upgrade (101) or CONNECT
- * (2xx) exchange switches the connection to a byte-for-byte relay.
+ * answer to an Upgrade request is told apart from the answers to requests
+ * pipelined before it. Only a successful Upgrade (101) switches the
+ * connection to a byte-for-byte relay.
  *
  * @author Vamshi Krishna Doddikadi
  */
@@ -55,6 +57,7 @@ typedef enum {
     PQ_RW_OK          = 0,
     PQ_RW_EMIT_FAILED = -1,   /**< emit callback reported an I/O error */
     PQ_RW_BAD_REQUEST = 400,  /**< malformed / ambiguous request         */
+    PQ_RW_METHOD_NOT_ALLOWED = 405, /**< CONNECT                         */
     PQ_RW_TOO_LARGE   = 431,  /**< request head exceeds PQ_RW_MAX_HEAD   */
 } pq_rw_status_t;
 
@@ -106,20 +109,38 @@ int pq_http_rewriter_feed(pq_http_rewriter_t *rw, const unsigned char *in,
                           size_t len, pq_rw_emit_fn emit, void *ctx);
 
 /**
+ * After feed() rejected a request (400/405/431): if every byte emitted for
+ * the rejected request (its head and part of its body; none if its head was
+ * rejected) is among the last @p buffered bytes emitted, which the caller
+ * has not sent yet, the request is no longer counted as forwarded and the
+ * number of those bytes is returned: the caller drops them from the end of
+ * its buffer, sends the rest, and may answer the rejection once every
+ * earlier request is answered. Returns -1 if part of the request may have
+ * reached the backend.
+ */
+long pq_http_rewriter_retract(pq_http_rewriter_t *rw, size_t buffered);
+
+/**
  * Feed every byte the backend sent (after it was relayed to the client), so
  * responses are matched to requests. When the response to a pending
- * Upgrade/CONNECT request is complete, a "101" (Upgrade) or "2xx" (CONNECT)
- * switches the connection to byte-for-byte relaying and anything else
- * resumes HTTP parsing; client bytes buffered while waiting are then
- * processed via @p emit. A response stream that cannot be followed
- * (malformed, or a response nobody asked for) never opens a tunnel.
+ * Upgrade request is complete, a "101" switches the connection to
+ * byte-for-byte relaying and anything else resumes HTTP parsing; client
+ * bytes buffered while waiting are then processed via @p emit. A response
+ * stream that cannot be followed (malformed, or a response nobody asked
+ * for) never opens a tunnel.
  */
 int pq_http_rewriter_on_response(pq_http_rewriter_t *rw, const unsigned char *data,
                                  size_t len, pq_rw_emit_fn emit, void *ctx);
 
 /** 1 from the first byte of a request head (including empty lines before
- *  the request line) until the head is complete (used for header timeouts). */
+ *  the request line) until the head is complete, while the backend owes no
+ *  response: the time the client takes to send a head (header timeouts).
+ *  Empty lines after a request, while its answer is awaited, do not count. */
 int pq_http_rewriter_in_head(const pq_http_rewriter_t *rw);
+
+/** While a request body (or chunked trailer) is being received: the bytes
+ *  of it received so far; otherwise -1 (for the body rate check). */
+long long pq_http_rewriter_body_received(const pq_http_rewriter_t *rw);
 
 /**
  * Requests forwarded that have no complete final response yet, or -1 while
@@ -138,7 +159,7 @@ unsigned long pq_http_rewriter_response_count(const pq_http_rewriter_t *rw);
  *  responses cannot be followed; idle time then decides). For graceful drain. */
 int pq_http_rewriter_idle(const pq_http_rewriter_t *rw);
 
-/** 1 while waiting for the backend's answer to an Upgrade/CONNECT request;
+/** 1 while waiting for the backend's answer to an Upgrade request;
  *  the caller should stop reading from the client until it arrives. */
 int pq_http_rewriter_awaiting_response(const pq_http_rewriter_t *rw);
 

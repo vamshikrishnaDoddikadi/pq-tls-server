@@ -1158,7 +1158,12 @@ static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
         atomic_fetch_add(&mgr->bad_requests, 1);
         LOG_WARN(mgr, "Rejected request from %s:%u with HTTP %d",
                  conn.client_addr, conn.client_port, result.http_status);
+    } else if (result.unsent_status) {
+        LOG_INFO(mgr, "Closed %s:%u: HTTP %d not sent, the backend owed or was sending a response",
+                 conn.client_addr, conn.client_port, result.unsent_status);
     }
+    if (result.force_closed)
+        LOG_INFO(mgr, "Closed %s:%u: drain timeout", conn.client_addr, conn.client_port);
     if (result.upstream_status) {
         LOG_WARN(mgr, "Backend %s:%u %s: answered %s:%u with HTTP %d", up.host, up.port,
                  result.upstream_status == 504 ? "did not answer in time"
