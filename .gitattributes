@@ -1,0 +1,15 @@
+# Line endings that must not depend on the checkout (Git for Windows
+# defaults to core.autocrlf=true): bash and env fail on CRLF scripts, and
+# the build compares src/mgmt/static_assets.c byte for byte with what
+# tools/embed_assets.sh generates from src/mgmt/static.
+*.sh                     text eol=lf
+*.py                     text eol=lf
+scripts/deps.env         text eol=lf
+Dockerfile               text eol=lf
+Makefile                 text eol=lf
+etc/**                   text eol=lf
+src/mgmt/static_assets.c text eol=lf
+# Embedded as they are (some of these files are committed with CRLF)
+src/mgmt/static/**       -text
+# The Windows launchers (cmd.exe)
+*.bat                    text eol=crlf

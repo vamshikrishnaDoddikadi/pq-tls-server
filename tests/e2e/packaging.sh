@@ -8,7 +8,8 @@
 #
 # Sections (PKG_SECTIONS="a b ..." selects; a selected section whose tools
 # are missing FAILS, while by default it is SKIPPED):
-#   modes     scripts the docs run directly are executable in git
+#   modes     scripts the docs run directly are executable in git; a
+#             core.autocrlf=true checkout keeps LF scripts and current assets
 #   gencerts  scripts/gen-certs.sh output, modes and --group
 #   pq        the server negotiates X25519MLKEM768 with a PQ client
 #             (E2E_REQUIRE_PQ=1: no PQ-capable openssl CLI = FAIL)
@@ -178,6 +179,13 @@ if want modes; then
         nonexec=$(git -C "$ROOT" ls-files -s -- 'scripts/*.sh' 'tools/*.sh' 'tests/e2e/*.sh' |
                   awk '$1 != "100755" {print $4}' | tr '\n' ' ')
         check "scripts the docs run are executable in git (${nonexec:-all 100755})" '[ -z "$nonexec" ]'
+        # A Windows checkout (core.autocrlf=true) of the committed tree
+        git -c core.autocrlf=true clone -q "$ROOT" crlf >/dev/null 2>&1
+        crs=$(cd crlf 2>/dev/null && git ls-files -z '*.sh' '*.py' scripts/deps.env Dockerfile |
+              xargs -0 grep -l $'\r' | tr '\n' ' ')
+        check "core.autocrlf=true checkout: scripts keep LF (${crs:-no CRLF})" '[ -d crlf ] && [ -z "$crs" ]'
+        check "core.autocrlf=true checkout: static_assets.c matches src/mgmt/static (--check)" \
+            'bash crlf/tools/embed_assets.sh --check >/dev/null 2>&1'
     else
         missing "file modes (not a git checkout)"
     fi

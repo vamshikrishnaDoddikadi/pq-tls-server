@@ -6,6 +6,7 @@ on:
     tags: ['v*']
   pull_request:
     branches: [master, main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -36,16 +37,21 @@ jobs:
             build_type: Debug
             provider: false
             cflags: ""
-            container: debian:trixie
+            container:
+              image: debian:trixie
+              options: --shm-size=1g   # headless Chromium (frontend.sh)
 
     steps:
-      - name: Install build dependencies (Debian container)
+      # The e2e suites need curl, python3, the openssl CLI, ss (tls.sh) and
+      # a headless browser (frontend.sh); the Ubuntu runner has them all,
+      # Google Chrome included.
+      - name: Install build and test dependencies (Debian container)
         if: matrix.container
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build git ca-certificates curl xxd \
-            libssl-dev pkg-config python3 openssl
+            build-essential cmake ninja-build git ca-certificates curl \
+            libssl-dev pkg-config python3 openssl iproute2 chromium
 
       - uses: actions/checkout@v4
 
@@ -54,13 +60,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build libssl-dev pkg-config xxd
+            build-essential cmake ninja-build libssl-dev pkg-config
 
       - name: Cache pinned dependencies
         uses: actions/cache@v4
         with:
           path: vendor
-          key: deps-${{ matrix.container || 'ubuntu-24.04' }}-provider-${{ matrix.provider }}-${{ hashFiles('scripts/deps.env', 'scripts/build-deps.sh') }}
+          key: deps-${{ matrix.container.image || 'ubuntu-24.04' }}-provider-${{ matrix.provider }}-${{ hashFiles('scripts/deps.env', 'scripts/build-deps.sh') }}
 
       - name: Build pinned dependencies (liboqs, oqs-provider)
         run: scripts/build-deps.sh ${{ !matrix.provider && '--no-provider' || '' }}
@@ -70,8 +76,10 @@ jobs:
           . scripts/deps.env
           echo "$CHARTJS_SHA256  src/mgmt/static/vendor/chart.min.js" | sha256sum -c -
 
-      - name: Embed dashboard assets
-        run: bash tools/embed_assets.sh
+      # The build checks it too: src/mgmt/static_assets.c is committed and
+      # must match src/mgmt/static (regenerate with tools/embed_assets.sh).
+      - name: Committed dashboard assets are current
+        run: bash tools/embed_assets.sh --check
 
       - name: Build
         run: |
@@ -83,25 +91,28 @@ jobs:
       - name: Unit tests
         run: ctest --test-dir build --output-on-failure
 
-      - name: End-to-end tests (real PQ handshakes)
+      # Every tests/e2e/*.sh suite, with real PQ handshakes (through
+      # oqs-provider on the OpenSSL 3.0 legs). E2E_REQUIRE_PQ and
+      # E2E_REQUIRE_BROWSER turn "no PQ-capable openssl CLI" and "no headless
+      # browser" into failures instead of skips. packaging.sh also builds
+      # with the Makefile and checks cmake --install, the systemd unit, the
+      # helper scripts and (with helm) the chart.
+      - name: End-to-end suites (tests/e2e/*.sh)
+        env:
+          E2E_REQUIRE_PQ: "1"
+          E2E_REQUIRE_BROWSER: "1"
         run: |
           if [ "${{ matrix.provider }}" = "true" ]; then
             export OPENSSL_MODULES="$PWD/vendor/oqs-provider/build/lib"
           fi
           export LD_LIBRARY_PATH="$PWD/vendor/liboqs/lib"
-          tests/e2e/e2e.sh build/bin/pq-tls-server
-
-      # Fails (instead of skipping) when no post-quantum handshake happened,
-      # e.g. with a wrong OPENSSL_MODULES on the OpenSSL 3.0 legs. Also
-      # checks cmake --install, the systemd unit, the helper scripts and
-      # (where helm is installed) the Helm chart.
-      - name: Packaging checks (a PQ handshake is required)
-        run: |
-          if [ "${{ matrix.provider }}" = "true" ]; then
-            export OPENSSL_MODULES="$PWD/vendor/oqs-provider/build/lib"
-          fi
-          export LD_LIBRARY_PATH="$PWD/vendor/liboqs/lib"
-          E2E_REQUIRE_PQ=1 tests/e2e/packaging.sh build/bin/pq-tls-server
+          failed=""
+          for t in tests/e2e/*.sh; do
+            echo "::group::$t"
+            timeout 1800 "$t" build/bin/pq-tls-server || failed="$failed $t"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then echo "::error::failed:$failed"; exit 1; fi
 
       - name: Benchmark smoke test
         run: ./build/bin/pq-tls-server benchmark --iterations 20
@@ -114,6 +125,18 @@ jobs:
           path: |
             build/bin/pq-tls-server
             vendor/liboqs/lib/liboqs.so*
+
+  # scripts/install.sh as README/INSTALL describe it, in Debian 13 and
+  # Ubuntu 24.04 containers (needs the network; release tags and manual runs).
+  install-script:
+    name: scripts/install.sh (Debian 13, Ubuntu 24.04)
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    needs: build-test
+    steps:
+      - uses: actions/checkout@v4
+      - name: install.sh in containers
+        run: PKG_SECTIONS=install tests/e2e/packaging.sh
 
   static-analysis:
     name: Static analysis (cppcheck)
