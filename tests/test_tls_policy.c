@@ -13,6 +13,7 @@
 #include <openssl/ssl.h>
 
 #include "../src/core/tls_policy.h"
+#include "../src/core/server_config.h"
 
 #define TEST(name) static void name(void)
 #define ASSERT(cond) do { \
@@ -61,19 +62,21 @@ TEST(test_group_is_pq) {
 }
 
 TEST(test_resolve_drops_unknown_and_aliases) {
-    char out[512], dropped[512];
+    char out[512];
     /* This exact list (from the crypto registry) used to be rejected as a
      * whole by OpenSSL because P-256 == prime256v1, silently disabling PQ. */
+    pq_tls_dropped_t why;
     int n = pq_tls_resolve_groups("X25519MLKEM768:X25519:prime256v1:P-256:bogus-group",
-                                  0, out, sizeof(out), dropped, sizeof(dropped));
+                                  0, out, sizeof(out), &why);
     ASSERT(n >= 2);
     ASSERT(n == list_count(out));
     ASSERT(list_has(out, "X25519"));
     ASSERT(list_has(out, "prime256v1"));
     ASSERT(!list_has(out, "P-256"));          /* alias of prime256v1 */
     ASSERT(!list_has(out, "bogus-group"));
-    ASSERT(list_has(dropped, "bogus-group"));
-    ASSERT(list_has(dropped, "P-256"));
+    ASSERT(list_has(why.unsupported, "bogus-group"));
+    ASSERT(list_has(why.duplicate, "P-256"));      /* reported as an alias, */
+    ASSERT(!list_has(why.unsupported, "P-256"));   /* not as unsupported    */
 
     /* whatever was kept must be accepted by OpenSSL as a whole */
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
@@ -85,36 +88,100 @@ TEST(test_resolve_drops_unknown_and_aliases) {
 
 TEST(test_resolve_verbatim_when_valid) {
     char out[256];
-    int n = pq_tls_resolve_groups("X25519:P-256:secp384r1", 0, out, sizeof(out), NULL, 0);
+    int n = pq_tls_resolve_groups("X25519:P-256:secp384r1", 0, out, sizeof(out), NULL);
     ASSERT(n == 3);
     ASSERT(strcmp(out, "X25519:P-256:secp384r1") == 0);
     /* aliases are removed even where OpenSSL itself would accept them */
-    n = pq_tls_resolve_groups("secp256r1:X25519:P-256", 0, out, sizeof(out), NULL, 0);
+    n = pq_tls_resolve_groups("secp256r1:X25519:P-256", 0, out, sizeof(out), NULL);
     ASSERT(n == 2);
     ASSERT(strcmp(out, "secp256r1:X25519") == 0);
     PASS("test_resolve_verbatim_when_valid");
 }
 
 TEST(test_resolve_pq_only) {
-    char out[256], dropped[256];
-    int n = pq_tls_resolve_groups("X25519MLKEM768:X25519:P-256", 1, out, sizeof(out),
-                                  dropped, sizeof(dropped));
+    char out[256];
+    pq_tls_dropped_t why;
+    int n = pq_tls_resolve_groups("X25519MLKEM768:X25519:P-256", 1, out, sizeof(out), &why);
     ASSERT(n >= 0);
     ASSERT(!list_has(out, "X25519"));
     ASSERT(!list_has(out, "P-256"));
-    ASSERT(list_has(dropped, "X25519"));
+    ASSERT(list_has(why.classical, "X25519"));
+    ASSERT(!list_has(why.unsupported, "X25519"));
     if (n > 0) ASSERT(pq_tls_groups_have_pq(out));
     PASS("test_resolve_pq_only");
 }
 
 TEST(test_resolve_empty_and_errors) {
     char out[64];
-    ASSERT(pq_tls_resolve_groups("", 0, out, sizeof(out), NULL, 0) == 0);
+    ASSERT(pq_tls_resolve_groups("", 0, out, sizeof(out), NULL) == 0);
     ASSERT(out[0] == '\0');
-    ASSERT(pq_tls_resolve_groups("nope:also-nope", 0, out, sizeof(out), NULL, 0) == 0);
-    ASSERT(pq_tls_resolve_groups(NULL, 0, out, sizeof(out), NULL, 0) == -1);
-    ASSERT(pq_tls_resolve_groups("X25519", 0, NULL, 0, NULL, 0) == -1);
+    ASSERT(pq_tls_resolve_groups("nope:also-nope", 0, out, sizeof(out), NULL) == 0);
+    ASSERT(pq_tls_resolve_groups(NULL, 0, out, sizeof(out), NULL) == -1);
+    ASSERT(pq_tls_resolve_groups("X25519", 0, NULL, 0, NULL) == -1);
     PASS("test_resolve_empty_and_errors");
+}
+
+/* OpenSSL >= 3.5 group syntax ('/' tuples, '*' key-share prefixes)? */
+static int new_syntax(void) {
+    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    int ok = SSL_CTX_set1_groups_list(ctx, "*X25519/P-256") == 1;
+    SSL_CTX_free(ctx);
+    return ok;
+}
+
+static int supported(const char *group) {
+    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    int ok = SSL_CTX_set1_groups_list(ctx, group) == 1;
+    SSL_CTX_free(ctx);
+    return ok;
+}
+
+TEST(test_resolve_tuples) {
+    char out[256];
+    pq_tls_dropped_t why;
+    const int tuples = new_syntax();
+
+    /* A group removed from a tuple keeps the tuple boundary; on OpenSSL
+     * < 3.5 the list degrades to a plain colon-separated one. */
+    int n = pq_tls_resolve_groups("X25519/bogus:P-256", 0, out, sizeof(out), &why);
+    ASSERT(n == 2);
+    ASSERT(strcmp(out, tuples ? "X25519/P-256" : "X25519:P-256") == 0);
+    ASSERT(strcmp(why.unsupported, "bogus") == 0);
+
+    /* Prefixes are kept where OpenSSL understands them, and an unknown
+     * "?optional" entry is reported instead of silently skipped. */
+    n = pq_tls_resolve_groups("*X25519:?bogus:P-256", 0, out, sizeof(out), &why);
+    ASSERT(n == 2);
+    ASSERT(strcmp(out, tuples ? "*X25519:P-256" : "X25519:P-256") == 0);
+    ASSERT(strcmp(why.unsupported, "bogus") == 0);
+    ASSERT(why.duplicate[0] == '\0' && why.classical[0] == '\0');
+
+    /* The default list is used verbatim where tuples exist, and resolves
+     * to a valid list everywhere. */
+    n = pq_tls_resolve_groups(PQ_DEFAULT_TLS_GROUPS, 0, out, sizeof(out), &why);
+    ASSERT(n >= 2);
+    if (tuples && supported("X25519MLKEM768") && supported("SecP256r1MLKEM768"))
+        ASSERT(strcmp(out, PQ_DEFAULT_TLS_GROUPS) == 0);
+    ASSERT(supported(out));
+    ASSERT(!strchr(out, '/') || tuples);
+
+    /* require_pq keeps the PQ tuple and drops the classical one. */
+    if (supported("X25519MLKEM768") && supported("SecP256r1MLKEM768")) {
+        n = pq_tls_resolve_groups("X25519MLKEM768/X25519:SecP256r1MLKEM768:P-256", 1,
+                                  out, sizeof(out), &why);
+        ASSERT(n == 2);
+        ASSERT(strcmp(out, tuples ? "X25519MLKEM768/SecP256r1MLKEM768"
+                                  : "X25519MLKEM768:SecP256r1MLKEM768") == 0);
+        ASSERT(strcmp(why.classical, "X25519:P-256") == 0);
+    }
+
+    /* DEFAULT (OpenSSL >= 3.5) includes X25519MLKEM768 when available. */
+    if (supported("DEFAULT")) {
+        n = pq_tls_resolve_groups("DEFAULT", 0, out, sizeof(out), &why);
+        ASSERT(n == 1 && strcmp(out, "DEFAULT") == 0);
+        ASSERT(pq_tls_groups_have_pq("DEFAULT") == supported("X25519MLKEM768"));
+    }
+    PASS("test_resolve_tuples");
 }
 
 TEST(test_alpn_select) {
@@ -139,6 +206,7 @@ int run_tls_policy_tests(void) {
     test_resolve_verbatim_when_valid();
     test_resolve_pq_only();
     test_resolve_empty_and_errors();
+    test_resolve_tuples();
     test_alpn_select();
     return 0;
 }

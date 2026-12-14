@@ -191,11 +191,8 @@ void pq_server_config_defaults(pq_server_config_t *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     safe_copy(cfg->bind_address, "0.0.0.0", sizeof(cfg->bind_address));
     cfg->listen_port = 8443;
-    /* Hybrid PQ groups first (IETF draft-ietf-tls-ecdhe-mlkem), then
-     * classical fallbacks. Groups the loaded providers do not support are
-     * skipped at startup. */
-    safe_copy(cfg->tls_groups, "X25519MLKEM768:SecP256r1MLKEM768:X25519:P-256",
-              sizeof(cfg->tls_groups));
+    /* Groups the loaded providers do not support are skipped at startup. */
+    safe_copy(cfg->tls_groups, PQ_DEFAULT_TLS_GROUPS, sizeof(cfg->tls_groups));
     cfg->require_pq = 0;
     cfg->tls_min_version = 0x0304; /* TLS 1.3 */
     cfg->session_cache_size = 20000;
@@ -638,7 +635,7 @@ void pq_server_config_print(const pq_server_config_t *cfg) {
     if (cfg->ocsp_response_file[0])
         printf("  OCSP staple:  %s\n", cfg->ocsp_response_file);
     printf("  Client auth:  %s\n", cfg->require_client_auth ? "required" : "off");
-    printf("  TLS groups:   %s\n", cfg->tls_groups[0] ? cfg->tls_groups : "(crypto registry)");
+    printf("  TLS groups:   %s\n", cfg->tls_groups[0] ? cfg->tls_groups : PQ_DEFAULT_TLS_GROUPS " (default)");
     printf("  Require PQ:   %s\n", cfg->require_pq ? "yes" : "no");
     printf("  Min TLS ver:  %s\n", cfg->tls_min_version == 0x0304 ? "1.3" : "1.2");
     printf("  Session cache: %d\n", cfg->session_cache_size);

@@ -166,6 +166,10 @@ print("%.1f" % (time.monotonic() - t0))
 PY
 
 HAVE_PQ=0
+openssl_ge_35() {
+    local v; v=$(openssl version | awk '{ print $2 }')
+    [ "$(printf '%s\n3.5.0\n' "$v" | sort -V | head -1)" = 3.5.0 ]
+}
 # pq_probe PORT: does the openssl CLI negotiate X25519MLKEM768 with the server?
 pq_probe() { [ "$HAVE_PQ" = 1 ] || { [ "$(sgroup "$1" -groups X25519MLKEM768)" = X25519MLKEM768 ] && HAVE_PQ=1; }; }
 
@@ -218,6 +222,83 @@ else
     bad "server for the require_pq test did not start"; cat rpq.log
 fi
 stop "$RPQ"
+
+# --- key exchange groups ---------------------------------------------------
+echo "== key exchange groups"
+P=$((PORT + 4)) HP=$((PORT + 5))
+{ conf "$P"; health "$HP"; } >groups.conf
+start groups; GS=$SRV
+if wait_port "$P"; then
+    pq_probe "$P"
+    if openssl_ge_35; then want="X25519MLKEM768:SecP256r1MLKEM768/X25519:P-256"
+    else want="X25519MLKEM768:SecP256r1MLKEM768:X25519:P-256"; fi   # no tuples before 3.5
+    check "default groups: PQ groups in their own preference tuple" \
+        'grep -q "TLS key exchange groups: $want\$" groups.log'
+    got=$(sgroup "$P" -groups X25519)
+    check "classical-only client still served ($got)" '[ "$got" = X25519 ]'
+    if [ "$HAVE_PQ" = 1 ]; then
+        got=$(sgroup "$P" -groups X25519:X25519MLKEM768)
+        check "PQ-capable client sending an X25519 key share ends on PQ ($got)" '[ "$got" = X25519MLKEM768 ]'
+        got=$(sgroup "$P" -groups P-256:SecP256r1MLKEM768)
+        check "PQ-capable client sending a P-256 key share ends on PQ ($got)" '[ "$got" = SecP256r1MLKEM768 ]'
+    else
+        skip "key-share preference checks (no PQ-capable openssl CLI)"
+    fi
+else
+    bad "server with the default groups did not start"; cat groups.log
+fi
+stop "$GS"
+
+# gstart NAME GROUPS_LINE: start a server with that [tls] line on PORT+6
+gstart() {
+    conf $((PORT + 6)) "$2" >"$1.conf"
+    start "$1"
+    wait_port $((PORT + 6)) || { bad "server $1 did not start"; cat "$1.log"; }
+}
+gstart gempty "groups ="
+if [ "$HAVE_PQ" = 1 ]; then
+    got=$(sgroup $((PORT + 6)) -groups SecP256r1MLKEM768)
+    check "empty groups = the documented default, SecP256r1MLKEM768 offered ($got)" \
+        '[ "$got" = SecP256r1MLKEM768 ]'
+else
+    check "empty groups = the documented default" 'grep -q "groups: X25519MLKEM768:SecP256r1MLKEM768" gempty.log'
+fi
+stop "$SRV"
+
+gstart gdup "groups = X25519:P-256:prime256v1"
+check "alias listed twice: reported as such, not as unsupported" \
+    'grep -q "Skipping TLS groups prime256v1: the same group is already listed" gdup.log &&
+     ! grep -q "not supported\|oqs-provider not available" gdup.log'
+stop "$SRV"
+
+gstart gopt "groups = ?X25519MLKEM768:?bogus:X25519"
+check "unknown ?optional group reported and not listed as offered" \
+    'grep -q "Skipping TLS groups bogus: not supported" gopt.log && grep "TLS key exchange groups:" gopt.log | grep -qv bogus'
+stop "$SRV"
+
+if [ "$HAVE_PQ" = 1 ]; then
+    conf $((PORT + 6)) "groups = DEFAULT" >gdef.conf
+    health $((PORT + 7)) >>gdef.conf
+    start gdef
+    if wait_port $((PORT + 6)); then
+        got=$(sgroup $((PORT + 6)))
+        avail=$(metric $((PORT + 7)) pqtls_pq_available)
+        check "groups = DEFAULT: PQ negotiated ($got) and reported available ($avail), no false warning" \
+            '[ "$got" = X25519MLKEM768 ] && [ "$avail" = 1 ] && ! grep -q "NOT AVAILABLE" gdef.log'
+    else
+        bad "server with groups = DEFAULT did not start"; cat gdef.log
+    fi
+    stop "$SRV"
+else
+    skip "groups = DEFAULT (no PQ-capable openssl CLI)"
+fi
+
+conf $((PORT + 6)) "groups = X25519:P-256
+require_pq = true" >gnopq.conf
+timeout 10 "$BIN" --config gnopq.conf >gnopq.log 2>&1
+check "require_pq with a classical-only list: refused, the cause named" \
+    'grep -q "no post-quantum key exchange is available.*contains no post-quantum group" gnopq.log &&
+     ! grep -q "use OpenSSL >= 3.5" gnopq.log'
 
 echo
 echo "e2e-tls: $PASS passed, $FAIL failed, $SKIP skipped"

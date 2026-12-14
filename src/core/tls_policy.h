@@ -25,34 +25,44 @@
 int pq_tls_group_is_pq(const char *group_name);
 
 /**
- * Return 1 if the colon-separated group list contains at least one PQ group.
+ * Return 1 if the group list contains at least one PQ group. On OpenSSL
+ * >= 3.5 the keyword DEFAULT counts as PQ when X25519MLKEM768 is available.
  */
 int pq_tls_groups_have_pq(const char *groups);
 
+#define PQ_TLS_DROPPED_MAX 512
+
+/** Entries removed by pq_tls_resolve_groups(), by reason (':'-separated). */
+typedef struct {
+    char unsupported[PQ_TLS_DROPPED_MAX]; /* unknown to the loaded providers */
+    char duplicate[PQ_TLS_DROPPED_MAX];   /* alias of a group listed earlier */
+    char classical[PQ_TLS_DROPPED_MAX];   /* classical, removed by pq_only   */
+} pq_tls_dropped_t;
+
 /**
- * Resolve a colon-separated TLS group list against the currently loaded
- * OpenSSL providers.
+ * Resolve a TLS group list against the currently loaded OpenSSL providers.
  *
- *  - Groups the providers do not support are dropped.
+ *  - Groups the providers do not support are dropped (also "?name" entries,
+ *    which OpenSSL >= 3.5 would otherwise skip without a word).
  *  - Aliases of a group already in the list (e.g. "P-256" after
  *    "prime256v1") are dropped.
  *  - With @p pq_only set, classical groups are dropped as well.
  *
- * OpenSSL >= 3.5 tuple syntax ("a/b:c") and "?"/"*" prefixes are accepted;
- * when the list is valid as-is and @p pq_only is not set it is kept
- * verbatim so the operator's key-share preferences are preserved.
+ * OpenSSL >= 3.5 tuple syntax ("a:b/c:d") and "?"/"*" prefixes are
+ * accepted. A list that is valid as-is is kept verbatim when @p pq_only is
+ * not set. When entries have to be removed, tuple boundaries and prefixes
+ * are kept on OpenSSL >= 3.5; older versions, which do not understand them,
+ * get a plain colon-separated list.
  *
  * @param requested   group list to resolve (may be empty)
  * @param pq_only     1 = keep only post-quantum groups
  * @param out         receives the resolved list ("" if nothing usable)
  * @param out_len     size of @p out
- * @param dropped     optional; receives the groups that were removed
- * @param dropped_len size of @p dropped (0 if @p dropped is NULL)
+ * @param dropped     optional; receives the removed entries by reason
  * @return number of groups in @p out, or -1 on internal error.
  */
 int pq_tls_resolve_groups(const char *requested, int pq_only,
-                          char *out, size_t out_len,
-                          char *dropped, size_t dropped_len);
+                          char *out, size_t out_len, pq_tls_dropped_t *dropped);
 
 /**
  * Name of the key-exchange group negotiated on an established connection.

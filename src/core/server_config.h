@@ -19,6 +19,13 @@
 #define PQ_MAX_ACL        256
 #define PQ_MAX_TRUSTED_PROXIES 64
 
+/* Default TLS key exchange groups: the hybrid post-quantum groups (IETF
+ * draft-ietf-tls-ecdhe-mlkem) in their own preference tuple, then classical
+ * fallbacks. With OpenSSL >= 3.5 a client that supports a PQ group but sends
+ * only a classical key share gets a HelloRetryRequest and ends on PQ; older
+ * versions do not know the '/' tuple separator and get a plain list. */
+#define PQ_DEFAULT_TLS_GROUPS "X25519MLKEM768:SecP256r1MLKEM768/X25519:P-256"
+
 /* ======================================================================== */
 /* ACL mode (mirrors acl.h but avoids circular include)                     */
 /* ======================================================================== */
