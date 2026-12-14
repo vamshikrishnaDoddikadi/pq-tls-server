@@ -104,7 +104,10 @@ typedef struct {
     atomic_long       rejected_non_pq;         /* refused by --require-pq */
 
     /* Rejections */
+    atomic_long       acl_denied;              /* refused by the [acl] */
     atomic_long       rate_limited_connections;
+    atomic_long       acl_unlogged;            /* refusals not yet in the log */
+    atomic_long       rate_limited_unlogged;
     atomic_long       rejected_overload;       /* max_connections reached */
     atomic_long       bad_requests;            /* 400/408/431 sent by the proxy */
     atomic_long       backend_tls_failures;    /* failed TLS handshakes to backends */

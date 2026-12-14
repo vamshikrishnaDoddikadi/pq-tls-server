@@ -3,12 +3,13 @@
  * @brief Multi-client PQ-TLS connection manager
  *
  * Architecture:
- *   - Acceptor threads accept() on the shared listen socket and hand every
+ *   - Acceptor threads accept() on the shared listen socket, refuse clients
+ *     the ACL or the rate limiter turns away, and hand every other
  *     connection to its own thread, bounded by max_connections, so slow or
  *     idle keep-alive clients can never starve the server.
- *   - Connection thread: ACL check -> rate limit -> TLS handshake (bounded by
- *     handshake_timeout) -> PQ policy check -> weighted upstream selection ->
- *     relay (http_proxy.c) -> cleanup.
+ *   - Connection thread: TLS handshake (bounded by handshake_timeout) ->
+ *     PQ policy check -> weighted upstream selection -> relay (http_proxy.c)
+ *     -> cleanup.
  *   - SSL_CTX is swapped under a read-write lock for SIGHUP / API hot-reload;
  *     the live configuration is guarded by config_lock.
  *   - Shutdown stops accepting, lets in-flight connections finish for up to
@@ -773,6 +774,12 @@ static void* health_check_thread(void *arg) {
         /* Periodic rate limiter cleanup */
         pq_rate_limiter_cleanup();
 
+        /* Refusals not reported by the throttled accept-path messages */
+        long refused = atomic_exchange(&mgr->acl_unlogged, 0);
+        if (refused) LOG_INFO(mgr, "ACL: %ld more connection(s) denied", refused);
+        refused = atomic_exchange(&mgr->rate_limited_unlogged, 0);
+        if (refused) LOG_WARN(mgr, "Rate limiter: %ld more connection(s) refused", refused);
+
         for (int s = 0; s < interval_sec && atomic_load(&mgr->running); s++)
             sleep(1);
     }
@@ -821,19 +828,6 @@ static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
     SSL *ssl = NULL;
     SSL *backend_ssl = NULL;
     const char *backend_group = "";
-
-    /* --- ACL check --- */
-    if (!pq_acl_check(conn.client_addr)) {
-        LOG_DEBUG(mgr, "ACL denied connection from %s:%u", conn.client_addr, conn.client_port);
-        goto cleanup;
-    }
-
-    /* --- Rate limiting (before any expensive TLS work) --- */
-    if (!pq_rate_limiter_allow(conn.client_addr)) {
-        atomic_fetch_add(&mgr->rate_limited_connections, 1);
-        LOG_WARN(mgr, "Rate limited %s:%u", conn.client_addr, conn.client_port);
-        goto cleanup;
-    }
 
     atomic_fetch_add(&mgr->active_connections, 1);
     atomic_fetch_add(&mgr->total_connections, 1);
@@ -1049,6 +1043,29 @@ static void* acceptor_thread(void *arg) {
             }
             LOG_ERROR(mgr, "Acceptor %d: accept failed: %s", tid, strerror(errno));
             usleep(10000);
+            continue;
+        }
+
+        /* ACL and rate limit first: refused clients take no slot or thread.
+         * A flood is logged at most once a second, with the count. */
+        char ip[64];
+        uint16_t port;
+        format_peer(&peer, ip, sizeof(ip), &port);
+        if (!pq_acl_check(ip)) {
+            atomic_fetch_add(&mgr->acl_denied, 1);
+            atomic_fetch_add(&mgr->acl_unlogged, 1);
+            LOG_THROTTLED(mgr, 1, "ACL denied %s:%u (%ld connection(s) denied since the "
+                          "last message)", ip, port, atomic_exchange(&mgr->acl_unlogged, 0));
+            close(fd);
+            continue;
+        }
+        if (!pq_rate_limiter_allow(ip)) {
+            atomic_fetch_add(&mgr->rate_limited_connections, 1);
+            atomic_fetch_add(&mgr->rate_limited_unlogged, 1);
+            LOG_THROTTLED(mgr, 2, "Rate limited %s:%u (%ld connection(s) refused since the "
+                          "last message)", ip, port,
+                          atomic_exchange(&mgr->rate_limited_unlogged, 0));
+            close(fd);
             continue;
         }
 
