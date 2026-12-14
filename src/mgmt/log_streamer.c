@@ -15,6 +15,8 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
+#include <poll.h>
+#include <errno.h>
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
@@ -111,8 +113,24 @@ int log_streamer_recent(char *buf, size_t cap, int count) {
     return (int)pos;
 }
 
+/* The client has closed (or reset) its end. Checked on every round, so a
+ * stream that is closed on a quiet server frees its slot within one poll
+ * interval instead of waiting for the next log line to fail a send(). */
+static int peer_gone(int fd) {
+    struct pollfd p = { .fd = fd, .events = POLLIN | POLLRDHUP };
+    if (poll(&p, 1, 0) <= 0) return 0;
+    if (p.revents & (POLLHUP | POLLERR | POLLRDHUP | POLLNVAL)) return 1;
+    char sink[512];                     /* a client has nothing more to send */
+    ssize_t n = recv(fd, sink, sizeof(sink), MSG_DONTWAIT);
+    return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
+#define LOG_SSE_HEARTBEAT_MS 15000      /* keeps proxies with an idle timeout open */
+
 void log_streamer_stream_sse(int client_fd) {
-    if (!atomic_load(&ls.initialized)) {
+    log_entry_t *pending = malloc(sizeof(log_entry_t) * LOG_RING_SIZE);
+    if (!atomic_load(&ls.initialized) || !pending) {
+        free(pending);
         close(client_fd);
         return;
     }
@@ -126,11 +144,13 @@ void log_streamer_stream_sse(int client_fd) {
         "Connection: keep-alive\r\n\r\n";
     send(client_fd, headers, strlen(headers), MSG_NOSIGNAL);
 
+    pthread_mutex_lock(&ls.mutex);
     int last_head = ls.head;
+    pthread_mutex_unlock(&ls.mutex);
+    int quiet_ms = 0;
 
-    while (atomic_load(&ls.running)) {
+    while (atomic_load(&ls.running) && !peer_gone(client_fd)) {
         int batch_count = 0;
-        log_entry_t pending[LOG_RING_SIZE];
 
         /* SECURITY: Read new entries from the ring buffer while holding
          * the mutex, then unlock BEFORE sending data to the client.
@@ -177,10 +197,17 @@ void log_streamer_stream_sse(int client_fd) {
             }
         }
 
+        quiet_ms = batch_count ? 0 : quiet_ms + 500;
+        if (quiet_ms >= LOG_SSE_HEARTBEAT_MS) {     /* SSE comment, ignored by clients */
+            quiet_ms = 0;
+            if (send(client_fd, ": ping\n\n", 8, MSG_NOSIGNAL) <= 0) goto done;
+        }
+
         usleep(500000); /* 500ms poll interval */
     }
 
 done:
+    free(pending);
     close(client_fd);
 }
 
