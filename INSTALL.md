@@ -510,7 +510,7 @@ daemonize = false              # -d; keep it off under systemd
 [logging]
 # file = /var/log/pq-tls-server/pq-tls-server.log   # -l (default: stderr)
 level = info                   # debug, info, warn, error (-v = debug)
-access_log = true              # one CLOSE line per connection
+access_log = true              # one CLOSE line per completed handshake
 json = false                   # -j
 
 [health]

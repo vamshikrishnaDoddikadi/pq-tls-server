@@ -421,26 +421,30 @@ From the fixers' notes; none of these is covered by a test that would fail:
 - Not built or run: OpenSSL 3.2–3.4; the GitHub Actions workflow itself
   (Google Chrome's sandbox on the real runner and the Debian leg's container
   options are untested).
-- A container emulation of the CI legs on this tree (Ubuntu 24.04 with
-  OpenSSL 3.0.13 + oqs-provider, Debian 13 with OpenSSL 3.5.10) passed every
-  suite except three checks, so the workflow would not pass yet: `tls.sh` "a
-  renewed certificate is loaded on SIGHUP although the file cannot be used"
-  on OpenSSL 3.0 (the check's own client offers no post-quantum group there
-  and could not connect to the `require_pq` server it tests, so it read no
-  certificate); `packaging.sh` "Makefile: make test and make test-registry
-  pass, the plugin loader tests run (rc=0)" on every leg (a direct `make test
-  test-registry` in the Ubuntu container passed); and once `mgmt-server.sh`
-  "...while the throttled address stays throttled" (Debug, OpenSSL 3.0). The
-  causes were not settled when this was written.
+- A container emulation of the CI legs (the workflow's steps run in
+  `ubuntu:24.04` with OpenSSL 3.0.13 + oqs-provider, Debug and Release
+  `-Werror`, and in `debian:trixie` with OpenSSL 3.5.10 and Chromium, Debug)
+  passed every step: 867 checks passed, 0 failed, 25 skipped on Ubuntu; 491
+  passed, 0 failed, 7 skipped on Debian. Skipped there: the Docker, compose,
+  Helm and `systemd-analyze` sections (no Docker or systemd inside the
+  containers; the Docker sections passed in a separate run on the host),
+  the browser checks on Ubuntu (no Chrome in that image), checks that need
+  OpenSSL 3.5 features on 3.0 (preference tuples, ML-DSA in the CLI,
+  `DEFAULT` with PQ), git file modes (an exported tree), and on the Debug
+  Ubuntu leg the check "...while the throttled address stays throttled",
+  because 300 logins with the deliberately slow password hash took 338 s,
+  longer than the 300 s lockout. Three checks that failed in the first
+  emulation were test problems and are fixed (an OpenSSL 3.0 client offering
+  no PQ group to a `require_pq` server, a log pattern, the lockout timing).
 - Helm with `persistence.existingClaim`: the chart's configuration seeds the
   volume only on the first start; later value changes need the file on the
   volume deleted.
 
 Final test run of the merged tree (Release build, OpenSSL 3.6.3): both unit
 test programs pass (19 suites in `pq-tls-tests`, and `pq-tls-registry-tests`),
-and the nine end-to-end suites report 525 checks passed, 0 failed, 0 skipped
+and the nine end-to-end suites report 526 checks passed, 0 failed, 0 skipped
 (`crypto-bench.sh` 78, `e2e.sh` 32, `frontend.sh` 70, `mgmt-api.sh` 79,
-`mgmt-server.sh` 86, `packaging.sh` 48, `proxy.sh` 53, `security.sh` 16,
+`mgmt-server.sh` 87, `packaging.sh` 48, `proxy.sh` 53, `security.sh` 16,
 `tls.sh` 63). The ASan/UBSan Debug build gave the same counts with no
 sanitizer report. The `docker`, `compose`, `helm-pod` and `install` sections
 of `packaging.sh` need Docker and were not part of that run; a separate run of

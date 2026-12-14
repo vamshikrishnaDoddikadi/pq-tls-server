@@ -37,7 +37,7 @@ In `http` mode (the default) every request forwarded to the backend carries `X-F
 - **Safe Header Forwarding** — Streaming HTTP/1.1 rewriter strips spoofed forwarding headers on every keep-alive request and answers ambiguous or non-HTTP input with `400` (CL+TE, obs-fold, bad chunking, framing headers spelled with another separator such as `Content_Length` or `Content.Length`, transfer codings with parameters, h2c prior knowledge) and CONNECT with `405`
 - **Resilient Connection Handling** — Per-connection threads bounded by `max_connections`; a deadline for the whole TLS handshake (`handshake_timeout`), per-request head, request-body rate and idle timeouts (idle = no byte moved in either direction; a slow but steady reader is not idle); `502`/`504` when the backend closes or never answers; graceful drain on `SIGTERM`; IPv6
 - **Crypto-Agility** — configurable TLS groups (any group the loaded OpenSSL providers offer), an algorithm registry that backs `/api/algorithms` and the benchmarks, and a negotiation audit log of the most recent 1024 TLS handshakes (`GET /api/algorithms/negotiations`, authenticated). See [Crypto-agility](#crypto-agility) for what this does and does not cover
-- **Management UI** — Browser dashboard for listen address, workers, logging, rate limiting, ACLs, TLS groups and certificate paths, backends and certificates. Some settings (`require_pq`, trusted proxies, OCSP, backend TLS, timeouts, management bind/allow/origin) are set only in the config file or on the command line
+- **Management UI** — Browser dashboard for listen address, workers, logging, rate limiting, ACLs, TLS groups and certificate paths, backends and certificates. Some settings (`require_pq`, trusted proxies, OCSP, backend TLS, handshake and drain timeouts, management bind/allow/origin) are set only in the config file or on the command line
 - **HUD Dashboard** — 3-column dashboard with live charts (Chart.js 4.4.1, embedded) fed by a server-sent event stream
 - **Certificate Management** — Upload PEM certificates (validated before they are stored), generate self-signed ones (ECDSA P-256, RSA-2048 or ML-DSA-65), and apply them with validation, `.bak` backups and automatic rollback
 - **Runtime Config Changes** — Rate limiting, ACL, TLS and backend changes made in the dashboard apply without a restart
@@ -325,9 +325,9 @@ backend handshakes are answered with `502` and counted in
 | default | Offers `X25519MLKEM768:SecP256r1MLKEM768/X25519:P-256`. The hybrid PQ groups are their own preference tuple, so a PQ-capable client that sends only an X25519 or P-256 key share gets a HelloRetryRequest and ends on the PQ group (OpenSSL >= 3.5; OpenSSL 3.0-3.4 gets the same list without tuples). Other clients fall back to a classical group. An empty `groups =` means this default. |
 | `--require-pq` / `[tls] require_pq = true` | Offers only PQ groups and TLS 1.3; classical-only clients fail the handshake (logged as `Rejected ...: no post-quantum key exchange offered`, counted in `pqtls_pq_rejected_total`, and recorded in the negotiation audit log with `accepted: false`, group `none` and the groups the client offered), and every connection is re-checked after the handshake. A client that offers post-quantum groups, but none of the configured ones, is refused without being counted (logged as `TLS handshake failed from ...: none of the post-quantum groups it offers is enabled here (--require-pq)`). `groups = DEFAULT` with `--require-pq` offers DEFAULT's post-quantum group (X25519MLKEM768, OpenSSL >= 3.5); `-name` entries remove a group. Refuses to start if no PQ group is left. |
 
-Groups the loaded OpenSSL providers do not support are skipped with a warning
-that names the reason (not supported, listed twice, classical-only under
-`--require-pq`). The groups actually offered are logged at startup and exposed
+Groups the loaded OpenSSL providers do not support, and groups listed twice,
+are skipped with a warning that names the reason; under `--require-pq` the
+classical groups are left out with an INFO line. The groups actually offered are logged at startup and exposed
 as `tls.effective_groups` in `/api/config`, `tls_groups` in `/api/stats`, the
 `tls` object of `/api/algorithms`, and the `pqtls_pq_available` /
 `pqtls_pq_required` metrics.
@@ -624,8 +624,8 @@ Log lines look like `[2026-12-14T09:00:00+01:00] [INFO] Handshake OK
 1.2.3.4:5678  proto=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384 group=X25519MLKEM768
 pq=yes  3.8ms` (ISO 8601 with UTC offset). With `-j` each line is
 `{"ts":"2026-12-14T09:00:00+01:00","level":"INFO","msg":"..."}`. With
-`access_log = true` (the default) every connection also gets a `CLOSE` line
-with the backend, request count and bytes. Backend connect details are logged
+`access_log = true` (the default) every connection that completes the TLS
+handshake also gets a `CLOSE` line with the backend, request count and bytes. Backend connect details are logged
 at debug level.
 
 ### Benchmarking
