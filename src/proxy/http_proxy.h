@@ -1,23 +1,39 @@
 /**
  * @file http_proxy.h
- * @brief Bidirectional TCP/HTTP proxy between TLS frontend and upstream backend
+ * @brief Bidirectional relay between the TLS frontend and an upstream backend
  *
  * This module handles:
- *   1. Connecting to an upstream backend (plain TCP).
- *   2. Shuttling data between the SSL* frontend and the raw backend fd
- *      using poll() for efficient bidirectional relay.
+ *   1. Connecting to an upstream backend with a timeout, optionally followed
+ *      by a verified TLS handshake (tls:// backends).
+ *   2. Relaying data between the SSL* frontend and the backend (plain socket
+ *      or TLS) using poll(), with idle/header timeouts, half-close support
+ *      and graceful drain on shutdown.
+ *   3. In HTTP mode, rewriting every request head (see http_rewriter.h) so
+ *      the backend receives authoritative X-Forwarded-* and X-PQ-* headers.
  */
 
 #ifndef PQ_HTTP_PROXY_H
 #define PQ_HTTP_PROXY_H
 
 #include <openssl/ssl.h>
+#include <stdatomic.h>
 #include <stddef.h>
+#include <stdint.h>
+
+#include "../security/cidr.h"
 
 typedef struct {
-    size_t bytes_from_client;   /* client -> backend */
-    size_t bytes_from_backend;  /* backend -> client */
-    int    error;               /* 0 = clean close, <0 = error */
+    size_t        bytes_from_client;   /* client -> backend */
+    size_t        bytes_from_backend;  /* backend -> client */
+    int           error;               /* 0 = clean close, <0 = error */
+    int           http_status;         /* 400/405/408/431 the proxy answered a
+                                          rejected request with */
+    int           unsent_status;       /* the same, when it could not be sent (a
+                                          response was owed or in flight) */
+    int           upstream_status;     /* 502/504 if the proxy answered for a backend
+                                          that closed or timed out without a response */
+    int           force_closed;        /* closed by the drain timeout */
+    unsigned long requests;            /* request heads forwarded (HTTP mode) */
 } pq_proxy_result_t;
 
 /**
@@ -27,25 +43,59 @@ typedef struct {
  */
 int pq_proxy_connect_upstream(const char *host, uint16_t port, int timeout_ms);
 
-/** PQ/TLS metadata to inject as HTTP headers into the first request */
+/** Per-connection relay parameters */
 typedef struct {
-    const char *group_name;   /* e.g. "X25519MLKEM768" */
-    const char *cipher_name;  /* e.g. "TLS_AES_256_GCM_SHA384" */
-    int         is_pq;        /* 1 if post-quantum group was negotiated */
+    const char *group_name;          /* e.g. "X25519MLKEM768"                  */
+    const char *cipher_name;         /* e.g. "TLS_AES_256_GCM_SHA384"          */
+    const char *client_addr;         /* peer IP, for X-Forwarded-For           */
+    const pq_cidr_t *trusted_proxies;/* peers whose X-Forwarded-* are kept     */
+    int         trusted_count;
+    int         is_pq;               /* 1 if a post-quantum group was used     */
+    int         rewrite_http;        /* 1 = HTTP mode, 0 = opaque TCP relay    */
+    int         header_timeout_ms;   /* max time to receive one request head;
+                                        also the grace before the body rate check */
+    const atomic_int *running;       /* 0 => drain: close once the conn idles  */
+    const atomic_int *force_stop;    /* 1 => close immediately                 */
 } pq_proxy_info_t;
 
 /**
- * Bidirectional relay between a TLS frontend (ssl) and a plain TCP backend (fd).
+ * TLS handshake with a backend over the connected, blocking socket @p fd,
+ * completed within @p timeout_ms in all (a backend trickling its answer
+ * cannot extend it; the socket is blocking again afterwards). The certificate is
+ * checked against @p sni if set, else @p host (as an IP SAN for IP
+ * literals, which are not sent as SNI); whether a failed check aborts the
+ * handshake depends on the verify mode of @p ctx.
  *
- * Reads from client via SSL_read -> writes to backend via send().
- * Reads from backend via recv() -> writes to client via SSL_write.
- *
- * If pq_info is non-NULL, injects X-PQ-KEM, X-PQ-Cipher, and X-PQ-Group
- * headers into the first HTTP request forwarded to the backend.
- *
- * Blocks until either side closes or timeout_ms of inactivity.
+ * @param alpn_http1  offer ALPN "http/1.1"
+ * @param err         receives the reason on failure
+ * @return the connected SSL, or NULL
  */
-pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, int timeout_ms,
-                                 const pq_proxy_info_t *pq_info);
+SSL *pq_proxy_backend_tls(SSL_CTX *ctx, int fd, const char *host, const char *sni,
+                          int alpn_http1, int timeout_ms, char *err, size_t err_len);
+
+/**
+ * Relay between a TLS frontend and a backend until both sides finished, the
+ * connection is idle (no byte moved in either direction) for idle_timeout_ms,
+ * or shutdown is requested. In HTTP mode a request head must arrive within
+ * header_timeout_ms and a request body must average 500 bytes/s after its
+ * first header_timeout_ms; a rejected request is answered after the
+ * responses to the requests before it. Both
+ * sockets are non-blocking during the relay (the client socket's flags are
+ * restored afterwards), so a TLS record trickled in byte by byte cannot
+ * stall the idle and request-head timers. A half-close from either side is
+ * passed on (in HTTP mode, the backend closing ends the relay). During
+ * drain, an HTTP connection is closed only once no request is in progress
+ * or unanswered. @p backend_ssl is the TLS session on @p backend_fd for
+ * tls:// backends, NULL otherwise; the caller frees it.
+ */
+pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, SSL *backend_ssl,
+                                 int idle_timeout_ms, const pq_proxy_info_t *info);
+
+/**
+ * Send a minimal "HTTP/1.1 <status>" response with Connection: close.
+ * Used for 400/405/408/431/502/503/504 answers generated by the proxy itself
+ * (405 carries an Allow header).
+ */
+void pq_proxy_send_status(SSL *ssl, int status, int timeout_ms);
 
 #endif /* PQ_HTTP_PROXY_H */

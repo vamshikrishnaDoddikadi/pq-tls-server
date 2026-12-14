@@ -2,124 +2,229 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [master, main]
     tags: ['v*']
   pull_request:
-    branches: [main]
+    branches: [master, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build:
-    runs-on: ubuntu-22.04
+  build-test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.container }}
     strategy:
+      fail-fast: false
       matrix:
-        build_type: [Release, Debug]
+        include:
+          - name: OpenSSL 3.0 + oqs-provider · Debug (ASan/UBSan)
+            build_type: Debug
+            provider: true
+            cflags: ""
+          - name: OpenSSL 3.0 + oqs-provider · Release (-Werror)
+            build_type: Release
+            provider: true
+            cflags: "-Werror"
+            artifact: true
+          - name: OpenSSL 3.5 native ML-KEM · Debian 13 (ASan/UBSan)
+            build_type: Debug
+            provider: false
+            cflags: ""
+            container:
+              image: debian:trixie
+              options: --shm-size=1g   # headless Chromium (frontend.sh)
 
     steps:
+      # The e2e suites need curl, python3, the openssl CLI, ss (tls.sh) and
+      # a headless browser (frontend.sh); the Ubuntu runner has them all,
+      # Google Chrome included.
+      - name: Install build and test dependencies (Debian container)
+        if: matrix.container
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build git ca-certificates curl \
+            libssl-dev pkg-config python3 openssl iproute2 chromium
+
       - uses: actions/checkout@v4
 
-      - name: Install dependencies
+      - name: Install build dependencies (Ubuntu)
+        if: ${{ !matrix.container }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            build-essential cmake ninja-build \
-            libssl-dev pkg-config astyle
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build libssl-dev pkg-config
 
-      - name: Build liboqs (vendored)
+      - name: Cache pinned dependencies
+        uses: actions/cache@v4
+        with:
+          path: vendor
+          key: deps-${{ matrix.container.image || 'ubuntu-24.04' }}-provider-${{ matrix.provider }}-${{ hashFiles('scripts/deps.env', 'scripts/build-deps.sh') }}
+
+      - name: Build pinned dependencies (liboqs, oqs-provider)
+        run: scripts/build-deps.sh ${{ !matrix.provider && '--no-provider' || '' }}
+
+      - name: Verify the committed Chart.js
         run: |
-          git clone --depth 1 --branch 0.11.0 \
-            https://github.com/open-quantum-safe/liboqs.git /tmp/liboqs
-          cd /tmp/liboqs && mkdir build && cd build
-          cmake -GNinja \
-            -DCMAKE_INSTALL_PREFIX=$GITHUB_WORKSPACE/vendor/liboqs \
-            -DBUILD_SHARED_LIBS=ON \
-            -DOQS_MINIMAL_BUILD="KEM_ml_kem_768;SIG_ml_dsa_65;SIG_ml_dsa_44;SIG_ml_dsa_87" \
-            ..
-          ninja
-          ninja install
+          . scripts/deps.env
+          echo "$CHARTJS_SHA256  src/mgmt/static/vendor/chart.min.js" | sha256sum -c -
 
-      - name: Build oqs-provider (vendored)
+      # The build checks it too: src/mgmt/static_assets.c is committed and
+      # must match src/mgmt/static (regenerate with tools/embed_assets.sh).
+      - name: Committed dashboard assets are current
+        run: bash tools/embed_assets.sh --check
+
+      - name: Build
         run: |
-          git clone --depth 1 --branch 0.7.0 \
-            https://github.com/open-quantum-safe/oqs-provider.git /tmp/oqs-provider
-          cd /tmp/oqs-provider && mkdir build && cd build
-          cmake -GNinja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -Dliboqs_DIR=$GITHUB_WORKSPACE/vendor/liboqs/lib/cmake/liboqs \
-            ..
-          ninja
-          mkdir -p $GITHUB_WORKSPACE/vendor/oqs-provider/build/lib
-          cp lib/oqsprovider.so $GITHUB_WORKSPACE/vendor/oqs-provider/build/lib/ 2>/dev/null \
-            || find . -name 'oqsprovider.so' -exec cp {} $GITHUB_WORKSPACE/vendor/oqs-provider/build/lib/ \;
+          cmake -S . -B build -GNinja \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DCMAKE_C_FLAGS="${{ matrix.cflags }}"
+          ninja -C build
 
-      - name: Download Chart.js vendor
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+
+      # Every tests/e2e/*.sh suite, with real PQ handshakes (through
+      # oqs-provider on the OpenSSL 3.0 legs). E2E_REQUIRE_PQ and
+      # E2E_REQUIRE_BROWSER turn "no PQ-capable openssl CLI" and "no headless
+      # browser" into failures instead of skips. packaging.sh also builds
+      # with the Makefile and checks cmake --install, the systemd unit, the
+      # helper scripts and (with helm) the chart.
+      - name: End-to-end suites (tests/e2e/*.sh)
+        env:
+          E2E_REQUIRE_PQ: "1"
+          E2E_REQUIRE_BROWSER: "1"
         run: |
-          curl -sL -o src/mgmt/static/vendor/chart.min.js \
-            https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js
+          if [ "${{ matrix.provider }}" = "true" ]; then
+            export OPENSSL_MODULES="$PWD/vendor/oqs-provider/build/lib"
+          fi
+          export LD_LIBRARY_PATH="$PWD/vendor/liboqs/lib"
+          failed=""
+          for t in tests/e2e/*.sh; do
+            echo "::group::$t"
+            timeout 1800 "$t" build/bin/pq-tls-server || failed="$failed $t"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then echo "::error::failed:$failed"; exit 1; fi
 
-      - name: Embed frontend assets
-        run: bash tools/embed_assets.sh
-
-      - name: Build pq-tls-server
-        run: |
-          mkdir build && cd build
-          cmake -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
-                -DOQS_INCLUDE_DIR=$GITHUB_WORKSPACE/vendor/liboqs/include \
-                -DOQS_LIBRARY=$GITHUB_WORKSPACE/vendor/liboqs/lib/liboqs.so \
-                ..
-          make -j$(nproc)
-
-      - name: Run tests
-        run: |
-          LD_LIBRARY_PATH=$GITHUB_WORKSPACE/vendor/liboqs/lib \
-            ./build/bin/pq-tls-tests
-
-      - name: Verify binary
-        run: |
-          LD_LIBRARY_PATH=$GITHUB_WORKSPACE/vendor/liboqs/lib \
-            ./build/bin/pq-tls-server --help
+      - name: Benchmark smoke test
+        run: ./build/bin/pq-tls-server benchmark --iterations 20
 
       - name: Upload binary
-        if: matrix.build_type == 'Release'
+        if: matrix.artifact
         uses: actions/upload-artifact@v4
         with:
           name: pq-tls-server-linux-amd64
-          path: build/bin/pq-tls-server
+          path: |
+            build/bin/pq-tls-server
+            vendor/liboqs/lib/liboqs.so*
 
-  docker:
-    runs-on: ubuntu-22.04
-    needs: build
-    if: github.event_name != 'pull_request'
-
+  # scripts/install.sh as README/INSTALL describe it, in Debian 13 and
+  # Ubuntu 24.04 containers (needs the network; release tags and manual runs).
+  install-script:
+    name: scripts/install.sh (Debian 13, Ubuntu 24.04)
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    needs: build-test
     steps:
       - uses: actions/checkout@v4
+      - name: install.sh in containers
+        run: PKG_SECTIONS=install tests/e2e/packaging.sh
+
+  static-analysis:
+    name: Static analysis (cppcheck)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cppcheck
+        run: sudo apt-get update && sudo apt-get install -y cppcheck
+      - name: cppcheck
+        run: |
+          cppcheck --enable=warning,portability,performance --inline-suppr \
+            --std=c11 -D_GNU_SOURCE --error-exitcode=1 -q \
+            --suppress=missingIncludeSystem \
+            -I src/common -I src/core -I src/http -I src/proxy \
+            -I src/security -I src/mgmt -I src/benchmark \
+            -i src/mgmt/static_assets.c \
+            src tests
+
+  # Actions in this job are pinned by commit (it holds the registry
+  # credentials); Dependabot keeps the pins current.
+  docker:
+    name: Docker image, compose and Helm chart
+    runs-on: ubuntu-24.04
+    needs: build-test
+    # Publishing needs the DOCKER_USERNAME / DOCKER_PASSWORD repository
+    # secrets; without them the login and push steps are skipped (the image
+    # is still built and tested).
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Verify the committed Chart.js
+        run: |
+          . scripts/deps.env
+          echo "$CHARTJS_SHA256  src/mgmt/static/vendor/chart.min.js" | sha256sum -c -
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      # The image build runs the unit and end-to-end suites against
+      # OpenSSL 3.5's native ML-KEM before producing the runtime stage.
+      - name: Build the image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          load: true
+          tags: pq-tls-server:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # The runner's openssl (3.0) cannot offer the ML-KEM groups.
+      - name: OpenSSL 3.5 client for the PQ checks
+        run: |
+          printf 'FROM debian:trixie-slim\nRUN apt-get update && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/*\n' |
+            docker build -t pq-openssl:ci -
+
+      - name: Test the runtime image, docker-compose.yml and the Helm chart
+        run: |
+          E2E_REQUIRE_PQ=1 PKG_IMAGE=pq-tls-server:ci PKG_OPENSSL_IMAGE=pq-openssl:ci \
+            PKG_SECTIONS="helm docker compose helm-pod" tests/e2e/packaging.sh
 
       - name: Log in to Docker Hub
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
-        uses: docker/login-action@v3
+        if: env.DOCKERHUB_USERNAME != '' && github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/v'))
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
+      # Image name and the v<version> tags match the Helm chart's default
+      # (image.repository, appVersion).
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: vamshikrishna/pq-tls-server
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
             type=sha,prefix=git-
 
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v5
+      - name: Push (default branch and tags; same build, from the cache)
+        if: env.DOCKERHUB_USERNAME != '' && github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/v'))
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
-          push: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max

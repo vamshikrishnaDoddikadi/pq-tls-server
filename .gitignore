@@ -1,5 +1,6 @@
 # Build artifacts
 build/
+build-*/
 cmake-build-*/
 *.o
 *.a
@@ -48,10 +49,7 @@ CTestTestfile.cmake
 *.rpm
 
 # Vendored build-time dependencies (built from source by scripts/build-and-run.sh)
-vendor/
-
-# Vendored Chart.js (downloaded, not committed — use placeholder or download)
-src/mgmt/static/vendor/chart.min.js
+/vendor/
 
 # Stale nested project copy (exact match for root directory only)
 /pq-tls-server/

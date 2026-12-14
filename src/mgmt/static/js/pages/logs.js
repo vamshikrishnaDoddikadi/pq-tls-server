@@ -7,31 +7,37 @@ var LogsPage = {
     paused: false,
     filterLevel: { DEBUG: true, INFO: true, WARN: true, ERROR: true },
     searchText: '',
+    entries: [],        /* every received line, so filters can be re-applied */
+    MAX_ENTRIES: 1000,
 
     render: function() {
         return '<h2 class="page-title">Logs</h2>' +
         '<div class="card mb-4">' +
         '<div class="card-header" style="flex-wrap:wrap;gap:8px">' +
         '<div class="inline-flex" style="gap:12px">' +
-        '<label style="font-size:0.85em"><input type="checkbox" id="logDebug" checked onchange="LogsPage.toggleFilter(\'DEBUG\')"> DEBUG</label>' +
-        '<label style="font-size:0.85em"><input type="checkbox" id="logInfo" checked onchange="LogsPage.toggleFilter(\'INFO\')"> INFO</label>' +
-        '<label style="font-size:0.85em"><input type="checkbox" id="logWarn" checked onchange="LogsPage.toggleFilter(\'WARN\')"> WARN</label>' +
-        '<label style="font-size:0.85em"><input type="checkbox" id="logError" checked onchange="LogsPage.toggleFilter(\'ERROR\')"> ERROR</label>' +
+        '<label style="font-size:0.85em"><input type="checkbox" id="logDebug" checked data-on-change="LogsPage.toggleFilter" data-arg="DEBUG"> DEBUG</label>' +
+        '<label style="font-size:0.85em"><input type="checkbox" id="logInfo" checked data-on-change="LogsPage.toggleFilter" data-arg="INFO"> INFO</label>' +
+        '<label style="font-size:0.85em"><input type="checkbox" id="logWarn" checked data-on-change="LogsPage.toggleFilter" data-arg="WARN"> WARN</label>' +
+        '<label style="font-size:0.85em"><input type="checkbox" id="logError" checked data-on-change="LogsPage.toggleFilter" data-arg="ERROR"> ERROR</label>' +
         '</div>' +
         '<div class="inline-flex" style="gap:8px">' +
-        '<input type="text" id="logSearch" placeholder="Filter..." style="width:180px" oninput="LogsPage.updateSearch()">' +
-        '<button class="btn btn-sm" id="logPauseBtn" onclick="LogsPage.togglePause()">Pause</button>' +
-        '<label style="font-size:0.85em"><input type="checkbox" id="logAutoScroll" checked onchange="LogsPage.autoScroll=this.checked"> Auto-scroll</label>' +
-        '<button class="btn btn-sm" onclick="LogsPage.downloadLogs()">Download</button>' +
+        '<input type="text" id="logSearch" placeholder="Filter..." style="width:180px" data-on-input="LogsPage.updateSearch">' +
+        '<button class="btn btn-sm" id="logPauseBtn" data-on-click="LogsPage.togglePause">Pause</button>' +
+        '<label style="font-size:0.85em"><input type="checkbox" id="logAutoScroll" checked data-on-change="LogsPage.setAutoScroll"> Auto-scroll</label>' +
+        '<button class="btn btn-sm" data-on-click="LogsPage.downloadLogs">Download</button>' +
         '</div></div>' +
-        '<div id="logViewer" style="background:var(--bg-primary);border:1px solid var(--border);' +
-        'border-radius:6px;height:500px;overflow-y:auto;padding:12px;font-family:\'Consolas\',\'Monaco\',monospace;' +
+        '<div id="logViewer" style="background:var(--bg-primary);border:1px solid hsl(var(--border));' +
+        'border-radius:6px;height:500px;overflow-y:auto;padding:12px;font-family:var(--font-mono);' +
         'font-size:0.8em;line-height:1.6;white-space:pre-wrap;word-break:break-all"></div>' +
         '</div>';
     },
 
     init: function() {
         var self = this;
+        self.entries = [];
+        self.filterLevel = { DEBUG: true, INFO: true, WARN: true, ERROR: true };
+        self.searchText = '';
+        self.paused = false;
 
         /* Load recent logs first */
         API.logsRecent(200).then(function(logs) {
@@ -42,28 +48,39 @@ var LogsPage = {
             }
         }).catch(function() {});
 
-        /* Connect SSE for live streaming */
-        self.evtSrc = new EventSource('/api/logs/stream?token=' + API.getToken());
-        self.evtSrc.onmessage = function(e) {
-            if (self.paused) return;
-            try {
-                self.appendEntry(JSON.parse(e.data));
-            } catch(ex) { /* ignore parse errors */ }
-        };
-        self.evtSrc.onerror = function() {
+        /* Live stream (fetch-based SSE, token in the Authorization header) */
+        self.evtSrc = API.stream('/api/logs/stream', function(entry) {
+            if (!self.paused) self.appendEntry(entry);
+        }, function() {
             self.appendLine('--- Log stream disconnected ---', 'ERROR');
-        };
+        });
     },
 
     appendEntry: function(entry) {
         if (!entry || !entry.level) return;
-        if (!this.filterLevel[entry.level]) return;
+        this.entries.push(entry);
+        if (this.entries.length > this.MAX_ENTRIES) this.entries.shift();
+        if (this.matches(entry)) this.showEntry(entry);
+    },
 
+    matches: function(entry) {
+        if (this.filterLevel[entry.level] === false) return false;
         var msg = entry.msg || '';
-        if (this.searchText && msg.toLowerCase().indexOf(this.searchText) === -1) return;
+        return !this.searchText || msg.toLowerCase().indexOf(this.searchText) !== -1;
+    },
 
-        var text = '[' + (entry.ts || '') + '] [' + entry.level + '] ' + msg;
-        this.appendLine(text, entry.level);
+    showEntry: function(entry) {
+        this.appendLine('[' + (entry.ts || '') + '] [' + entry.level + '] ' + (entry.msg || ''),
+                        entry.level);
+    },
+
+    /* Re-apply the level filters and the search to every kept line. */
+    rerender: function() {
+        var viewer = document.getElementById('logViewer');
+        if (!viewer) return;
+        viewer.textContent = '';
+        var self = this;
+        this.entries.forEach(function(e) { if (self.matches(e)) self.showEntry(e); });
     },
 
     appendLine: function(text, level) {
@@ -94,10 +111,16 @@ var LogsPage = {
 
     toggleFilter: function(level) {
         this.filterLevel[level] = document.getElementById('log' + level.charAt(0) + level.slice(1).toLowerCase()).checked;
+        this.rerender();
     },
 
     updateSearch: function() {
         this.searchText = (Form.getValue('logSearch') || '').toLowerCase();
+        this.rerender();
+    },
+
+    setAutoScroll: function(e, el) {
+        this.autoScroll = el.checked;
     },
 
     togglePause: function() {

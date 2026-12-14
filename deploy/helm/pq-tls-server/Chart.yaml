@@ -2,9 +2,8 @@ apiVersion: v2
 name: pq-tls-server
 description: A Helm chart for deploying PQ-TLS Server — Post-Quantum TLS 1.3 Termination Reverse Proxy
 type: application
-version: 0.1.0
-appVersion: "2.2.0"
-icon: https://raw.githubusercontent.com/vamshikrishnaDoddikadi/pq-tls-server/main/.github/logo.png
+version: 0.3.0
+appVersion: "2.3.0"
 home: https://github.com/vamshikrishnaDoddikadi/pq-tls-server
 sources:
   - https://github.com/vamshikrishnaDoddikadi/pq-tls-server
@@ -18,9 +17,18 @@ keywords:
   - security
 maintainers:
   - name: Vamshi Krishna Doddikadi
-    email: vamshikrishna.doddikadi@example.com
+    email: doddikadivamshikrishna@gmail.com
     url: https://github.com/vamshikrishnaDoddikadi
 annotations:
+  artifacthub.io/changes: |
+    - kind: changed
+      description: The server runs with a writable copy of the config (init container, emptyDir or persistence.existingClaim), so the dashboard's first-run setup can be saved
+    - kind: added
+      description: service.mgmtType (default ClusterIP) for the management Service, and mgmtAllow ([mgmt] allow)
+    - kind: changed
+      description: At least one backend is required; tls.selfSigned defaults to true; image.tag defaults to appVersion; an ingress needs ingress.tls or ingress.allowInsecureHttp; serviceAccount.automount defaults to false
+    - kind: fixed
+      description: Numbers render as integers (no 1e+06); serviceAccount.create=false no longer renders a ServiceAccount named default
   artifacthub.io/category: security
   artifacthub.io/license: MIT
   artifacthub.io/prerelease: "false"

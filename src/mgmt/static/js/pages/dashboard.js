@@ -21,7 +21,7 @@ var DashboardPage = {
             '<span id="statusText">CONNECTED</span></span>' +
             '<span class="status-item">UPTIME: <span id="uptime">0s</span></span>' +
             '<span class="status-item">VER: <span id="srvVersion">—</span></span>' +
-            '<span class="status-item">OQS: <span id="oqsStatus">—</span></span>' +
+            '<span class="status-item">PQ: <span id="pqStatus">—</span></span>' +
         '</div>' +
         '<div class="shimmer-bar" style="margin-bottom:16px"></div>' +
 
@@ -31,9 +31,9 @@ var DashboardPage = {
             '<div class="card hud-scanline"><h3>Total Conn</h3><div class="metric green" id="totalConns">0</div></div>' +
             '<div class="card hud-scanline"><h3>HS Failures</h3><div class="metric red" id="hsFails">0</div></div>' +
             '<div class="card hud-scanline"><h3>PQ Negotiated</h3><div class="metric purple" id="pqCount">0</div>' +
-                '<span class="badge badge-purple">ML-KEM-768</span></div>' +
+                '<span class="badge badge-purple">ML-KEM hybrid</span></div>' +
             '<div class="card hud-scanline"><h3>Classical</h3><div class="metric orange" id="classicalCount">0</div>' +
-                '<span class="badge badge-orange">X25519</span></div>' +
+                '<span class="badge badge-orange">ECDHE only</span></div>' +
             '<div class="card hud-scanline"><h3>Throughput</h3><div class="metric cyan" id="throughput">0 B/s</div></div>' +
         '</div>' +
 
@@ -120,7 +120,6 @@ var DashboardPage = {
             API.mgmtStatus().then(function(info) {
                 var el = function(id) { return document.getElementById(id); };
                 if (el('srvVersion')) el('srvVersion').textContent = info.version || '—';
-                if (el('oqsStatus')) el('oqsStatus').textContent = info.oqs_available ? 'ACTIVE' : 'INACTIVE';
                 if (el('sysPid')) el('sysPid').textContent = info.pid || '—';
             }).catch(function() {});
         }
@@ -172,6 +171,20 @@ var DashboardPage = {
         /* Fetch initial stats */
         API.stats().then(function(d) { self.update(d); }).catch(function() {});
 
+        /* Start the live feed first: it must not depend on the charts. */
+        self.evtSrc = API.stream('/api/stream', function(d) {
+            self.setConnected(true);
+            self.update(d);
+            self.appendHandshakeLine(d);
+        }, function() {
+            self.setConnected(false);
+        });
+
+        if (typeof Chart === 'undefined') {
+            console.error('Chart.js is not loaded: charts disabled');
+            return;
+        }
+
         /* Connection chart — cyan */
         self.charts.conn = new Chart(document.getElementById('connChart'), {
             type: 'line',
@@ -189,7 +202,7 @@ var DashboardPage = {
                     x: { display: false },
                     y: { beginAtZero: true,
                         grid: { color: 'rgba(26,26,46,0.8)' },
-                        ticks: { color: '#4a5568', font: { family: "'JetBrains Mono', monospace", size: 10 } }
+                        ticks: { color: '#4a5568', font: { family: 'ui-monospace, monospace', size: 10 } }
                     }
                 },
                 plugins: { legend: { display: false } }
@@ -200,7 +213,7 @@ var DashboardPage = {
         self.charts.pq = new Chart(document.getElementById('pqChart'), {
             type: 'doughnut',
             data: {
-                labels: ['ML-KEM-768 (PQ)', 'X25519 (Classical)'],
+                labels: ['Post-quantum (hybrid)', 'Classical'],
                 datasets: [{
                     data: [0, 0],
                     backgroundColor: ['#d946ef', '#f59e0b'],
@@ -216,7 +229,7 @@ var DashboardPage = {
                         position: 'bottom',
                         labels: {
                             color: '#8b949e',
-                            font: { family: "'JetBrains Mono', monospace", size: 10 },
+                            font: { family: 'ui-monospace, monospace', size: 10 },
                             boxWidth: 10,
                             padding: 12
                         }
@@ -242,26 +255,19 @@ var DashboardPage = {
                     x: { display: false },
                     y: { beginAtZero: true,
                         grid: { color: 'rgba(26,26,46,0.8)' },
-                        ticks: { color: '#4a5568', font: { family: "'JetBrains Mono', monospace", size: 10 } }
+                        ticks: { color: '#4a5568', font: { family: 'ui-monospace, monospace', size: 10 } }
                     }
                 },
                 plugins: { legend: { display: false } }
             }
         });
+    },
 
-        /* Start SSE */
-        self.evtSrc = new EventSource('/api/stream');
-        self.evtSrc.onmessage = function(e) {
-            var d = JSON.parse(e.data);
-            self.update(d);
-            self.appendHandshakeLine(d);
-        };
-        self.evtSrc.onerror = function() {
-            var dot = document.getElementById('statusDot');
-            var txt = document.getElementById('statusText');
-            if (dot) dot.className = 'dot red';
-            if (txt) txt.textContent = 'DISCONNECTED';
-        };
+    setConnected: function(up) {
+        var dot = document.getElementById('statusDot');
+        var txt = document.getElementById('statusText');
+        if (dot) dot.className = up ? 'dot green' : 'dot red';
+        if (txt) txt.textContent = up ? 'CONNECTED' : 'DISCONNECTED';
     },
 
     update: function(d) {
@@ -273,6 +279,12 @@ var DashboardPage = {
         if (el('hsFails'))        el('hsFails').textContent = d.handshake_failures;
         if (el('pqCount'))        el('pqCount').textContent = d.pq_negotiations || 0;
         if (el('classicalCount')) el('classicalCount').textContent = d.classical_negotiations || 0;
+
+        /* PQ key exchange: what the server can offer, from its live state */
+        if (el('pqStatus') && d.pq_available !== undefined) {
+            el('pqStatus').textContent = !d.pq_available ? 'UNAVAILABLE' :
+                                         d.pq_required ? 'REQUIRED' : 'AVAILABLE';
+        }
 
         /* System info */
         if (el('sysWorkers'))     el('sysWorkers').textContent = d.workers || '—';
@@ -340,7 +352,7 @@ var DashboardPage = {
             line += '<span class="log-warn">[WARN]</span> Connection rate-limited';
             this._lastRateLimited = d.rate_limited;
         } else if (d.pq_negotiations > 0 && (d.pq_negotiations !== this._lastPq)) {
-            line += '<span class="log-ok">[OK]</span> PQ handshake — ML-KEM-768';
+            line += '<span class="log-ok">[OK]</span> PQ (hybrid ML-KEM) handshake';
             this._lastPq = d.pq_negotiations;
         } else if (d.active_connections > 0) {
             line += '<span class="log-info">[INFO]</span> Active: ' + d.active_connections +
@@ -381,7 +393,7 @@ var DashboardPage = {
 
             html += '<div class="upstream-bar">' +
                 '<span class="upstream-dot ' + status + '"></span>' +
-                '<span class="upstream-bar-label">' + addr + '</span>' +
+                '<span class="upstream-bar-label">' + escHtml(addr) + '</span>' +
                 '<div class="upstream-bar-track"><div class="upstream-bar-fill ' + status + '" style="width:' + pct + '%"></div></div>' +
             '</div>';
         }

@@ -4,10 +4,12 @@
  */
 
 #include "mgmt_auth.h"
+#include "../core/server_log.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <time.h>
 #include <sys/socket.h>
 #include <arpa/inet.h>
@@ -36,10 +38,47 @@ static struct {
 } auth;
 
 static void hex_encode(const unsigned char *in, size_t in_len, char *out) {
+    static const char digits[] = "0123456789abcdef";
     for (size_t i = 0; i < in_len; i++) {
-        sprintf(out + i * 2, "%02x", in[i]);
+        out[i * 2]     = digits[in[i] >> 4];
+        out[i * 2 + 1] = digits[in[i] & 0x0f];
     }
     out[in_len * 2] = '\0';
+}
+
+/* ---- One-time first-run setup token ----
+ * Until an admin account exists, /api/auth/setup would let anyone who can
+ * reach the dashboard create it. The setup token is generated at startup,
+ * printed to the server log only, and required to complete setup. */
+static char g_setup_token[33];
+static pthread_mutex_t g_setup_lock = PTHREAD_MUTEX_INITIALIZER;
+
+const char *mgmt_auth_setup_token_init(void) {
+    pthread_mutex_lock(&g_setup_lock);
+    if (!g_setup_token[0]) {
+        unsigned char raw[16];
+        if (RAND_bytes(raw, sizeof(raw)) == 1) hex_encode(raw, sizeof(raw), g_setup_token);
+        OPENSSL_cleanse(raw, sizeof(raw));
+    }
+    pthread_mutex_unlock(&g_setup_lock);
+    return g_setup_token;
+}
+
+int mgmt_auth_setup_token_check(const char *token) {
+    int ok = 0;
+    pthread_mutex_lock(&g_setup_lock);
+    size_t n = strlen(g_setup_token);
+    if (n == 32 && token && strlen(token) == n)
+        ok = CRYPTO_memcmp(token, g_setup_token, n) == 0;
+    pthread_mutex_unlock(&g_setup_lock);
+    return ok;
+}
+
+void mgmt_auth_setup_token_clear(void) {
+    pthread_mutex_lock(&g_setup_lock);
+    OPENSSL_cleanse(g_setup_token, sizeof(g_setup_token));
+    g_setup_token[0] = '\0';
+    pthread_mutex_unlock(&g_setup_lock);
 }
 
 static int hex_decode(const char *in, unsigned char *out, size_t out_max) {
@@ -255,9 +294,10 @@ static int base32_decode(const char *in, unsigned char *out, size_t out_max) {
     size_t out_pos = 0;
 
     for (size_t i = 0; i < in_len; i++) {
-        char c = in[i];
+        char c = (char)toupper((unsigned char)in[i]);
         if (c == '=') break; /* padding */
-        const char *p = strchr(BASE32_ALPHABET, c);
+        if (c == ' ' || c == '-') continue;   /* grouped form shown by many apps */
+        const char *p = c ? strchr(BASE32_ALPHABET, c) : NULL;
         if (!p) return -1;
         bitbuf = (bitbuf << 5) | (unsigned int)(p - BASE32_ALPHABET);
         bitcount += 5;
@@ -296,29 +336,32 @@ int mgmt_auth_totp_generate_secret(char *out, size_t out_size) {
     return 0;
 }
 
-int mgmt_auth_totp_verify(const char *code, const char *secret_b32) {
+/* 1 if code is valid for one of the time steps around now (+-window);
+ * *step_out gets that step. */
+static int totp_match(const char *code, const char *secret_b32, uint64_t *step_out) {
     if (!code || !secret_b32 || strlen(code) != MGMT_TOTP_DIGITS) return 0;
+    for (const char *c = code; *c; c++)
+        if (*c < '0' || *c > '9') return 0;
 
     /* Decode base32 secret */
     unsigned char key[MGMT_TOTP_SECRET_BYTES];
     int key_len = base32_decode(secret_b32, key, sizeof(key));
     if (key_len <= 0) return 0;
 
-    /* Parse code as integer */
-    long code_val = strtol(code, NULL, 10);
-    if (code_val < 0 || code_val > 999999) return 0;
+    unsigned long code_val = strtoul(code, NULL, 10);
 
     /* Compute current time step (RFC 6238 §4.1) */
     uint64_t counter = (uint64_t)time(NULL) / MGMT_TOTP_PERIOD;
 
     /* Try ±window steps to tolerate clock skew */
     for (int offset = -MGMT_TOTP_WINDOW; offset <= MGMT_TOTP_WINDOW; offset++) {
-        uint64_t step = counter + (int64_t)offset;
+        uint64_t step = counter + (uint64_t)(int64_t)offset;
+        uint64_t s = step;
         /* Convert counter to big-endian 8 bytes */
         unsigned char msg[8];
         for (int i = 7; i >= 0; i--) {
-            msg[i] = (unsigned char)(step & 0xFF);
-            step >>= 8;
+            msg[i] = (unsigned char)(s & 0xFF);
+            s >>= 8;
         }
 
         /* HMAC-SHA1(key, msg) */
@@ -354,10 +397,19 @@ int mgmt_auth_totp_verify(const char *code, const char *secret_b32) {
             ((unsigned int)(hmac[offset_dt + 3]));
 
         unsigned int totp = binary % 1000000;
-        if ((unsigned long)code_val == totp) { OPENSSL_cleanse(key, sizeof(key)); return 1; }
+        if (code_val == totp) {
+            OPENSSL_cleanse(key, sizeof(key));
+            *step_out = step;
+            return 1;
+        }
     }
     OPENSSL_cleanse(key, sizeof(key));
     return 0;
+}
+
+int mgmt_auth_totp_verify(const char *code, const char *secret_b32) {
+    uint64_t step;
+    return totp_match(code, secret_b32, &step);
 }
 
 int mgmt_auth_is_totp_enabled(const pq_server_config_t *cfg) {
@@ -365,108 +417,150 @@ int mgmt_auth_is_totp_enabled(const pq_server_config_t *cfg) {
 }
 
 /* ── Login rate limiter (C-1 fix) ──────────────────────────────────── */
-#define MGMT_LOGIN_MAX_TRACKED 64
+#define MGMT_LOGIN_MAX_TRACKED 256
 
 typedef struct {
-    char           ip[64];
-    int            fail_count;
-    time_t         first_fail;
+    char           ip[64];          /* source key: IPv4 address or IPv6 /64 */
+    int            fail_count;      /* failures in the current window */
+    int            strikes;         /* lockouts so far (the 2nd and later escalate) */
+    time_t         last_fail;
     time_t         blocked_until;
     int            active;
 } login_tracker_t;
 
 static struct {
     login_tracker_t entries[MGMT_LOGIN_MAX_TRACKED];
-} login_rl;
+    pthread_mutex_t lock;
+} login_rl = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
+/* An entry whose state has run out completely: reusing it loses nothing. */
+static int tracker_expired(const login_tracker_t *e, time_t now) {
+    if (e->blocked_until > now) return 0;
+    if (e->strikes > 0 && now - e->blocked_until <= MGMT_LOGIN_ESCALATED_SEC) return 0;
+    return e->fail_count == 0 || now - e->last_fail > MGMT_LOGIN_WINDOW_SEC;
+}
+
+void mgmt_auth_source_key(const char *ip, char *out, size_t cap) {
+    struct in6_addr a;
+    char buf[INET6_ADDRSTRLEN];
+    if (strchr(ip, ':') && inet_pton(AF_INET6, ip, &a) == 1) {
+        memset(a.s6_addr + 8, 0, 8);
+        if (inet_ntop(AF_INET6, &a, buf, sizeof(buf))) {
+            snprintf(out, cap, "%s/64", buf);
+            return;
+        }
+    }
+    snprintf(out, cap, "%s", ip);
+}
 
 int mgmt_auth_login_rate_check(const char *ip, int success) {
-    if (!ip) return 1;
+    char key[64];
+    mgmt_auth_source_key(ip ? ip : "?", key, sizeof(key));
+    pthread_mutex_lock(&login_rl.lock);
     time_t now = time(NULL);
-    int slot = -1, free_slot = -1;
+    login_tracker_t *e = NULL, *spare = NULL, *victim = NULL;
 
     for (int i = 0; i < MGMT_LOGIN_MAX_TRACKED; i++) {
-        if (login_rl.entries[i].active
-            && strncmp(login_rl.entries[i].ip, ip, sizeof(login_rl.entries[i].ip)) == 0) {
-            slot = i; break;
+        login_tracker_t *t = &login_rl.entries[i];
+        if (t->active && strcmp(t->ip, key) == 0) { e = t; break; }
+        if (!t->active || tracker_expired(t, now)) {
+            if (!spare) spare = t;
+        } else if (!victim ||                       /* unblocked first, then oldest */
+                   (victim->blocked_until > now) > (t->blocked_until > now) ||
+                   ((victim->blocked_until > now) == (t->blocked_until > now) &&
+                    t->last_fail < victim->last_fail)) {
+            victim = t;
         }
-        if (!login_rl.entries[i].active && free_slot < 0) free_slot = i;
     }
-    if (slot < 0 && free_slot >= 0) {
-        slot = free_slot;
-        login_rl.entries[slot].active = 1;
-        snprintf(login_rl.entries[slot].ip, sizeof(login_rl.entries[slot].ip), "%s", ip);
-        login_rl.entries[slot].fail_count = 0;
-        login_rl.entries[slot].first_fail = 0;
-        login_rl.entries[slot].blocked_until = 0;
+    if (!e && success) {                /* nothing recorded for this source */
+        pthread_mutex_unlock(&login_rl.lock);
+        return 1;
     }
-    if (slot < 0) return 1;
+    /* A source with no recorded failures is never refused: when the table
+     * is full it takes the place of the least recently failed source (an
+     * unblocked one if there is any). A shared overflow bucket would let a
+     * few hundred addresses lock the admin out from everywhere else. */
+    if (!e) {
+        e = spare ? spare : victim;
+        memset(e, 0, sizeof(*e));
+        e->active = 1;
+        snprintf(e->ip, sizeof(e->ip), "%s", key);
+    }
 
-    login_tracker_t *e = &login_rl.entries[slot];
-    if (success) { e->fail_count = 0; e->blocked_until = 0; return 1; }
-    if (e->blocked_until > now) return 0;
-    if (e->first_fail == 0 || (now - e->first_fail) > MGMT_LOGIN_WINDOW_SEC) {
-        e->fail_count = 0; e->first_fail = now;
+    int allowed = 1;
+    if (success) {
+        memset(e, 0, sizeof(*e));
+    } else if (e->blocked_until > now) {
+        allowed = 0;
+    } else {
+        if (e->strikes > 0 && now - e->blocked_until > MGMT_LOGIN_ESCALATED_SEC)
+            e->strikes = 0;             /* long quiet since the last lockout */
+        if (now - e->last_fail > MGMT_LOGIN_WINDOW_SEC) e->fail_count = 0;
+        e->last_fail = now;
+        if (++e->fail_count >= MGMT_LOGIN_MAX_ATTEMPTS) {
+            e->fail_count = 0;
+            e->blocked_until = now + (e->strikes++ ? MGMT_LOGIN_ESCALATED_SEC
+                                                   : MGMT_LOGIN_LOCKOUT_SEC);
+            allowed = 0;
+        }
     }
-    e->fail_count++;
-    if (e->fail_count >= 10) { e->blocked_until = now + MGMT_LOGIN_ESCALATED_SEC; return 0; }
-    if (e->fail_count >= MGMT_LOGIN_MAX_ATTEMPTS) { e->blocked_until = now + MGMT_LOGIN_LOCKOUT_SEC; return 0; }
-    return 1;
+    pthread_mutex_unlock(&login_rl.lock);
+    return allowed;
 }
 
 /* ── TOTP replay protection (H-6 fix) ─────────────────────────────── */
-#define MGMT_TOTP_REPLAY_SLOTS 8
-
-static struct {
-    uint64_t    counter;
-    unsigned int code;
-    time_t      seen_at;
-    int         active;
-} totp_replay[MGMT_TOTP_REPLAY_SLOTS];
+/* RFC 6238 §5.2: a code is used at most once, so remember the last
+ * accepted time step and accept only later ones. A code stays valid for
+ * the whole +-window, so remembering code values for a while is not
+ * enough. */
+static pthread_mutex_t g_totp_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_totp_last_step;
 
 int mgmt_auth_totp_verify_nr(const char *code, const char *secret_b32) {
-    if (!code || !secret_b32) return 0;
-    if (!mgmt_auth_totp_verify(code, secret_b32)) return 0;
-
-    long code_val = strtol(code, NULL, 10);
-    if (code_val < 0 || code_val > 999999) return 0;
-
-    time_t now = time(NULL);
-    for (int i = 0; i < MGMT_TOTP_REPLAY_SLOTS; i++) {
-        if (!totp_replay[i].active) continue;
-        if (now - totp_replay[i].seen_at > MGMT_TOTP_PERIOD * 2) {
-            totp_replay[i].active = 0; continue;
-        }
-        if (totp_replay[i].code == (unsigned int)code_val) return 0;
-    }
-
-    int slot = -1;
-    for (int i = 0; i < MGMT_TOTP_REPLAY_SLOTS; i++) {
-        if (!totp_replay[i].active) { slot = i; break; }
-    }
-    if (slot < 0) {
-        slot = 0;
-        time_t oldest = totp_replay[0].seen_at;
-        for (int i = 1; i < MGMT_TOTP_REPLAY_SLOTS; i++) {
-            if (totp_replay[i].seen_at < oldest) { oldest = totp_replay[i].seen_at; slot = i; }
-        }
-    }
-    totp_replay[slot].counter = (uint64_t)now / MGMT_TOTP_PERIOD;
-    totp_replay[slot].code = (unsigned int)code_val;
-    totp_replay[slot].seen_at = now;
-    totp_replay[slot].active = 1;
-    return 1;
+    uint64_t step;
+    if (!totp_match(code, secret_b32, &step)) return 0;
+    pthread_mutex_lock(&g_totp_lock);
+    int ok = step > g_totp_last_step;
+    if (ok) g_totp_last_step = step;
+    pthread_mutex_unlock(&g_totp_lock);
+    return ok;
 }
 
 /* ── Audit logging (M-13 fix) ────────────────────────────────────── */
 
+/* Client-supplied text for a log field: control characters, quotes,
+ * backslashes and non-ASCII bytes become \xHH, so a value can neither
+ * start a new log line nor end its quoted field. */
+static void audit_escape(char *out, size_t cap, const char *in) {
+    size_t j = 0;
+    for (; *in && j + 5 < cap; in++) {
+        unsigned char c = (unsigned char)*in;
+        if (c < 0x20 || c >= 0x7f || c == '"' || c == '\\')
+            j += (size_t)snprintf(out + j, cap - j, "\\x%02x", c);
+        else
+            out[j++] = (char)c;
+    }
+    out[j] = '\0';
+}
+
 void mgmt_auth_audit_log(const char *ip, const char *username, const char *event) {
-    time_t now = time(NULL);
-    struct tm tm_buf;
-    localtime_r(&now, &tm_buf);
-    char ts[32];
-    strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", &tm_buf);
-    fprintf(stderr, "[AUDIT %s] ip=%s user=%s event=%s\n",
-            ts, ip ? ip : "?", username ? username : "?", event);
+    int failure = strstr(event, "FAIL") || strstr(event, "BLOCKED");
+    if (strcmp(event, "LOGIN_BLOCKED") == 0) {
+        /* refused without a password check: at most one line a second */
+        static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+        static time_t last;
+        pthread_mutex_lock(&lk);
+        time_t now = time(NULL);
+        int skip = now == last;
+        last = now;
+        pthread_mutex_unlock(&lk);
+        if (skip) return;
+    }
+    char user[64 * 4 + 1], addr[64 * 4 + 1];
+    audit_escape(user, sizeof(user), username ? username : "?");
+    audit_escape(addr, sizeof(addr), ip ? ip : "?");
+    pq_server_log((failure ? PQ_LOG_WARN : PQ_LOG_INFO) | PQ_LOG_ALWAYS,
+           "AUDIT event=%s ip=%s user=\"%s\"", event, addr, user);
 }
 
 void mgmt_auth_cleanup(void) {

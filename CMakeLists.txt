@@ -4,7 +4,7 @@
 # =========================================================================
 
 cmake_minimum_required(VERSION 3.16)
-project(pq-tls-server VERSION 2.2.0 LANGUAGES C)
+project(pq-tls-server VERSION 2.3.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -43,25 +43,15 @@ message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
 find_package(OpenSSL 3.0 REQUIRED)
 find_package(Threads REQUIRED)
 
-# =========================================================================
-# Security: verify OpenSSL version is patched against known CVEs
-# On Ubuntu LTS, Canonical backports fixes to older versions — verify
-# the package is up-to-date via apt. On other distros, check version.
-# CVE-2026-45447 (HIGH, Jun 2026): UAF in PKCS7_verify — requires ≥3.0.21
-# =========================================================================
-if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
-    execute_process(
-        COMMAND grep -q "^VERSION_ID=\"22\\.04\"$" /etc/os-release
-        RESULT_VARIABLE IS_UBUNTU_2204
-        OUTPUT_QUIET ERROR_QUIET
-    )
-    if(IS_UBUNTU_2204 EQUAL 0)
-        message(STATUS "Ubuntu 22.04 detected — Canonical backports security fixes to OpenSSL 3.0.2.")
-        message(STATUS "Ensure 'apt upgrade' was run before building (handled by Dockerfile).")
-    elseif(OPENSSL_VERSION VERSION_LESS "3.0.21")
-        message(WARNING "OpenSSL ${OPENSSL_VERSION} is affected by CVE-2026-45447 (HIGH).")
-        message(WARNING "Upgrade to ≥3.0.21, or ≥3.6.3 / 3.5.7 / 3.4.6 / 3.3.7 per your distro.")
-    endif()
+# OpenSSL >= 3.5 implements the hybrid ML-KEM TLS groups natively; older
+# versions need oqs-provider at runtime (see scripts/build-deps.sh).
+# Distributions backport security fixes without changing the version
+# number, so keep the system OpenSSL package updated rather than relying on
+# a version check here.
+if(OPENSSL_VERSION VERSION_GREATER_EQUAL "3.5")
+    message(STATUS "OpenSSL ${OPENSSL_VERSION}: native ML-KEM TLS groups available")
+else()
+    message(STATUS "OpenSSL ${OPENSSL_VERSION}: PQ TLS groups require oqs-provider at runtime")
 endif()
 
 # liboqs — prefer vendored build, then fall back to system paths
@@ -90,8 +80,20 @@ endif()
 
 message(STATUS "OpenSSL: ${OPENSSL_VERSION}")
 
+# A liboqs outside the compiler's default library directories (normally the
+# vendored build) is installed next to the server, in <prefix>/lib, and the
+# installed binary finds it there through RUNPATH $ORIGIN/../lib. Both must
+# be set before the targets are created.
+get_filename_component(OQS_LIBRARY_DIR "${OQS_LIBRARY}" DIRECTORY)
+get_filename_component(OQS_LIBRARY_DIR "${OQS_LIBRARY_DIR}" REALPATH)
+set(PQ_BUNDLE_LIBOQS OFF)
+if(OQS_LIBRARY MATCHES "\\.so" AND NOT OQS_LIBRARY_DIR IN_LIST CMAKE_C_IMPLICIT_LINK_DIRECTORIES)
+    set(PQ_BUNDLE_LIBOQS ON)
+endif()
+set(CMAKE_INSTALL_RPATH "$ORIGIN/../lib")
+
 # =========================================================================
-# Source Files
+# Source Files (the Makefile reads the set(..._SOURCES) lists from here)
 # =========================================================================
 
 set(COMMON_SOURCES
@@ -102,7 +104,6 @@ set(COMMON_SOURCES
     src/common/pq_sig.c
     src/common/hpke.c
     src/common/hybrid_kex.c
-    src/common/pq_config.c
     src/common/crypto_registry.c
     src/common/crypto_builtins.c
     src/common/kem_mlkem.c
@@ -115,12 +116,16 @@ set(COMMON_SOURCES
 set(CORE_SOURCES
     src/core/server_config.c
     src/core/connection_manager.c
-    src/core/epoll_reactor.c
-    src/core/graceful_drain.c
-    src/core/master_worker.c
+    src/core/tls_policy.c
+    src/core/ocsp_staple.c
 )
 
-set(HTTP_SOURCES
+# Library modules the server does not use (event loop, drain, HTTP/1 parser,
+# connection pool, HTTP/2 framing, HPACK; master_worker.c is #included by its
+# test). They are built only into the unit tests, not into pq-tls-server.
+set(LIBRARY_MODULE_SOURCES
+    src/core/epoll_reactor.c
+    src/core/graceful_drain.c
     src/http/http_parser.c
     src/http/conn_pool.c
     src/http/h2_frame.c
@@ -129,10 +134,7 @@ set(HTTP_SOURCES
 
 set(PROXY_SOURCES
     src/proxy/http_proxy.c
-)
-
-set(DASHBOARD_SOURCES
-    src/dashboard/dashboard.c
+    src/proxy/http_rewriter.c
 )
 
 set(MGMT_SOURCES
@@ -153,6 +155,7 @@ set(METRICS_SOURCES
 set(SECURITY_SOURCES
     src/security/rate_limiter.c
     src/security/acl.c
+    src/security/cidr.c
 )
 
 set(BENCHMARK_SOURCES
@@ -187,9 +190,7 @@ target_link_libraries(pq_common PUBLIC
 add_executable(pq-tls-server
     ${SERVER_SOURCES}
     ${CORE_SOURCES}
-    ${HTTP_SOURCES}
     ${PROXY_SOURCES}
-    ${DASHBOARD_SOURCES}
     ${MGMT_SOURCES}
     ${METRICS_SOURCES}
     ${SECURITY_SOURCES}
@@ -201,7 +202,6 @@ target_include_directories(pq-tls-server PRIVATE
     ${CMAKE_SOURCE_DIR}/src/core
     ${CMAKE_SOURCE_DIR}/src/http
     ${CMAKE_SOURCE_DIR}/src/proxy
-    ${CMAKE_SOURCE_DIR}/src/dashboard
     ${CMAKE_SOURCE_DIR}/src/mgmt
     ${CMAKE_SOURCE_DIR}/src/metrics
     ${CMAKE_SOURCE_DIR}/src/security
@@ -209,25 +209,41 @@ target_include_directories(pq-tls-server PRIVATE
     ${OQS_INCLUDE_DIR}
 )
 
-# Optional: embed frontend assets before building
+# Regenerate src/mgmt/static_assets.c (committed) from src/mgmt/static
 add_custom_target(embed_assets
     COMMAND bash ${CMAKE_SOURCE_DIR}/tools/embed_assets.sh
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     COMMENT "Embedding frontend static assets"
 )
 
+# Refuse to build a server whose embedded dashboard is stale: the check
+# fails when src/mgmt/static_assets.c does not match src/mgmt/static.
+file(GLOB_RECURSE MGMT_STATIC_FILES CONFIGURE_DEPENDS
+     ${CMAKE_SOURCE_DIR}/src/mgmt/static/*)
+add_custom_command(
+    OUTPUT ${CMAKE_BINARY_DIR}/static_assets.checked
+    COMMAND bash ${CMAKE_SOURCE_DIR}/tools/embed_assets.sh --check
+    COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_BINARY_DIR}/static_assets.checked
+    DEPENDS ${MGMT_STATIC_FILES}
+            ${CMAKE_SOURCE_DIR}/src/mgmt/static_assets.c
+            ${CMAKE_SOURCE_DIR}/tools/embed_assets.sh
+    COMMENT "Checking src/mgmt/static_assets.c against src/mgmt/static"
+)
+add_custom_target(check_static_assets DEPENDS ${CMAKE_BINARY_DIR}/static_assets.checked)
+add_dependencies(pq-tls-server check_static_assets)
+
 target_link_libraries(pq-tls-server PRIVATE
     pq_common
     Threads::Threads
 )
 
+target_compile_definitions(pq-tls-server PRIVATE
+    PQ_TLS_SERVER_VERSION="${PROJECT_VERSION}"
+)
+
 set_target_properties(pq-tls-server PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
-
-# RPATH for finding vendored liboqs at runtime
-set(CMAKE_INSTALL_RPATH "$ORIGIN/../lib")
-set(CMAKE_BUILD_RPATH "${CMAKE_SOURCE_DIR}/vendor/liboqs/lib")
 
 # =========================================================================
 # Build — Test Suite
@@ -235,7 +251,7 @@ set(CMAKE_BUILD_RPATH "${CMAKE_SOURCE_DIR}/vendor/liboqs/lib")
 
 enable_testing()
 
-add_executable(pq-tls-tests
+set(TEST_SOURCES
     tests/test_main.c
     tests/test_http_parser.c
     tests/test_conn_pool.c
@@ -243,14 +259,38 @@ add_executable(pq-tls-tests
     tests/test_epoll_reactor.c
     tests/test_rate_limiter.c
     tests/test_acl.c
-    # Dependencies for the modules under test
-    src/http/http_parser.c
-    src/http/conn_pool.c
-    src/http/h2_frame.c
-    src/http/hpack.c
-    src/core/epoll_reactor.c
+    tests/test_http_rewriter.c
+    tests/test_tls_policy.c
+    tests/test_hpack.c
+    tests/test_graceful_drain.c
+    tests/test_master_worker.c   # #includes src/core/master_worker.c itself
+    tests/test_crypto_hpke.c      # links pq_common (see below)
+    tests/test_crypto_providers.c # links pq_common (see below)
+    tests/test_crypto_xcheck.c    # cross-checks against OpenSSL (>= 3.2 / 3.5)
+    tests/test_server_config.c
+    tests/test_ocsp_staple.c
+    tests/test_mgmt_auth.c        # #includes src/mgmt/mgmt_auth.c and json_helpers.c
+    tests/test_config_writer.c
+    tests/test_cert_manager.c
+)
+
+# Server modules under test (plus LIBRARY_MODULE_SOURCES and pq_common)
+set(TEST_MODULE_SOURCES
+    src/core/tls_policy.c
+    src/core/server_config.c
+    src/core/ocsp_staple.c
+    src/mgmt/config_writer.c
+    src/mgmt/cert_manager.c
+    src/proxy/http_rewriter.c
     src/security/rate_limiter.c
     src/security/acl.c
+    src/security/cidr.c
+)
+
+add_executable(pq-tls-tests
+    ${TEST_SOURCES}
+    ${LIBRARY_MODULE_SOURCES}
+    ${TEST_MODULE_SOURCES}
 )
 
 target_include_directories(pq-tls-tests PRIVATE
@@ -258,7 +298,6 @@ target_include_directories(pq-tls-tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/core
     ${CMAKE_SOURCE_DIR}/src/http
     ${CMAKE_SOURCE_DIR}/src/proxy
-    ${CMAKE_SOURCE_DIR}/src/dashboard
     ${CMAKE_SOURCE_DIR}/src/metrics
     ${CMAKE_SOURCE_DIR}/src/security
     ${CMAKE_SOURCE_DIR}/src/benchmark
@@ -267,6 +306,7 @@ target_include_directories(pq-tls-tests PRIVATE
 )
 
 target_link_libraries(pq-tls-tests PRIVATE
+    pq_common            # crypto library under test (test_crypto_*.c)
     Threads::Threads
     OpenSSL::SSL
     OpenSSL::Crypto
@@ -278,20 +318,73 @@ set_target_properties(pq-tls-tests PROPERTIES
 
 add_test(NAME pq-tls-tests COMMAND pq-tls-tests)
 
+# Crypto-agility registry tests (standalone runner with its own main)
+add_executable(pq-tls-registry-tests tests/test_crypto_registry.c)
+target_include_directories(pq-tls-registry-tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/common
+    ${OQS_INCLUDE_DIR}
+)
+target_link_libraries(pq-tls-registry-tests PRIVATE pq_common Threads::Threads)
+set_target_properties(pq-tls-registry-tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+add_test(NAME pq-tls-registry-tests COMMAND pq-tls-registry-tests)
+
+# Plugins for the loader tests (tests/plugins/test_plugin.c, one per variant)
+set(PQ_TEST_PLUGIN_VARIANTS good noabi badabi noinit dup badcount nullfn nullmeta badname)
+foreach(variant ${PQ_TEST_PLUGIN_VARIANTS})
+    add_library(pqtest_plugin_${variant} MODULE tests/plugins/test_plugin.c)
+    target_include_directories(pqtest_plugin_${variant} PRIVATE ${CMAKE_SOURCE_DIR}/src/common)
+    target_compile_definitions(pqtest_plugin_${variant} PRIVATE PLUGIN_VARIANT_${variant})
+    set_target_properties(pqtest_plugin_${variant} PROPERTIES
+        PREFIX "" OUTPUT_NAME ${variant}
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test-plugins")
+    add_dependencies(pq-tls-registry-tests pqtest_plugin_${variant})
+endforeach()
+target_compile_definitions(pq-tls-registry-tests PRIVATE
+    PQ_TEST_PLUGIN_DIR="${CMAKE_BINARY_DIR}/test-plugins")
+
+# Standalone registry benchmark runner (crypto-agility benchmarks, -p plugins)
+add_executable(bench_runner
+    src/benchmark/bench_runner.c
+    src/benchmark/bench_agility.c
+)
+target_include_directories(bench_runner PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/common
+    ${CMAKE_SOURCE_DIR}/src/benchmark
+    ${OQS_INCLUDE_DIR}
+)
+target_link_libraries(bench_runner PRIVATE pq_common Threads::Threads)
+set_target_properties(bench_runner PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
 # =========================================================================
 # Install
 # =========================================================================
 
+# Components: runtime (server + bundled liboqs), devel (crypto library and
+# headers), config (/etc/pq-tls-server/pq-tls-server.conf; overwritten by a
+# plain `cmake --install`, scripts/install.sh keeps an existing one).
 install(TARGETS pq-tls-server
     RUNTIME DESTINATION bin
+    COMPONENT runtime
 )
+
+if(PQ_BUNDLE_LIBOQS)
+    # Only the library files (symlinks stay symlinks), not the directory tree.
+    file(GLOB PQ_OQS_LIBS "${OQS_LIBRARY_DIR}/liboqs.so*")
+    install(FILES ${PQ_OQS_LIBS} DESTINATION lib COMPONENT runtime)
+endif()
 
 install(TARGETS pq_common
     ARCHIVE DESTINATION lib
+    COMPONENT devel
 )
 
 install(DIRECTORY src/common/
     DESTINATION include/pq-tls
+    COMPONENT devel
     FILES_MATCHING PATTERN "*.h"
 )
 
@@ -310,8 +403,8 @@ message(STATUS "  OpenSSL:    ${OPENSSL_VERSION}")
 message(STATUS "  liboqs:     ${OQS_LIBRARY}")
 message(STATUS "  Build type: ${CMAKE_BUILD_TYPE}")
 message(STATUS "  Install:    ${CMAKE_INSTALL_PREFIX}")
-message(STATUS "  Modules:    core http proxy dashboard mgmt metrics security benchmark")
+message(STATUS "  Modules:    core proxy mgmt metrics security benchmark")
 message(STATUS "  New:        crypto-agility registry plugin-loader hybrid-combiner")
 message(STATUS "              bench-agility bench-runner")
-message(STATUS "  Tests:      52 test cases across 7 modules")
+message(STATUS "  Tests:      ctest (unit + registry), tests/e2e/*.sh (end-to-end)")
 message(STATUS "")

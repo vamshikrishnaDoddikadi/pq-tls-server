@@ -57,6 +57,7 @@ static const struct {
     {PQ_ERR_CONFIG_INVALID, "Configuration is invalid"},
     {PQ_ERR_CONFIG_LOAD_FAILED, "Configuration loading failed"},
     {PQ_ERR_CONFIG_SAVE_FAILED, "Configuration saving failed"},
+    {PQ_ERR_UNTRUSTED_FILE, "File or directory not trusted (owner or permissions)"},
 
     /* Algorithm Errors (5000-5099) */
     {PQ_ERR_INVALID_ALGORITHM, "Invalid algorithm specified"},

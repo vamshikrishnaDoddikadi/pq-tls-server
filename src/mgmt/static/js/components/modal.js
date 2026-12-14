@@ -12,12 +12,14 @@ var Modal = {
         document.getElementById('modalContent').innerHTML = '';
     },
 
+    /* title and message are plain text (they may carry server data such
+     * as file names) and are escaped here. */
     confirm: function(title, message, onConfirm) {
         this.show(
-            '<h3>' + title + '</h3>' +
-            '<p style="color:var(--text-secondary);margin-bottom:16px">' + message + '</p>' +
+            '<h3>' + escHtml(title) + '</h3>' +
+            '<p style="color:var(--text-secondary);margin-bottom:16px">' + escHtml(message) + '</p>' +
             '<div class="modal-footer">' +
-            '<button class="btn" onclick="Modal.hide()">Cancel</button>' +
+            '<button class="btn" data-on-click="Modal.hide">Cancel</button>' +
             '<button class="btn btn-danger" id="modalConfirmBtn">Confirm</button>' +
             '</div>'
         );

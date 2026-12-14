@@ -11,8 +11,14 @@
  * Provider lifecycle:
  *   1. Provider is registered (static or dynamic plugin)
  *   2. Registry queries provider metadata for capability advertisement
- *   3. Policy engine selects providers based on preference/security level
- *   4. TLS handshake engine invokes provider operations
+ *   3. The registry policy filters the generated TLS group list
+ *   4. Benchmarks and library users invoke provider operations
+ *
+ * Scope: the TLS key exchange of pq-tls-server is performed by OpenSSL
+ * (natively on OpenSSL >= 3.5, or through oqs-provider).  The providers
+ * defined with this interface are a library used by the benchmarks and
+ * by the /api/algorithms catalogue; they are never called during a TLS
+ * handshake, and a plugin cannot add a TLS group.
  */
 
 #ifndef PQ_CRYPTO_PROVIDER_H
@@ -74,7 +80,8 @@ typedef struct {
     /* Classification */
     pq_algorithm_family_t family;
     pq_algorithm_status_t status;
-    int                   nist_level;   /**< NIST security level (1,2,3,5) or 0 */
+    int                   nist_level;   /**< NIST PQ security level (1-5); 0 = classical
+                                             (no post-quantum security) */
 
     /* Sizes (bytes) */
     size_t pk_size;          /**< Public key size */
@@ -205,9 +212,14 @@ typedef struct pq_sig_provider {
 
 /** Combiner method identifiers */
 typedef enum {
-    PQ_COMBINER_KDF_CONCAT = 0,  /**< KDF(classical_ss || pq_ss) — IETF draft */
-    PQ_COMBINER_XOR        = 1,  /**< classical_ss XOR pq_ss (fixed 32 bytes) */
-    PQ_COMBINER_DUAL_PRF   = 2   /**< Dual-PRF combiner (future) */
+    PQ_COMBINER_KDF_CONCAT = 0,  /**< HKDF over classical_ss || pq_ss (benchmark construction) */
+    PQ_COMBINER_XOR        = 1,  /**< classical_ss XOR pq_ss (fixed 32 bytes, insecure) */
+    PQ_COMBINER_DUAL_PRF   = 2,  /**< Dual-PRF combiner (future) */
+    /** TLS 1.3 hybrid groups (draft-ietf-tls-ecdhe-mlkem): the shared secret
+     *  is the plain concatenation pq_ss || classical_ss (X25519MLKEM768) */
+    PQ_COMBINER_TLS_CONCAT_PQ_FIRST        = 3,
+    /** ... or classical_ss || pq_ss (SecP256r1MLKEM768, SecP384r1MLKEM1024) */
+    PQ_COMBINER_TLS_CONCAT_CLASSICAL_FIRST = 4
 } pq_combiner_method_t;
 
 /**
@@ -272,15 +284,30 @@ typedef struct {
  * ======================================================================== */
 
 /** Plugin API version — bump on breaking changes */
-#define PQ_PLUGIN_API_VERSION 1
+#define PQ_PLUGIN_API_VERSION 2
+
+/** Name of the data symbol holding the plugin's API version */
+#define PQ_PLUGIN_API_VERSION_SYMBOL "pq_plugin_api_version"
 
 /**
  * @brief Plugin descriptor returned by a shared library's entry point
  *
- * Dynamic plugins expose a single function:
+ * Dynamic plugins export:
+ *   const int pq_plugin_api_version = PQ_PLUGIN_API_VERSION;
  *   const pq_plugin_descriptor_t* pq_plugin_init(void);
  *
- * The descriptor tells the registry what providers the plugin offers.
+ * The loader (pq_registry_load_plugin) checks the version symbol BEFORE it
+ * calls pq_plugin_init(); the descriptor tells the registry what providers
+ * the plugin offers.  Both provider arrays must be NULL-terminated with
+ * exactly kem_count / sig_count entries, and every provider must fill in
+ * all function pointers (cleanup may be NULL).
+ *
+ * Security: dlopen() runs the library's ELF constructors before any of
+ * these checks, so loading a plugin means trusting its file.  The loader
+ * therefore only accepts absolute paths to regular files that are owned by
+ * root or the effective user and are not group- or world-writable, inside
+ * a directory with the same properties.  Plugins only extend the registry
+ * (benchmarks, catalogue); they cannot change what TLS offers.
  */
 typedef struct {
     int api_version;                        /**< Must equal PQ_PLUGIN_API_VERSION */

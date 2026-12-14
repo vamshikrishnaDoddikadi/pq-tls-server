@@ -1,13 +1,23 @@
 [Unit]
 Description=PQ-TLS Server — Post-Quantum TLS Termination Proxy
-Documentation=https://github.com/vamshikrishna/pq-tls-server
+Documentation=https://github.com/vamshikrishnaDoddikadi/pq-tls-server
 After=network-online.target
 Wants=network-online.target
+# At most 3 (re)starts within 60 s, then give up.
+StartLimitIntervalSec=60
+StartLimitBurst=3
 
 [Service]
+# The server stays in the foreground and systemd tracks it, so no PID file
+# is needed: do not set daemonize / --daemon here (the unit would stop).
+# `systemctl reload` (SIGHUP) re-reads the [tls] settings of the config file
+# and the certificate, key, CA and OCSP files; other sections need a restart.
 Type=simple
 User=pq-tls
 Group=pq-tls
+# Relative paths in the configuration (e.g. [mgmt] cert_store) resolve here.
+WorkingDirectory=/etc/pq-tls-server
+# @ENVIRONMENT@
 
 ExecStart=/usr/local/bin/pq-tls-server --config /etc/pq-tls-server/pq-tls-server.conf
 ExecReload=/bin/kill -HUP $MAINPID
@@ -29,18 +39,17 @@ LockPersonality=yes
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 
-# Read access to certificates
-ReadOnlyPaths=/etc/pq-tls-server
-
-# Write access to logs and PID
-ReadWritePaths=/var/log/pq-tls-server
+# Writable: the configuration directory (first-run setup and dashboard
+# settings rewrite pq-tls-server.conf, certificates generated in the UI go
+# to certs/), the log directory ([logging] file =
+# /var/log/pq-tls-server/pq-tls-server.log) and /run/pq-tls-server
+# ([server] pid_file = /run/pq-tls-server/pq-tls-server.pid).
+ReadWritePaths=/etc/pq-tls-server /var/log/pq-tls-server
 RuntimeDirectory=pq-tls-server
 
 # Restart policy
 Restart=on-failure
 RestartSec=5
-StartLimitIntervalSec=60
-StartLimitBurst=3
 
 # Resource limits
 LimitNOFILE=65536

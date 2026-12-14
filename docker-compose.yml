@@ -1,23 +1,36 @@
-version: "3.8"
-
+# PQ-TLS Server in front of an example backend.
+#
+#   scripts/gen-certs.sh            # writes ./certs (key mode 0600)
+#   PQ_UID=$(id -u) PQ_GID=$(id -g) docker compose up -d --build
+#   curl --cacert certs/ca.crt https://localhost:8443/
+#
+# The container runs as PQ_UID:PQ_GID (default 1000:1000) so it can read
+# ./certs/server.key. Variables can also go in a .env file (.env.example).
+# The dashboard's admin account and settings are saved in the volume "state"
+# (a copy of the image configuration made on the first start); `docker
+# compose down -v` removes it.
 services:
   pq-tls-server:
     build: .
+    user: "${PQ_UID:-1000}:${PQ_GID:-1000}"
+    command: ["--backend", "backend:80"]
     ports:
-      - "8443:8443"
-      - "9090:9090"
+      - "${PQ_TLS_BIND:-0.0.0.0}:${PQ_TLS_PORT:-8443}:8443"
+      # Plain-HTTP dashboard / metrics / health: local host only.
+      - "127.0.0.1:${PQ_MGMT_PORT:-9090}:9090"
     volumes:
       - ./certs:/etc/pq-tls-server/certs:ro
-      - ./etc/pq-tls-server.conf:/etc/pq-tls-server/pq-tls-server.conf:ro
-    environment:
-      - OPENSSL_MODULES=/app/vendor/oqs-provider/build/lib
-      - LD_LIBRARY_PATH=/app/vendor/liboqs/lib
+      - state:/var/lib/pq-tls-server
     restart: unless-stopped
+    stop_grace_period: 15s   # > drain_timeout, lets in-flight requests finish
     depends_on:
       - backend
 
-  # Example backend — replace with your actual application
+  # Example backend: nginx:alpine, which the proxy's --backend backend:80 points
+  # at. To put the proxy in front of your own application, run it as this
+  # service instead. It is reachable only through the proxy (no published port).
   backend:
     image: nginx:alpine
-    ports:
-      - "8080:80"
+
+volumes:
+  state:

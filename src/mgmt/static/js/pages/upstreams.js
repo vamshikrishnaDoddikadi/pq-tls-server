@@ -13,7 +13,7 @@ var UpstreamsPage = {
         API.getConfig().then(function(cfg) {
             UpstreamsPage.backends = (cfg.upstreams && cfg.upstreams.backends) || [];
             UpstreamsPage.renderContent(cfg);
-        }).catch(function() { Toast.error('Failed to load upstream config'); });
+        }).catch(function(e) { Toast.error('Failed to load upstream config: ' + e.message); });
     },
 
     renderContent: function(cfg) {
@@ -21,8 +21,8 @@ var UpstreamsPage = {
         var html = '';
 
         html += '<div class="card mb-4"><div class="card-header">' +
-            '<h3>Backends <span class="badge badge-orange">Requires Restart</span></h3>' +
-            '<button class="btn btn-sm btn-primary" onclick="UpstreamsPage.addBackend()">Add Backend</button>' +
+            '<h3>Backends <span class="badge badge-green">Applied Live</span></h3>' +
+            '<button class="btn btn-sm btn-primary" data-on-click="UpstreamsPage.addBackend">Add Backend</button>' +
             '</div><div id="upstreamTable"></div></div>';
 
         html += '<div class="card mb-4"><h3>Timeouts</h3>' +
@@ -33,7 +33,7 @@ var UpstreamsPage = {
             '<input type="number" id="upRespTimeout" value="' + (ups.timeout_ms || 30000) + '"></div>' +
             '</div></div>';
 
-        html += '<button class="btn btn-primary" onclick="UpstreamsPage.save()">Save Changes</button>';
+        html += '<button class="btn btn-primary" data-on-click="UpstreamsPage.save">Save Changes</button>';
 
         document.getElementById('upstreamsContent').innerHTML = html;
         this.renderTable();
@@ -68,9 +68,11 @@ var UpstreamsPage = {
             '<div class="form-group inline-flex"><label>Use TLS</label>' +
             '<label class="toggle"><input type="checkbox" id="beTls">' +
             '<span class="toggle-slider"></span></label></div>' +
+            '<div class="form-group"><label>TLS server name (optional)</label>' +
+            '<input type="text" id="beSni" placeholder="defaults to host"></div>' +
             '<div class="modal-footer">' +
-            '<button class="btn" onclick="Modal.hide()">Cancel</button>' +
-            '<button class="btn btn-primary" onclick="UpstreamsPage.confirmAdd()">Add</button></div>'
+            '<button class="btn" data-on-click="Modal.hide">Cancel</button>' +
+            '<button class="btn btn-primary" data-on-click="UpstreamsPage.confirmAdd">Add</button></div>'
         );
     },
 
@@ -85,6 +87,7 @@ var UpstreamsPage = {
             port: port,
             weight: Form.getInt('beWeight') || 1,
             use_tls: Form.getValue('beTls'),
+            sni: Form.getValue('beSni') || '',
             healthy: true
         });
         Modal.hide();
@@ -107,8 +110,11 @@ var UpstreamsPage = {
             '<label class="toggle"><input type="checkbox" id="beTls"' +
             (b.use_tls ? ' checked' : '') + '>' +
             '<span class="toggle-slider"></span></label></div>' +
+            '<div class="form-group"><label>TLS server name (optional)</label>' +
+            '<input type="text" id="beSni" value="' + escHtml(b.sni || '') +
+            '" placeholder="defaults to host"></div>' +
             '<div class="modal-footer">' +
-            '<button class="btn" onclick="Modal.hide()">Cancel</button>' +
+            '<button class="btn" data-on-click="Modal.hide">Cancel</button>' +
             '<button class="btn btn-primary" id="beUpdateBtn">Update</button></div>'
         );
         document.getElementById('beUpdateBtn').onclick = function() {
@@ -116,6 +122,7 @@ var UpstreamsPage = {
             b.port = Form.getInt('bePort');
             b.weight = Form.getInt('beWeight') || 1;
             b.use_tls = Form.getValue('beTls');
+            b.sni = Form.getValue('beSni') || '';
             Modal.hide();
             UpstreamsPage.renderTable();
         };
@@ -131,18 +138,14 @@ var UpstreamsPage = {
     save: function() {
         API.putUpstreams({
             backends: this.backends.map(function(b) {
-                return { host: b.host, port: b.port, weight: b.weight, use_tls: b.use_tls };
+                return { host: b.host, port: b.port, weight: b.weight, use_tls: b.use_tls,
+                         sni: b.use_tls ? (b.sni || '') : '' };
             }),
             timeout_ms: Form.getInt('upRespTimeout'),
             connect_timeout_ms: Form.getInt('upConnTimeout')
         }).then(function(r) {
-            if (r.restart_required) {
-                Toast.warning('Saved. Restart required.');
-                PQ.showRestartBanner();
-            } else {
-                Toast.success('Upstream settings saved');
-            }
-        }).catch(function() { Toast.error('Failed to save'); });
+            API.notifySaved(r, 'Upstream settings applied');
+        }).catch(function(e) { Toast.error('Failed to save: ' + e.message); });
     },
 
     destroy: function() {}

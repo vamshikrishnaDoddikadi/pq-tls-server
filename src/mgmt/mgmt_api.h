@@ -21,7 +21,7 @@ typedef struct {
     const char         *path;
     const char         *body;
     size_t              body_len;
-    const char         *auth_token;   /* From cookie or Authorization header */
+    const char         *auth_token;   /* From "Authorization: Bearer" (NULL if none) */
     char                 client_ip[64]; /* Client IP for rate limiting + audit */
 } mgmt_api_ctx_t;
 
@@ -60,5 +60,6 @@ void mgmt_api_logs_stream(mgmt_api_ctx_t *ctx);
 void mgmt_api_logs_recent(mgmt_api_ctx_t *ctx);
 
 void mgmt_api_algorithms(mgmt_api_ctx_t *ctx);
+void mgmt_api_algorithms_negotiations(mgmt_api_ctx_t *ctx);
 
 #endif /* PQ_MGMT_API_H */

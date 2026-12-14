@@ -88,36 +88,60 @@ int mgmt_auth_is_totp_enabled(const pq_server_config_t *cfg);
  * Clean up all sessions.
  */
 void mgmt_auth_cleanup(void);
+
+/**
+ * One-time first-run setup token. Generated (once) while no admin account
+ * exists and written to the server log at WARN level, whatever the
+ * configured level; /api/auth/setup requires it.
+ */
+const char *mgmt_auth_setup_token_init(void);
+int mgmt_auth_setup_token_check(const char *token);   /* 1 = valid */
+void mgmt_auth_setup_token_clear(void);
 /* ── Login rate limiter (C-1 fix) ────────────────────────────────── */
-#define MGMT_LOGIN_MAX_ATTEMPTS   5    /* max failures before lockout */
-#define MGMT_LOGIN_WINDOW_SEC    60    /* tracking window */
-#define MGMT_LOGIN_LOCKOUT_SEC  300    /* lockout duration */
-#define MGMT_LOGIN_ESCALATED_SEC 900   /* escalated lockout after 10 failures */
+#define MGMT_LOGIN_MAX_ATTEMPTS   5    /* failed attempts (in a window) per lockout */
+#define MGMT_LOGIN_WINDOW_SEC    60    /* failures older than this are forgotten */
+#define MGMT_LOGIN_LOCKOUT_SEC  300    /* first lockout */
+#define MGMT_LOGIN_ESCALATED_SEC 900   /* every further lockout (10+ failures), and how
+                                          long a lockout is remembered after it ends */
 
 /**
  * Check if a login attempt from this IP should be allowed.
- * Also records the attempt for rate limiting.
+ * Call with success=0 before checking credentials (counts the attempt) and
+ * with success=1 after a successful login (clears the source). A source is
+ * an IPv4 address or an IPv6 /64. Up to 256 sources are tracked; a source
+ * with no recorded failures is never refused: when the table is full it
+ * replaces the least recently failed source (unblocked ones first).
  * @param ip       Client IP address
  * @param success  1 if login succeeded, 0 if failed
  * @return 1 if allowed, 0 if rate-limited
  */
 int mgmt_auth_login_rate_check(const char *ip, int success);
 
+/**
+ * Key that groups client addresses for per-client limits: an IPv4 address
+ * as is, an IPv6 address as its /64 ("2001:db8:1:2::/64"), since one IPv6
+ * host usually controls a whole /64 (as in the proxy's rate limiter).
+ */
+void mgmt_auth_source_key(const char *ip, char *out, size_t cap);
+
 /* ── TOTP replay protection (H-6 fix) ───────────────────────────── */
 
 /**
- * Check TOTP code with replay protection.
- * Same as mgmt_auth_totp_verify but rejects replayed codes.
+ * Check TOTP code with replay protection (RFC 6238 §5.2).
+ * Same as mgmt_auth_totp_verify, but a code is accepted only if its time
+ * step is later than that of the last accepted code.
  */
 int mgmt_auth_totp_verify_nr(const char *code, const char *secret_b32);
 
 /* ── Audit logging (M-13 fix) ───────────────────────────────────── */
 
 /**
- * Log an authentication event.
+ * Log an authentication event through the server log (pq_server_log, regardless
+ * of the level): AUDIT event=E ip=A user="U", with control characters,
+ * quotes and non-ASCII bytes in A and U escaped as \xHH.
  * @param ip        Client IP
  * @param username  Attempted username
- * @param event     "LOGIN_SUCCESS", "LOGIN_FAIL", "LOGIN_BLOCKED", "TOTP_FAIL"
+ * @param event     "LOGIN_SUCCESS", "LOGIN_FAIL", "LOGIN_BLOCKED", "TOTP_FAIL", ...
  */
 void mgmt_auth_audit_log(const char *ip, const char *username, const char *event);
 

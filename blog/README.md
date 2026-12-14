@@ -1,6 +1,6 @@
 # Blog Posts
 
-These are draft blog posts targeting the three primary verticals identified in the PQ-TLS business strategy report.
+These are draft blog posts for three audiences: fintech, blockchain and defense.
 
 ## Posts
 
@@ -26,10 +26,3 @@ These are draft blog posts targeting the three primary verticals identified in t
 3. Link to the GitHub repo at the bottom
 4. For HN: post early morning US time (6-8am PT) for best visibility
 5. For Reddit: always mention you're the author to avoid self-promotion penalties
-
-## Before Posting
-
-- [ ] Update benchmark numbers with latest performance data
-- [ ] Ensure all links to the repo are correct
-- [ ] Add a screenshot or terminal recording (GIF) showing the dashboard
-- [ ] Run through `mesh-load-test.sh` and include fresh numbers

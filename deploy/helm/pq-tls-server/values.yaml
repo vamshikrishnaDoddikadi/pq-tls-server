@@ -6,11 +6,17 @@
 replicaCount: 1
 
 # Docker image configuration
+# The CI workflow can publish vamshikrishna/pq-tls-server:2.3.0 for the release
+# tag v2.3.0 once the repository has the DOCKER_USERNAME and DOCKER_PASSWORD
+# secrets; it has none yet, so no image is published. To run an image you
+# built yourself:
+#   docker build -t registry.example.com/pq-tls-server:dev . && docker push registry.example.com/pq-tls-server:dev
+#   --set image.repository=registry.example.com/pq-tls-server --set image.tag=dev
 image:
   repository: vamshikrishna/pq-tls-server
   pullPolicy: IfNotPresent
-  # Overrides the image tag whose default is the chart appVersion.
-  tag: "latest"
+  # Overrides the image tag; empty = the chart appVersion.
+  tag: ""
 
 # Pull secrets for the Docker image
 imagePullSecrets: []
@@ -22,7 +28,8 @@ fullnameOverride: ""
 # ServiceAccount configuration
 serviceAccount:
   create: true
-  automount: true
+  # The server does not use the Kubernetes API.
+  automount: false
   annotations: {}
   name: ""
 
@@ -32,12 +39,14 @@ podAnnotations: {}
 # Pod-level labels
 podLabels: {}
 
-# Pod security context
+# Pod security context (meets the "restricted" Pod Security Standard)
 podSecurityContext:
   runAsNonRoot: true
-  runAsUser: 1000
-  runAsGroup: 1000
-  fsGroup: 1000
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
 
 # Container security context
 securityContext:
@@ -52,7 +61,12 @@ securityContext:
 
 # Service configuration
 service:
+  # Type of the TLS proxy Service
   type: ClusterIP
+  # Type of the management Service (plain-HTTP dashboard, login, setup, API,
+  # /metrics). Separate from `type`, so publishing the proxy (LoadBalancer,
+  # NodePort) does not publish the dashboard; see also mgmtAllow.
+  mgmtType: ClusterIP
   # TLS proxy port
   tlsPort: 8443
   # Management dashboard + metrics port
@@ -62,7 +76,10 @@ service:
   # Annotations for the management service
   mgmtAnnotations: {}
 
-# Ingress configuration for the management dashboard
+# Ingress for the management dashboard (admin UI, login, first-run setup,
+# REST API). The dashboard speaks plain HTTP, so the chart refuses to render
+# an ingress without a `tls` section unless allowInsecureHttp is set.
+# Logins are per pod: with more than one replica use session affinity.
 ingress:
   enabled: false
   className: ""
@@ -72,6 +89,11 @@ ingress:
       paths:
         - path: /
           pathType: ImplementationSpecific
+  tls: []
+  # - secretName: pq-tls-dashboard-tls
+  #   hosts:
+  #     - chart-example.local
+  allowInsecureHttp: false
 
 # Resource limits and requests
 resources:
@@ -82,13 +104,17 @@ resources:
     cpu: 500m
     memory: 256Mi
 
-# Liveness and readiness probe configuration
+# Liveness and readiness probes: GET /health on the management port (the
+# chart always enables it; see server.mgmtPort). A TCP probe of the TLS port
+# would be logged and counted as a failed TLS handshake.
 livenessProbe:
   httpGet:
     path: /health
     port: mgmt
   initialDelaySeconds: 10
   periodSeconds: 30
+  timeoutSeconds: 5
+  failureThreshold: 3
 
 readinessProbe:
   httpGet:
@@ -96,6 +122,8 @@ readinessProbe:
     port: mgmt
   initialDelaySeconds: 5
   periodSeconds: 15
+  timeoutSeconds: 5
+  failureThreshold: 3
 
 # Horizontal Pod Autoscaler configuration
 autoscaling:
@@ -114,6 +142,19 @@ tolerations: []
 # Affinity rules
 affinity: {}
 
+# Writable copy of the configuration at /var/lib/pq-tls-server (the root
+# file system is read-only): an init container copies the rendered config
+# there when the volume holds none yet, and the server runs with it, so the
+# dashboard's first-run setup (admin account) and settings can be saved.
+# The default emptyDir lasts as long as the pod: a new pod (helm upgrade,
+# rollout, rescheduling) starts from the chart's config and asks for the
+# setup token again. With existingClaim (a PersistentVolumeClaim you create;
+# ReadWriteOnce means one replica) the account survives new pods, but the
+# chart's config is then copied only on the first start: later changes to
+# these values apply after you delete pq-tls-server.conf on the volume.
+persistence:
+  existingClaim: ""
+
 # Volumes
 volumes: []
 
@@ -122,32 +163,83 @@ volumeMounts: []
 
 # --- PQ-TLS Server Configuration ---
 
-# TLS certificate and key
-# If not set, the chart generates a self-signed certificate on first startup
+# TLS certificate and key. Sources, in order: existingTlsSecret (below),
+# tls.cert + tls.key, or a self-signed certificate the chart generates when
+# tls.selfSigned is true (kept across upgrades; for trying the chart out,
+# clients will not trust it). With none of them the chart refuses to render.
+# The server reloads certificates on SIGHUP only: after rotating the Secret
+# (e.g. cert-manager) restart the pods (kubectl rollout restart).
 tls:
   # PEM-encoded certificate
   cert: ""
   # PEM-encoded private key
   key: ""
+  selfSigned: true
+  # Extra DNS names for the self-signed certificate (the Service names are
+  # always included)
+  selfSignedDnsNames: []
+  # Path (inside the container) of a DER OCSP response to staple. Mount it
+  # with volumes/volumeMounts and keep it fresh, e.g. from a sidecar (a
+  # replaced file is picked up within ~10 s); the cert must then include the
+  # issuing CA.
+  ocspResponseFile: ""
 
 # Server configuration
 server:
   # TLS listen port (internal, mapped via service)
   port: 8443
-  # Management/metrics port
+  # Management/metrics/health port. Bound to 0.0.0.0 inside the pod so the
+  # probes, the mgmt Service and the ServiceMonitor can reach it.
   mgmtPort: 9090
-  # Worker threads (0 = auto-detect CPUs)
+  # Acceptor threads (0 = auto); each connection gets its own thread
   workers: 0
-  # Maximum concurrent connections
+  # Maximum concurrent client connections
   maxConnections: 1024
+  # TLS handshake / request-head deadline (ms)
+  handshakeTimeoutMs: 10000
+  # Graceful shutdown drain window (ms)
+  drainTimeoutMs: 10000
+  # "http" rewrites X-Forwarded-* / X-PQ-* headers; "tcp" relays opaque bytes
+  mode: http
 
-# Backend servers to proxy traffic to
+# Load balancers / ingress controllers in front of the server (IP or CIDR).
+# Their X-Forwarded-For chain is kept and X-Real-IP resolved from it; from
+# any other address these headers are replaced.
+trustedProxies: []
+# - "10.0.0.0/8"
+
+# Clients allowed on the management port (IP or CIDR, [mgmt] allow; empty =
+# any client that can reach the mgmt Service). It applies to the probes and
+# the ServiceMonitor too: include the node addresses (kubelet) and the
+# Prometheus pods.
+mgmtAllow: []
+# - "10.0.0.0/8"
+
+# Must exceed server.drainTimeoutMs (seconds)
+terminationGracePeriodSeconds: 30
+
+# Backend servers to proxy traffic to (at least one is required)
 backends: []
 # - address: "backend-service:8080"
 #   weight: 1
+# - address: "tls://secure-backend:8443;sni=secure-backend.internal"
 
-# TLS key exchange groups
-groups: "X25519MLKEM768:X25519"
+# TLS to tls:// backends (paths inside the container; mount the files with
+# volumes/volumeMounts). Empty ca = system CA store.
+backendTls:
+  ca: ""
+  clientCert: ""
+  clientKey: ""
+  verify: true
+
+# TLS key exchange groups, in preference order (unsupported ones are
+# skipped). '/' separates preference tuples: the post-quantum hybrids are
+# preferred over the classical fallbacks even if a client only sent a key
+# share for a classical group.
+groups: "X25519MLKEM768:SecP256r1MLKEM768/X25519:P-256"
+
+# Refuse clients that cannot negotiate post-quantum key exchange
+requirePq: false
 
 # Rate limiting (0 = disabled)
 rateLimit:
@@ -167,8 +259,7 @@ logging:
   json: false
   accessLog: true
 
-# Environment variables for the container
-# OPENSSL_MODULES and LD_LIBRARY_PATH are set automatically
+# Extra environment variables for the container
 extraEnv: []
 
 # Secret containing the TLS cert and key

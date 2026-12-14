@@ -11,6 +11,9 @@ BUILDDIR := $(PROJ)/build
 CC       := gcc
 CFLAGS   := -std=c11 -Wall -Wextra -O2 -fPIC -fstack-protector-strong
 CFLAGS   += -D_GNU_SOURCE
+# Single source of truth for the version: CMakeLists.txt project(VERSION)
+VERSION  := $(shell grep -m1 '^project' $(PROJ)/CMakeLists.txt | grep -o 'VERSION [0-9.]*' | cut -d' ' -f2)
+CFLAGS   += -DPQ_TLS_SERVER_VERSION=\"$(VERSION)\"
 
 # Vendor paths (liboqs only — OpenSSL comes from system libssl-dev)
 # For local development, use symlinked vendor. For production, point to CI's vendor location.
@@ -26,7 +29,6 @@ INCLUDES := -I$(PROJ)/src/common \
             -I$(PROJ)/src/core \
             -I$(PROJ)/src/http \
             -I$(PROJ)/src/proxy \
-            -I$(PROJ)/src/dashboard \
             -I$(PROJ)/src/mgmt \
             -I$(PROJ)/src/metrics \
             -I$(PROJ)/src/security \
@@ -40,42 +42,22 @@ LIBS     := -lssl -lcrypto -loqs -lpthread -lm -ldl
 # Source files
 # =========================================================================
 
-COMMON_SRCS := $(wildcard $(PROJ)/src/common/*.c)
-CORE_SRCS   := $(PROJ)/src/core/server_config.c \
-               $(PROJ)/src/core/connection_manager.c \
-               $(PROJ)/src/core/epoll_reactor.c \
-               $(PROJ)/src/core/graceful_drain.c \
-               $(PROJ)/src/core/master_worker.c
-HTTP_SRCS   := $(wildcard $(PROJ)/src/http/*.c)
-PROXY_SRCS  := $(PROJ)/src/proxy/http_proxy.c
-DASH_SRCS   := $(PROJ)/src/dashboard/dashboard.c
-MGMT_SRCS   := $(PROJ)/src/mgmt/mgmt_server.c \
-               $(PROJ)/src/mgmt/mgmt_auth.c \
-               $(PROJ)/src/mgmt/mgmt_api.c \
-               $(PROJ)/src/mgmt/config_writer.c \
-               $(PROJ)/src/mgmt/json_helpers.c \
-               $(PROJ)/src/mgmt/cert_manager.c \
-               $(PROJ)/src/mgmt/log_streamer.c \
-               $(PROJ)/src/mgmt/static_assets.c
-METRIC_SRCS := $(PROJ)/src/metrics/prometheus.c
-SEC_SRCS    := $(wildcard $(PROJ)/src/security/*.c)
-BENCH_SRCS  := $(PROJ)/src/benchmark/bench.c \
-               $(PROJ)/src/benchmark/bench_agility.c
-MAIN_SRC    := $(wildcard $(PROJ)/src/server/*.c)
+# The source lists are read from CMakeLists.txt, the single source of truth:
+# cmake_list NAME = the .c files in its set(NAME ...) block, comments removed.
+hash := \#
+cmake_list = $(addprefix $(PROJ)/,$(shell sed -n '/^set($(1)$$/,/^)/{s/$(hash).*//;p}' \
+               $(PROJ)/CMakeLists.txt | grep -o '[A-Za-z0-9_/.-]*\.c'))
 
-ALL_SRCS    := $(COMMON_SRCS) $(CORE_SRCS) $(HTTP_SRCS) $(PROXY_SRCS) \
-               $(DASH_SRCS) $(MGMT_SRCS) $(METRIC_SRCS) $(SEC_SRCS) $(BENCH_SRCS) $(MAIN_SRC)
+COMMON_SRCS := $(call cmake_list,COMMON_SOURCES)
+ALL_SRCS    := $(COMMON_SRCS) $(foreach l,CORE PROXY MGMT METRICS SECURITY BENCHMARK SERVER, \
+                                 $(call cmake_list,$(l)_SOURCES))
 ALL_OBJS    := $(patsubst $(PROJ)/%.c,$(BUILDDIR)/%.o,$(ALL_SRCS))
 
-# Test sources (exclude standalone test binaries that have their own main)
-TEST_SRCS   := $(filter-out $(PROJ)/tests/test_crypto_registry.c,$(wildcard $(PROJ)/tests/*.c))
-TEST_MOD_SRCS := $(PROJ)/src/http/http_parser.c \
-                 $(PROJ)/src/http/conn_pool.c \
-                 $(PROJ)/src/http/h2_frame.c \
-                 $(PROJ)/src/http/hpack.c \
-                 $(PROJ)/src/core/epoll_reactor.c \
-                 $(PROJ)/src/security/rate_limiter.c \
-                 $(PROJ)/src/security/acl.c
+# Unit tests (pq-tls-tests); test_crypto_registry.c has its own main
+TEST_SRCS     := $(call cmake_list,TEST_SOURCES)
+TEST_MOD_SRCS := $(call cmake_list,LIBRARY_MODULE_SOURCES) \
+                 $(call cmake_list,TEST_MODULE_SOURCES) \
+                 $(COMMON_SRCS)
 TEST_ALL_SRCS := $(TEST_SRCS) $(TEST_MOD_SRCS)
 TEST_OBJS    := $(patsubst $(PROJ)/%.c,$(BUILDDIR)/%.o,$(TEST_ALL_SRCS))
 
@@ -89,6 +71,10 @@ REGISTRY_TEST_MOD_SRCS := $(wildcard $(PROJ)/src/common/*.c) \
                           $(PROJ)/src/benchmark/bench_agility.c
 REGISTRY_TEST_ALL := $(REGISTRY_TEST_SRCS) $(REGISTRY_TEST_MOD_SRCS)
 REGISTRY_TEST_OBJS := $(patsubst $(PROJ)/%.c,$(BUILDDIR)/%.o,$(REGISTRY_TEST_ALL))
+# Plugins for its loader tests: tests/plugins/test_plugin.c once per variant
+PLUGIN_DIR := $(BUILDDIR)/test-plugins
+PLUGINS    := $(patsubst %,$(PLUGIN_DIR)/%.so,$(shell sed -n 's/^set(PQ_TEST_PLUGIN_VARIANTS \(.*\))/\1/p' $(PROJ)/CMakeLists.txt))
+$(BUILDDIR)/tests/test_crypto_registry.o: CFLAGS += -DPQ_TEST_PLUGIN_DIR=\"$(PLUGIN_DIR)\"
 
 # Benchmark runner sources
 BENCH_RUNNER_SRC := $(PROJ)/src/benchmark/bench_runner.c
@@ -116,7 +102,7 @@ $(BUILDDIR)/bin/pq-tls-server: $(ALL_OBJS)
 
 $(BUILDDIR)/bin/pq-tls-tests: $(TEST_OBJS)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -o $@ $^ -lssl -lcrypto -lpthread
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "=== Built: pq-tls-tests ==="
 
 $(BUILDDIR)/%.o: $(PROJ)/%.c
@@ -143,10 +129,14 @@ test-registry: $(BUILDDIR)/bin/test_crypto_registry
 	@echo "=== Running Crypto-Agility Registry Tests ==="
 	LD_LIBRARY_PATH=$(OQS_LIB) $(BUILDDIR)/bin/test_crypto_registry
 
-$(BUILDDIR)/bin/test_crypto_registry: $(REGISTRY_TEST_OBJS)
+$(BUILDDIR)/bin/test_crypto_registry: $(REGISTRY_TEST_OBJS) | $(PLUGINS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -ldl
 	@echo "=== Built: test_crypto_registry ==="
+
+$(PLUGIN_DIR)/%.so: $(PROJ)/tests/plugins/test_plugin.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -I$(PROJ)/src/common -DPLUGIN_VARIANT_$* -shared -o $@ $<
 
 hqc-plugin: $(BUILDDIR)/lib/pq_hqc_provider.so
 
