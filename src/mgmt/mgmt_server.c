@@ -997,12 +997,12 @@ int pq_mgmt_start(pq_conn_manager_t *mgr, pq_server_config_t *config,
         pq_server_log(PQ_LOG_WARN, "Management port %s accepts plain-HTTP connections from the "
                "network%s", g_bind_desc,
                config->mgmt_allow_count ? "" : "; restrict it with [mgmt] allow or a firewall");
-    /* 2.3.0 wrote "localhost_only = false" into every saved [mgmt]; the
+    /* Earlier versions wrote "localhost_only = false" into every saved [mgmt]; the
      * alias still decides the address (behaviour is kept), but say so. */
     if (config->mgmt_bind_by_alias == 2 ||
         (config->mgmt_bind_by_alias == 1 && !is_loopback(config->mgmt_bind)))
         pq_server_log(PQ_LOG_WARN | PQ_LOG_ALWAYS, "Management port %s: the address comes from "
-               "the deprecated line 'localhost_only = %s' in [mgmt] of %s%s%s. Version 2.3.0 "
+               "the deprecated line 'localhost_only = %s' in [mgmt] of %s%s%s. Earlier versions "
                "wrote that line into every saved configuration. Replace it with "
                "'bind = 127.0.0.1' to keep the dashboard on this host only, or with "
                "'bind = %s' to keep the current address.",

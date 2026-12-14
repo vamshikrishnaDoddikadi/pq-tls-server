@@ -131,7 +131,7 @@ check "management port in use: server exits with an error" "[ $rc -ne 0 ] && [ $
 check "...and says why" "grep -q 'Cannot listen on management port 127.0.0.1:$E_MGMT' '$WORK/e.out'"
 kill "$HOLDER" 2>/dev/null; wait "$HOLDER" 2>/dev/null
 
-# 2.3.0 saved 'localhost_only = false' everywhere; the line still decides
+# earlier versions saved 'localhost_only = false' everywhere; the line still decides
 # (false would mean 0.0.0.0, so the test uses true over a bind line)
 conf h "$H_TLS" "$H_MGMT" "[mgmt]
 bind = 0.0.0.0
