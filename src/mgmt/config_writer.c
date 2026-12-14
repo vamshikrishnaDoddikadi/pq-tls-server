@@ -192,7 +192,9 @@ int pq_server_config_save(const pq_server_config_t *cfg, const char *path) {
     /* [mgmt] */
     write_section(fp, "mgmt");
     write_kv_bool(fp, "enabled", cfg->mgmt_enabled);
-    write_kv_bool(fp, "localhost_only", cfg->mgmt_localhost_only);
+    write_kv(fp, "bind", cfg->mgmt_bind);
+    for (int i = 0; i < cfg->mgmt_allow_count; i++)
+        write_kv(fp, "allow", cfg->mgmt_allow[i]);
     if (cfg->mgmt_admin_user[0])
         write_kv(fp, "admin_user", cfg->mgmt_admin_user);
     if (cfg->mgmt_admin_pass_hash[0])

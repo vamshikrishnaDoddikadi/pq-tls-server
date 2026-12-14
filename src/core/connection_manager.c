@@ -18,10 +18,10 @@
  */
 
 #include "connection_manager.h"
+#include "server_log.h"
 #include "tls_policy.h"
 #include "ocsp_staple.h"
 #include "../proxy/http_proxy.h"
-#include "../dashboard/dashboard.h"
 #include "../mgmt/mgmt_server.h"
 #include "../mgmt/log_streamer.h"
 #include "../security/rate_limiter.h"
@@ -84,22 +84,25 @@ static void json_escape(char *dst, size_t dst_len, const char *src) {
     dst[j] = '\0';
 }
 
-__attribute__((format(printf, 3, 4)))
-static void mgr_log(pq_conn_manager_t *mgr, int lvl, const char *fmt, ...) {
-    if (lvl < mgr->config->log_level) return;
-
-    char msg[1024];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(msg, sizeof(msg), fmt, ap);
-    va_end(ap);
-
+/* ISO 8601 local time with UTC offset, e.g. 2026-12-14T09:00:00+01:00 */
+static void log_timestamp(char *ts, size_t len) {
     time_t now = time(NULL);
     struct tm tm;
     localtime_r(&now, &tm);
-    char ts[32];
-    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm);
-    const char *level = level_str[lvl < 4 ? lvl : 3];
+    size_t n = strftime(ts, len, "%Y-%m-%dT%H:%M:%S", &tm);
+    long off = tm.tm_gmtoff / 60;
+    snprintf(ts + n, len - n, "%c%02ld:%02ld", off < 0 ? '-' : '+',
+             labs(off) / 60, labs(off) % 60);
+}
+
+static void mgr_log_msg(pq_conn_manager_t *mgr, int lvl, int always, const char *msg) {
+    if (lvl < 0) lvl = 0;
+    if (lvl > 3) lvl = 3;
+    if (!always && lvl < mgr->config->log_level) return;
+
+    char ts[40];
+    log_timestamp(ts, sizeof(ts));
+    const char *level = level_str[lvl];
 
     /* Feed the dashboard's live log viewer (no-op when it is not running). */
     log_streamer_push(level, msg);
@@ -115,6 +118,38 @@ static void mgr_log(pq_conn_manager_t *mgr, int lvl, const char *fmt, ...) {
     }
     fflush(mgr->log_fp);
     pthread_mutex_unlock(&mgr->log_mutex);
+}
+
+__attribute__((format(printf, 3, 4)))
+static void mgr_log(pq_conn_manager_t *mgr, int lvl, const char *fmt, ...) {
+    if (lvl < mgr->config->log_level) return;
+
+    char msg[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    mgr_log_msg(mgr, lvl, 0, msg);
+}
+
+/* The manager whose logger pq_server_log() uses (set while one exists). */
+static pq_conn_manager_t *_Atomic g_log_mgr;
+
+void pq_server_log(int lvl, const char *fmt, ...) {
+    char msg[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    pq_conn_manager_t *mgr = atomic_load(&g_log_mgr);
+    if (mgr) {
+        mgr_log_msg(mgr, lvl & 0xff, (lvl & PQ_LOG_ALWAYS) != 0, msg);
+    } else {
+        char ts[40];
+        log_timestamp(ts, sizeof(ts));
+        fprintf(stderr, "[%s] [%s] %s\n", ts, level_str[(lvl & 0xff) > 3 ? 3 : lvl & 0xff], msg);
+    }
 }
 
 #define LOG_DEBUG(mgr, ...) mgr_log(mgr, 0, __VA_ARGS__)
@@ -1208,6 +1243,7 @@ pq_conn_manager_t* pq_conn_manager_create(const pq_server_config_t *cfg) {
     } else {
         mgr->log_fp = stderr;
     }
+    atomic_store(&g_log_mgr, mgr);
 
     /* Connection slots */
     mgr->slot_count = cfg->max_connections > 0 ? cfg->max_connections : 1;
@@ -1249,6 +1285,7 @@ pq_conn_manager_t* pq_conn_manager_create(const pq_server_config_t *cfg) {
 
     mgr->listen_fd = create_listen_socket(mgr);
     if (mgr->listen_fd < 0) goto fail;
+    if (cfg->health_port > 0 && pq_mgmt_listen(cfg) != 0) goto fail;
 
     /* Acceptor threads: a few suffice, connections get their own threads. */
     mgr->worker_count = cfg->worker_threads;
@@ -1268,7 +1305,7 @@ pq_conn_manager_t* pq_conn_manager_create(const pq_server_config_t *cfg) {
          * or an allowlist wider than intended: refuse to start instead. */
         if (pq_acl_replace(cfg->acl_mode, (const char (*)[64])cfg->acl_entries,
                            cfg->acl_count) != 0) {
-            fprintf(stderr, "Invalid [acl] entry: expected IPv4/IPv6 address or CIDR\n");
+            LOG_ERROR(mgr, "Invalid [acl] entry: expected IPv4/IPv6 address or CIDR");
             goto fail;
         }
         LOG_INFO(mgr, "ACL: mode=%s, %d entries",
@@ -1284,6 +1321,8 @@ pq_conn_manager_t* pq_conn_manager_create(const pq_server_config_t *cfg) {
     return mgr;
 
 fail:
+    pq_mgmt_stop();
+    atomic_store(&g_log_mgr, NULL);
     if (mgr->listen_fd >= 0) close(mgr->listen_fd);
     if (mgr->ssl_ctx) SSL_CTX_free(mgr->ssl_ctx);
     if (mgr->backend_ctx) SSL_CTX_free(mgr->backend_ctx);
@@ -1322,14 +1361,9 @@ int pq_conn_manager_run(pq_conn_manager_t *mgr) {
     if (mgr->config->health_port > 0) {
         /* The management server writes back into the (shared) config. */
         pq_server_config_t *mutable_cfg = (pq_server_config_t *)mgr->config;
-        if (pq_mgmt_start(mgr, mutable_cfg, mgr->config->health_port,
-                          mgr->config->config_file_path) == 0) {
-            LOG_INFO(mgr, "Management dashboard on http://%s:%d",
-                     mgr->config->mgmt_localhost_only ? "127.0.0.1" : "0.0.0.0",
-                     mgr->config->health_port);
-        } else if (pq_dashboard_start(mgr, mgr->config->health_port) == 0) {
-            LOG_INFO(mgr, "Dashboard (read-only) on http://0.0.0.0:%d",
-                     mgr->config->health_port);
+        if (pq_mgmt_start(mgr, mutable_cfg, mgr->config->config_file_path) != 0) {
+            atomic_store(&mgr->running, 0);
+            return -1;
         }
     }
 
@@ -1402,7 +1436,6 @@ void pq_conn_manager_stop(pq_conn_manager_t *mgr) {
     atomic_store(&mgr->running, 0);
     /* Idempotent; joins the management thread unless called from it. */
     pq_mgmt_stop();
-    pq_dashboard_stop();
     /* Wakes acceptors blocked in accept() (they get EINVAL). */
     if (mgr->listen_fd >= 0) shutdown(mgr->listen_fd, SHUT_RDWR);
 }
@@ -1438,6 +1471,7 @@ void pq_conn_manager_destroy(pq_conn_manager_t *mgr) {
 
     unload_providers(mgr);
     if (mgr->crypto_registry) pq_registry_destroy(mgr->crypto_registry);
+    atomic_store(&g_log_mgr, NULL);
     if (mgr->log_fp && mgr->log_fp != stderr) fclose(mgr->log_fp);
     free(mgr->workers);
     free(mgr->slots);

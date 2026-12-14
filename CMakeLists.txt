@@ -123,10 +123,6 @@ set(PROXY_SOURCES
     src/proxy/http_rewriter.c
 )
 
-set(DASHBOARD_SOURCES
-    src/dashboard/dashboard.c
-)
-
 set(MGMT_SOURCES
     src/mgmt/mgmt_server.c
     src/mgmt/mgmt_auth.c
@@ -182,7 +178,6 @@ add_executable(pq-tls-server
     ${CORE_SOURCES}
     ${HTTP_SOURCES}
     ${PROXY_SOURCES}
-    ${DASHBOARD_SOURCES}
     ${MGMT_SOURCES}
     ${METRICS_SOURCES}
     ${SECURITY_SOURCES}
@@ -194,7 +189,6 @@ target_include_directories(pq-tls-server PRIVATE
     ${CMAKE_SOURCE_DIR}/src/core
     ${CMAKE_SOURCE_DIR}/src/http
     ${CMAKE_SOURCE_DIR}/src/proxy
-    ${CMAKE_SOURCE_DIR}/src/dashboard
     ${CMAKE_SOURCE_DIR}/src/mgmt
     ${CMAKE_SOURCE_DIR}/src/metrics
     ${CMAKE_SOURCE_DIR}/src/security
@@ -249,6 +243,7 @@ add_executable(pq-tls-tests
     tests/test_crypto_providers.c # links pq_common (see below)
     tests/test_server_config.c
     tests/test_ocsp_staple.c
+    tests/test_mgmt_auth.c        # #includes src/mgmt/mgmt_auth.c and json_helpers.c
     # Dependencies for the modules under test
     src/http/http_parser.c
     src/http/conn_pool.c
@@ -270,7 +265,6 @@ target_include_directories(pq-tls-tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/core
     ${CMAKE_SOURCE_DIR}/src/http
     ${CMAKE_SOURCE_DIR}/src/proxy
-    ${CMAKE_SOURCE_DIR}/src/dashboard
     ${CMAKE_SOURCE_DIR}/src/metrics
     ${CMAKE_SOURCE_DIR}/src/security
     ${CMAKE_SOURCE_DIR}/src/benchmark
@@ -335,7 +329,7 @@ message(STATUS "  OpenSSL:    ${OPENSSL_VERSION}")
 message(STATUS "  liboqs:     ${OQS_LIBRARY}")
 message(STATUS "  Build type: ${CMAKE_BUILD_TYPE}")
 message(STATUS "  Install:    ${CMAKE_INSTALL_PREFIX}")
-message(STATUS "  Modules:    core http proxy dashboard mgmt metrics security benchmark")
+message(STATUS "  Modules:    core http proxy mgmt metrics security benchmark")
 message(STATUS "  New:        crypto-agility registry plugin-loader hybrid-combiner")
 message(STATUS "              bench-agility bench-runner")
 message(STATUS "  Tests:      ctest (unit + registry), tests/e2e/e2e.sh (end-to-end)")

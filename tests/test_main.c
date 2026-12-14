@@ -25,6 +25,7 @@ int run_crypto_hpke_tests(void);
 int run_crypto_provider_tests(void);
 int run_server_config_tests(void);
 int run_ocsp_staple_tests(void);
+int run_mgmt_auth_tests(void);
 
 typedef struct {
     const char *name;
@@ -47,6 +48,7 @@ static const test_suite_t suites[] = {
     { "Crypto: Providers",  run_crypto_provider_tests },
     { "Server Config",      run_server_config_tests },
     { "OCSP Stapling",      run_ocsp_staple_tests },
+    { "Mgmt Auth + JSON",   run_mgmt_auth_tests },
 };
 
 int main(void) {

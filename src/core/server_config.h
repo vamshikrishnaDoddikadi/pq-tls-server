@@ -19,6 +19,7 @@
 #define PQ_MAX_GROUPS     512
 #define PQ_MAX_ACL        256
 #define PQ_MAX_TRUSTED_PROXIES 64
+#define PQ_MAX_MGMT_ALLOW      32
 
 /* Default TLS key exchange groups: the hybrid post-quantum groups (IETF
  * draft-ietf-tls-ecdhe-mlkem) in their own preference tuple, then classical
@@ -128,8 +129,10 @@ typedef struct {
     char      mgmt_admin_pass_hash[128];     /* PBKDF2 hash                      */
     char      mgmt_totp_secret[64];          /* TOTP base32 secret (RFC 6238)    */
     char      cert_store_path[PQ_MAX_PATH];  /* Certificate store directory       */
-    int       mgmt_enabled;                  /* Management UI on/off              */
-    int       mgmt_localhost_only;           /* Bind mgmt UI to 127.0.0.1 only    */
+    int       mgmt_enabled;                  /* UI + API on (off: /health, /metrics only) */
+    char      mgmt_bind[64];                 /* Management listen address (127.0.0.1) */
+    char      mgmt_allow[PQ_MAX_MGMT_ALLOW][64]; /* Clients allowed on the mgmt port */
+    int       mgmt_allow_count;              /* 0 = any client                    */
 
     /* --- Misc --- */
     int       verbose;

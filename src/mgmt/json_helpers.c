@@ -69,51 +69,42 @@ void jb_array_end(json_builder_t *jb) {
     jb->need_comma = 1;
 }
 
-void jb_key(json_builder_t *jb, const char *key) {
-    jb_maybe_comma(jb);
+static void jb_escaped(json_builder_t *jb, const char *s) {
     jb_append(jb, "\"", 1);
-    /* Escape key */
-    for (const char *p = key; *p; p++) {
-        switch (*p) {
+    for (const char *p = s ? s : ""; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+        switch (ch) {
         case '"':  jb_append(jb, "\\\"", 2); break;
         case '\\': jb_append(jb, "\\\\", 2); break;
+        case '\b': jb_append(jb, "\\b", 2);  break;
+        case '\f': jb_append(jb, "\\f", 2);  break;
         case '\n': jb_append(jb, "\\n", 2);  break;
         case '\r': jb_append(jb, "\\r", 2);  break;
         case '\t': jb_append(jb, "\\t", 2);  break;
-        default:   jb_append(jb, p, 1);      break;
+        default:
+            if (ch < 0x20 || ch == 0x7f) {
+                char esc[8];
+                snprintf(esc, sizeof(esc), "\\u%04x", ch);
+                jb_append(jb, esc, 6);
+            } else {
+                jb_append(jb, p, 1);
+            }
+            break;
         }
     }
-    jb_append(jb, "\":", 2);
+    jb_append(jb, "\"", 1);
+}
+
+void jb_key(json_builder_t *jb, const char *key) {
+    jb_maybe_comma(jb);
+    jb_escaped(jb, key);
+    jb_append(jb, ":", 1);
     jb->need_comma = 0;
 }
 
 void jb_val_str(json_builder_t *jb, const char *val) {
     jb_maybe_comma(jb);
-    jb_append(jb, "\"", 1);
-    if (val) {
-        for (const char *p = val; *p; p++) {
-            unsigned char ch = (unsigned char)*p;
-            switch (*p) {
-            case '"':  jb_append(jb, "\\\"", 2); break;
-            case '\\': jb_append(jb, "\\\\", 2); break;
-            case '\b': jb_append(jb, "\\b", 2);  break;
-            case '\f': jb_append(jb, "\\f", 2);  break;
-            case '\n': jb_append(jb, "\\n", 2);  break;
-            case '\r': jb_append(jb, "\\r", 2);  break;
-            case '\t': jb_append(jb, "\\t", 2);  break;
-            default:
-                if (ch < 0x20) {
-                    char esc[8];
-                    snprintf(esc, sizeof(esc), "\\u%04x", ch);
-                    jb_append(jb, esc, 6);
-                } else {
-                    jb_append(jb, p, 1);
-                }
-                break;
-            }
-        }
-    }
-    jb_append(jb, "\"", 1);
+    jb_escaped(jb, val);
     jb->need_comma = 1;
 }
 
@@ -207,18 +198,16 @@ json_tok_type_t jp_next(json_parser_t *jp) {
     case '"': {
         jp->pos++; /* skip opening quote */
         size_t start = jp->pos;
-        while (jp->pos < jp->len) {
-            if (jp->json[jp->pos] == '\\') {
-                jp->pos += 2;
-                if (jp->pos > jp->len) break;
-                continue;
-            }
-            if (jp->json[jp->pos] == '"') break;
-            jp->pos++;
+        while (jp->pos < jp->len && jp->json[jp->pos] != '"')
+            jp->pos += jp->json[jp->pos] == '\\' ? 2 : 1;
+        if (jp->pos >= jp->len) {       /* unterminated (or ends in a lone '\\') */
+            jp->pos = jp->len;
+            jp->type = JSON_TOK_ERROR;
+            return jp->type;
         }
         jp->val_start = jp->json + start;
         jp->val_len = jp->pos - start;
-        if (jp->pos < jp->len) jp->pos++; /* skip closing quote */
+        jp->pos++;                      /* skip closing quote */
         jp->type = JSON_TOK_STRING;
         return jp->type;
     }
@@ -284,24 +273,71 @@ json_tok_type_t jp_next(json_parser_t *jp) {
     }
 }
 
+static int hex4(const char *p, size_t avail, unsigned *out) {
+    if (avail < 4) return -1;
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = p[i];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (unsigned)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (unsigned)(c - 'A' + 10);
+        else return -1;
+    }
+    *out = v;
+    return 0;
+}
+
 int jp_string_value(const json_parser_t *jp, char *buf, size_t buf_size) {
     if (jp->type != JSON_TOK_STRING || !buf || buf_size == 0) return -1;
 
     size_t j = 0;
-    for (size_t i = 0; i < jp->val_len && j < buf_size - 1; i++) {
-        if (jp->val_start[i] == '\\' && i + 1 < jp->val_len) {
-            i++;
-            switch (jp->val_start[i]) {
-            case '"':  buf[j++] = '"';  break;
-            case '\\': buf[j++] = '\\'; break;
-            case 'n':  buf[j++] = '\n'; break;
-            case 'r':  buf[j++] = '\r'; break;
-            case 't':  buf[j++] = '\t'; break;
-            case '/':  buf[j++] = '/';  break;
-            default:   buf[j++] = jp->val_start[i]; break;
+    const char *v = jp->val_start;
+    size_t n = jp->val_len;
+    for (size_t i = 0; i < n && j < buf_size - 1; i++) {
+        if (v[i] != '\\' || i + 1 >= n) {
+            buf[j++] = v[i];
+            continue;
+        }
+        i++;
+        switch (v[i]) {
+        case 'b': buf[j++] = '\b'; break;
+        case 'f': buf[j++] = '\f'; break;
+        case 'n': buf[j++] = '\n'; break;
+        case 'r': buf[j++] = '\r'; break;
+        case 't': buf[j++] = '\t'; break;
+        case 'u': {
+            /* \uXXXX (and surrogate pairs) as UTF-8; NUL and unpaired
+             * surrogates become U+FFFD so the C string stays whole. */
+            unsigned cp, lo;
+            if (hex4(v + i + 1, n - i - 1, &cp) != 0) { buf[j++] = 'u'; break; }
+            i += 4;
+            if (cp >= 0xD800 && cp <= 0xDBFF && i + 6 < n && v[i + 1] == '\\' &&
+                v[i + 2] == 'u' && hex4(v + i + 3, n - i - 3, &lo) == 0 &&
+                lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                i += 6;
+            } else if (cp == 0 || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                cp = 0xFFFD;
             }
-        } else {
-            buf[j++] = jp->val_start[i];
+            char u[4];
+            size_t ul;
+            if (cp < 0x80)        { u[0] = (char)cp; ul = 1; }
+            else if (cp < 0x800)  { u[0] = (char)(0xC0 | (cp >> 6));
+                                    u[1] = (char)(0x80 | (cp & 0x3F)); ul = 2; }
+            else if (cp < 0x10000){ u[0] = (char)(0xE0 | (cp >> 12));
+                                    u[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                                    u[2] = (char)(0x80 | (cp & 0x3F)); ul = 3; }
+            else                  { u[0] = (char)(0xF0 | (cp >> 18));
+                                    u[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+                                    u[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                                    u[3] = (char)(0x80 | (cp & 0x3F)); ul = 4; }
+            if (j + ul > buf_size - 1) { i = n; break; }     /* does not fit: stop */
+            memcpy(buf + j, u, ul);
+            j += ul;
+            break;
+        }
+        default:   buf[j++] = v[i]; break;      /* \" \\ \/ */
         }
     }
     buf[j] = '\0';

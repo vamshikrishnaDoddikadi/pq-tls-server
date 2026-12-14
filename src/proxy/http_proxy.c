@@ -25,7 +25,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <sys/uio.h>
-#include <syslog.h>
+#include "../core/server_log.h"
 
 #define PROXY_BUF_SIZE  65536  /* holds several 16 KiB TLS records */
 #define RELAY_TICK_MS   1000   /* granularity of timeout / shutdown checks */
@@ -59,8 +59,7 @@ int pq_proxy_connect_upstream(const char *host, uint16_t port, int timeout_ms) {
     int gai = getaddrinfo(host, port_str, &hints, &res);
     if (gai != 0) {
         /* SECURITY: Log upstream connection failures for debugging */
-        syslog(LOG_ERR, "proxy: getaddrinfo(%s:%s) failed: %s", host, port_str, gai_strerror(gai));
-        fprintf(stderr, "proxy: getaddrinfo(%s:%s) failed: %s\n", host, port_str, gai_strerror(gai));
+        pq_server_log(PQ_LOG_DEBUG, "proxy: getaddrinfo(%s:%s) failed: %s", host, port_str, gai_strerror(gai));
         return -1;
     }
 
@@ -70,7 +69,7 @@ int pq_proxy_connect_upstream(const char *host, uint16_t port, int timeout_ms) {
         fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (fd < 0) {
             last_err = errno;
-            syslog(LOG_WARNING, "proxy: socket() for %s failed: %s", host, strerror(errno));
+            pq_server_log(PQ_LOG_DEBUG, "proxy: socket() for %s failed: %s", host, strerror(errno));
             continue;
         }
 
@@ -84,7 +83,7 @@ int pq_proxy_connect_upstream(const char *host, uint16_t port, int timeout_ms) {
         }
         if (errno != EINPROGRESS) {
             last_err = errno;
-            syslog(LOG_WARNING, "proxy: connect() to %s:%s failed: %s", host, port_str, strerror(errno));
+            pq_server_log(PQ_LOG_DEBUG, "proxy: connect() to %s:%s failed: %s", host, port_str, strerror(errno));
             close(fd); fd = -1;
             continue;
         }
@@ -94,7 +93,7 @@ int pq_proxy_connect_upstream(const char *host, uint16_t port, int timeout_ms) {
         ret = poll(&pfd, 1, timeout_ms);
         if (ret <= 0) {
             last_err = (ret == 0) ? ETIMEDOUT : errno;
-            syslog(LOG_WARNING, "proxy: poll() timeout connecting to %s:%s", host, port_str);
+            pq_server_log(PQ_LOG_DEBUG, "proxy: poll() timeout connecting to %s:%s", host, port_str);
             close(fd); fd = -1;
             continue;
         }
@@ -105,7 +104,7 @@ int pq_proxy_connect_upstream(const char *host, uint16_t port, int timeout_ms) {
         getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen);
         if (err != 0) {
             last_err = err;
-            syslog(LOG_WARNING, "proxy: SO_ERROR=%d connecting to %s:%s: %s", err, host, port_str, strerror(err));
+            pq_server_log(PQ_LOG_DEBUG, "proxy: SO_ERROR=%d connecting to %s:%s: %s", err, host, port_str, strerror(err));
             close(fd); fd = -1;
             continue;
         }
@@ -121,7 +120,7 @@ int pq_proxy_connect_upstream(const char *host, uint16_t port, int timeout_ms) {
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
     } else {
         /* SECURITY: Log when all connection attempts fail */
-        syslog(LOG_ERR, "proxy: all connect attempts to %s:%s failed (last error: %s)",
+        pq_server_log(PQ_LOG_DEBUG, "proxy: all connect attempts to %s:%s failed (last error: %s)",
                host, port_str, strerror(last_err));
     }
 

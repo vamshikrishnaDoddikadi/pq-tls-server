@@ -29,7 +29,6 @@ INCLUDES := -I$(PROJ)/src/common \
             -I$(PROJ)/src/core \
             -I$(PROJ)/src/http \
             -I$(PROJ)/src/proxy \
-            -I$(PROJ)/src/dashboard \
             -I$(PROJ)/src/mgmt \
             -I$(PROJ)/src/metrics \
             -I$(PROJ)/src/security \
@@ -54,7 +53,6 @@ CORE_SRCS   := $(PROJ)/src/core/server_config.c \
 HTTP_SRCS   := $(wildcard $(PROJ)/src/http/*.c)
 PROXY_SRCS  := $(PROJ)/src/proxy/http_proxy.c \
                $(PROJ)/src/proxy/http_rewriter.c
-DASH_SRCS   := $(PROJ)/src/dashboard/dashboard.c
 MGMT_SRCS   := $(PROJ)/src/mgmt/mgmt_server.c \
                $(PROJ)/src/mgmt/mgmt_auth.c \
                $(PROJ)/src/mgmt/mgmt_api.c \
@@ -70,7 +68,7 @@ BENCH_SRCS  := $(PROJ)/src/benchmark/bench.c \
 MAIN_SRC    := $(wildcard $(PROJ)/src/server/*.c)
 
 ALL_SRCS    := $(COMMON_SRCS) $(CORE_SRCS) $(HTTP_SRCS) $(PROXY_SRCS) \
-               $(DASH_SRCS) $(MGMT_SRCS) $(METRIC_SRCS) $(SEC_SRCS) $(BENCH_SRCS) $(MAIN_SRC)
+               $(MGMT_SRCS) $(METRIC_SRCS) $(SEC_SRCS) $(BENCH_SRCS) $(MAIN_SRC)
 ALL_OBJS    := $(patsubst $(PROJ)/%.c,$(BUILDDIR)/%.o,$(ALL_SRCS))
 
 # Test sources (exclude standalone test binaries that have their own main)
