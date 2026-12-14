@@ -82,7 +82,7 @@ address = 127.0.0.1
 port = $1
 [tls]
 cert = $WORK/chain.pem
-key = $WORK/leaf.key
+key = $WORK/server.key
 handshake_timeout = 2000
 ${2:-}
 [upstream]
@@ -134,6 +134,7 @@ leaf() {
 leaf leaf
 leaf renewed
 cp leaf-chain.pem chain.pem
+cp leaf.key server.key
 
 python3 "$ROOT/tests/e2e/echo_backend.py" "$BACKEND_PORT" &
 PIDS+=($!)
@@ -299,6 +300,49 @@ timeout 10 "$BIN" --config gnopq.conf >gnopq.log 2>&1
 check "require_pq with a classical-only list: refused, the cause named" \
     'grep -q "no post-quantum key exchange is available.*contains no post-quantum group" gnopq.log &&
      ! grep -q "use OpenSSL >= 3.5" gnopq.log'
+
+# --- OCSP ------------------------------------------------------------------
+echo "== OCSP"
+ocsp_status() {
+    sclient "$1" -status -CAfile ca.pem | grep -E "Cert Status|no responses? sent"
+}
+P=$((PORT + 8)) HP=$((PORT + 9))
+{ conf "$P" "ocsp_response = $WORK/staple.ocsp"; health "$HP"; } >ocsp.conf
+cp leaf-good.ocsp staple.ocsp
+start ocsp; OS=$SRV
+if wait_port "$P"; then
+    check "response for the certificate stapled" 'ocsp_status "$P" | grep -q "Cert Status: good"'
+    old=$(serial "$P")
+    # Renewal: new certificate and key, the OCSP file still for the old one.
+    cp renewed-chain.pem chain.pem && cp renewed.key server.key
+    kill -HUP "$OS"
+    wait_log ocsp.log "TLS configuration reloaded"
+    new=$(serial "$P")
+    check "renewed certificate applied on SIGHUP although the OCSP file is for the old one" \
+        '[ -n "$new" ] && [ "$new" != "$old" ] && [ "$new" = "$(openssl x509 -in renewed.pem -noout -serial | cut -d= -f2)" ]'
+    check "the stale response is not stapled and the reason is logged" \
+        'ocsp_status "$P" | grep -Eq "no responses? sent" && grep -q "WARN.*not a response for this server certificate" ocsp.log'
+    check "metrics: nothing stapled" '[ "$(metric "$HP" pqtls_ocsp_stapling)" = 0 ]'
+else
+    bad "server with ocsp_response did not start"; cat ocsp.log
+fi
+stop "$OS"
+start ocsp
+OS=$SRV
+check "restart with an OCSP file for another certificate still starts" 'wait_port "$P"'
+stop "$OS"
+cp leaf-chain.pem chain.pem && cp leaf.key server.key
+
+cp leaf-nonext.ocsp staple.ocsp
+start ocsp; OS=$SRV
+if wait_port "$P"; then
+    check "response without nextUpdate: stapled, next update exported as +Inf" \
+        'ocsp_status "$P" | grep -q "Cert Status: good" && [ "$(metric "$HP" pqtls_ocsp_stapling)" = 1 ] &&
+         [ "$(metric "$HP" pqtls_ocsp_next_update_timestamp_seconds)" = "+Inf" ]'
+else
+    bad "server with an OCSP response without nextUpdate did not start"; cat ocsp.log
+fi
+stop "$OS"
 
 echo
 echo "e2e-tls: $PASS passed, $FAIL failed, $SKIP skipped"
