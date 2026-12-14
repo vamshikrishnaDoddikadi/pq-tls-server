@@ -157,6 +157,10 @@ static int parse_upstream(const char *str, pq_upstream_t *u) {
     return 0;
 }
 
+int pq_server_config_parse_backend(const char *spec, pq_upstream_t *u) {
+    return parse_upstream(spec, u);
+}
+
 /* Append one trusted-proxy range ("10.0.0.0/8", "2001:db8::1"). */
 static int add_trusted_proxy(pq_server_config_t *cfg, const char *val) {
     pq_cidr_t c;

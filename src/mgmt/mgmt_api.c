@@ -22,7 +22,21 @@
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <stdatomic.h>
+#include <stdarg.h>
+#include <limits.h>
+#include <sys/stat.h>
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/err.h>
+
+/* Set by the build from the CMake project version (one source of truth). */
+#ifndef PQ_TLS_SERVER_VERSION
+#define PQ_TLS_SERVER_VERSION "unknown"
+#endif
+
+/* Where settings are saved when the server was started without a config
+ * file (the first path the server loads automatically at startup). */
+#define DEFAULT_CONFIG_PATH "/etc/pq-tls-server/pq-tls-server.conf"
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
@@ -86,7 +100,7 @@ static void send_json_with_cookie(int fd, const char *json, const char *token) {
 }
 
 static void send_error(int fd, const char *status, const char *message) {
-    char buf[512];
+    char buf[4096];
     json_builder_t jb;
     jb_init(&jb, buf, sizeof(buf));
     jb_object_start(&jb);
@@ -94,6 +108,17 @@ static void send_error(int fd, const char *status, const char *message) {
     jb_object_end(&jb);
     jb_finish(&jb);
     send_json(fd, status, buf);
+}
+
+static void send_error_fmt(int fd, const char *status, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+static void send_error_fmt(int fd, const char *status, const char *fmt, ...) {
+    char msg[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    send_error(fd, status, msg);
 }
 
 static int require_auth(mgmt_api_ctx_t *ctx) {
@@ -137,6 +162,73 @@ static int valid_groups(const char *s) {
             return 0;
     }
     return 1;
+}
+
+/* ======================================================================== */
+/* Saving the configuration                                                  */
+/* ======================================================================== */
+
+/* The management API runs on one thread, so these need no lock.
+ * g_saved: the settings as last saved (until the first save: as the server
+ * started). Only the settings that differ from it are written, so values
+ * given on the command line never end up in the file.
+ * g_cli_backends: backends given with --backend (not in the file at startup);
+ * they are left out when a changed backend list is saved.
+ * g_before: the settings before the current request, to undo a change that
+ * only takes effect after a restart but could not be saved. */
+static pq_server_config_t g_saved, g_before;
+static pq_upstream_t g_cli_backends[PQ_MAX_UPSTREAMS];
+static int g_cli_backend_count;
+static int g_saved_ready;
+
+static const char *config_path(const mgmt_api_ctx_t *ctx) {
+    return (ctx->config_path && ctx->config_path[0]) ? ctx->config_path : DEFAULT_CONFIG_PATH;
+}
+
+static void capture_saved_state(mgmt_api_ctx_t *ctx) {
+    if (g_saved_ready) return;
+    g_saved_ready = 1;
+    pq_conn_manager_config_rdlock(ctx->mgr);
+    g_saved = *ctx->config;
+    pq_conn_manager_config_unlock(ctx->mgr);
+
+    pq_server_config_t *file = malloc(sizeof(*file));
+    if (!file) return;
+    pq_server_config_defaults(file);
+    const char *path = config_path(ctx);
+    /* No file: every backend came from the command line. A file that no
+     * longer loads: assume none did. */
+    if (access(path, F_OK) != 0 || pq_server_config_load(file, path) == 0)
+        g_cli_backend_count = pq_config_cli_backends(&g_saved, file, g_cli_backends);
+    free(file);
+}
+
+/* Save the settings changed since the last save. */
+static int persist_config(mgmt_api_ctx_t *ctx, char *err, size_t errlen) {
+    capture_saved_state(ctx);
+    pq_server_config_t *snap = malloc(sizeof(*snap));
+    if (!snap) { snprintf(err, errlen, "out of memory"); return -1; }
+    pq_conn_manager_config_rdlock(ctx->mgr);
+    *snap = *ctx->config;
+    pq_conn_manager_config_unlock(ctx->mgr);
+    int rc = pq_server_config_save_changes(snap, &g_saved, g_cli_backends, g_cli_backend_count,
+                                           config_path(ctx), err, errlen);
+    if (rc == 0) g_saved = *snap;
+    OPENSSL_cleanse(snap, sizeof(*snap));
+    free(snap);
+    return rc;
+}
+
+/* Can the configuration be saved? (For the UI to warn before a change.) */
+static int config_writable(const char *path) {
+    if (access(path, F_OK) == 0) return access(path, W_OK) == 0;
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (!slash) return access(".", W_OK) == 0;
+    if (slash == dir) slash[1] = '\0';
+    else *slash = '\0';
+    return access(dir, W_OK) == 0;
 }
 
 /* ======================================================================== */
@@ -279,24 +371,37 @@ void mgmt_api_auth_setup(mgmt_api_ctx_t *ctx) {
         return;
     }
 
-    /* Update config */
+    /* Create the account and save it. An account that cannot be saved is
+     * not created: it would vanish at the next restart and reopen setup. */
+    pq_server_config_t *c = ctx->config;
+    char old_user[sizeof(c->mgmt_admin_user)], old_hash[sizeof(c->mgmt_admin_pass_hash)];
     pq_conn_manager_config_wrlock(ctx->mgr);
-    snprintf(ctx->config->mgmt_admin_user, sizeof(ctx->config->mgmt_admin_user), "%s", username);
-    snprintf(ctx->config->mgmt_admin_pass_hash, sizeof(ctx->config->mgmt_admin_pass_hash), "%s", hash);
-    ctx->config->mgmt_enabled = 1;
+    memcpy(old_user, c->mgmt_admin_user, sizeof(old_user));
+    memcpy(old_hash, c->mgmt_admin_pass_hash, sizeof(old_hash));
+    int old_enabled = c->mgmt_enabled;
+    snprintf(c->mgmt_admin_user, sizeof(c->mgmt_admin_user), "%s", username);
+    snprintf(c->mgmt_admin_pass_hash, sizeof(c->mgmt_admin_pass_hash), "%s", hash);
+    c->mgmt_enabled = 1;
     pq_conn_manager_config_unlock(ctx->mgr);
+
+    char err[1024];
+    if (persist_config(ctx, err, sizeof(err)) != 0) {
+        pq_conn_manager_config_wrlock(ctx->mgr);
+        memcpy(c->mgmt_admin_user, old_user, sizeof(old_user));
+        memcpy(c->mgmt_admin_pass_hash, old_hash, sizeof(old_hash));
+        c->mgmt_enabled = old_enabled;
+        pq_conn_manager_config_unlock(ctx->mgr);
+        mgmt_auth_audit_log(ctx->client_ip, username, "SETUP_SAVE_FAILED");
+        send_error_fmt(ctx->client_fd, "500 Internal Server Error",
+                       "The admin account was not created because it could not be saved: %s. "
+                       "Make the configuration file writable by the server (or start the server "
+                       "with --config pointing to a writable file), then run the setup again.",
+                       err);
+        return;
+    }
     mgmt_auth_setup_token_clear();
     mgmt_auth_login_rate_check(ctx->client_ip, 1);
     mgmt_auth_audit_log(ctx->client_ip, username, "SETUP_COMPLETE");
-
-    /* Save config — use default path if none set */
-    pq_conn_manager_config_rdlock(ctx->mgr);
-    if (ctx->config_path && ctx->config_path[0]) {
-        pq_server_config_save(ctx->config, ctx->config_path);
-    } else {
-        pq_server_config_save(ctx->config, "/etc/pq-tls-server/pq-tls-server.conf");
-    }
-    pq_conn_manager_config_unlock(ctx->mgr);
 
     /* Create session */
     char token[MGMT_TOKEN_HEX_LEN + 1];
@@ -318,10 +423,16 @@ void mgmt_api_config_get(mgmt_api_ctx_t *ctx) {
     if (!require_auth(ctx)) return;
 
     const pq_server_config_t *cfg = ctx->config;
-    char buf[16384];
+    /* 256 ACL entries, 16 backends and 64 trusted proxies do not fit in 16 KB */
+    size_t cap = 256 * 1024;
+    char *buf = malloc(cap);
     char effective_groups[PQ_MAX_GROUPS];
     json_builder_t jb;
-    jb_init(&jb, buf, sizeof(buf));
+    if (!buf) {
+        send_error(ctx->client_fd, "503 Service Unavailable", "Out of memory");
+        return;
+    }
+    jb_init(&jb, buf, cap);
 
     pq_conn_manager_tls_groups(ctx->mgr, effective_groups, sizeof(effective_groups));
     pq_conn_manager_config_rdlock(ctx->mgr);
@@ -436,41 +547,69 @@ void mgmt_api_config_get(mgmt_api_ctx_t *ctx) {
     /* restart_pending */
     jb_key_bool(&jb, "restart_pending", atomic_load(&ctx->mgr->restart_pending));
 
+    /* where changes are saved, and whether that can work */
+    jb_key_str(&jb, "config_file", config_path(ctx));
+    jb_key_bool(&jb, "config_writable", config_writable(config_path(ctx)));
+
     jb_object_end(&jb);
     pq_conn_manager_config_unlock(ctx->mgr);
     if (jb_finish(&jb) == 0) {
+        free(buf);
         send_error(ctx->client_fd, "500 Internal Server Error", "Config too large");
         return;
     }
 
     send_json(ctx->client_fd, "200 OK", buf);
+    free(buf);
 }
 
 /* ======================================================================== */
 /* Config PUT handlers                                                       */
 /* ======================================================================== */
 
+/* Save the change and answer. A change that takes effect only after a
+ * restart and cannot be saved is undone (the restart would discard it);
+ * other changes are already live and stay so until the next restart. */
 static void save_and_respond(mgmt_api_ctx_t *ctx, int restart_required) {
-    if (ctx->config_path && ctx->config_path[0]) {
-        pq_conn_manager_config_rdlock(ctx->mgr);
-        int rc = pq_server_config_save(ctx->config, ctx->config_path);
-        pq_conn_manager_config_unlock(ctx->mgr);
-        if (rc != 0) {
-            send_error(ctx->client_fd, "500 Internal Server Error",
-                       "Applied, but saving the configuration file failed");
-            return;
+    const char *path = config_path(ctx);
+    char err[1024], msg[2048], buf[4096];
+    json_builder_t jb;
+
+    if (persist_config(ctx, err, sizeof(err)) != 0) {
+        if (restart_required) {
+            pq_conn_manager_config_wrlock(ctx->mgr);
+            *ctx->config = g_before;
+            pq_conn_manager_config_unlock(ctx->mgr);
+            snprintf(msg, sizeof(msg), "Not saved: %s. This setting takes effect only after "
+                     "a restart, which would discard it, so nothing was changed.", err);
+        } else {
+            snprintf(msg, sizeof(msg), "Applied to the running server, but not saved: %s. "
+                     "The change will be lost at the next restart.", err);
         }
+        jb_init(&jb, buf, sizeof(buf));
+        jb_object_start(&jb);
+        jb_key_str(&jb, "error", msg);
+        jb_key_bool(&jb, "applied", !restart_required);
+        jb_key_bool(&jb, "saved", 0);
+        jb_key_str(&jb, "config_file", path);
+        jb_object_end(&jb);
+        jb_finish(&jb);
+        send_json(ctx->client_fd, "500 Internal Server Error", buf);
+        return;
     }
 
     if (restart_required) {
         atomic_store(&ctx->mgr->restart_pending, 1);
     }
 
-    char buf[128];
-    snprintf(buf, sizeof(buf),
-             "{\"status\":\"%s\",\"restart_required\":%s}",
-             restart_required ? "saved" : "applied",
-             restart_required ? "true" : "false");
+    jb_init(&jb, buf, sizeof(buf));
+    jb_object_start(&jb);
+    jb_key_str(&jb, "status", restart_required ? "saved" : "applied");
+    jb_key_bool(&jb, "restart_required", restart_required);
+    jb_key_bool(&jb, "saved", 1);
+    jb_key_str(&jb, "config_file", path);
+    jb_object_end(&jb);
+    jb_finish(&jb);
     send_json(ctx->client_fd, "200 OK", buf);
 }
 
@@ -1249,6 +1388,14 @@ void mgmt_api_algorithms(mgmt_api_ctx_t *ctx) {
 int mgmt_api_dispatch(mgmt_api_ctx_t *ctx) {
     const char *m = ctx->method;
     const char *p = ctx->path;
+
+    /* Before any handler can change the configuration. */
+    capture_saved_state(ctx);
+    if (strcmp(m, "PUT") == 0) {
+        pq_conn_manager_config_rdlock(ctx->mgr);
+        g_before = *ctx->config;
+        pq_conn_manager_config_unlock(ctx->mgr);
+    }
 
     /* CORS preflight */
     if (strcmp(m, "OPTIONS") == 0) {

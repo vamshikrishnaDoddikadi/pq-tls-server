@@ -152,6 +152,13 @@ int pq_server_config_load(pq_server_config_t *cfg, const char *path);
 int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv);
 
 /**
+ * Parse one backend specification exactly as [upstream] backend and
+ * --backend do (used by the management API to validate its input).
+ * @return 0 on success, -1 on a malformed specification.
+ */
+int pq_server_config_parse_backend(const char *spec, pq_upstream_t *u);
+
+/**
  * Validate configuration (cert/key exist, port > 0, at least one upstream, etc.).
  *
  * @return 0 on success, -1 on validation error (message printed to stderr).
