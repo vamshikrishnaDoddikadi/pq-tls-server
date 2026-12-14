@@ -344,6 +344,57 @@ else
 fi
 stop "$OS"
 
+# --- SIGHUP reload ---------------------------------------------------------
+echo "== SIGHUP reload"
+P=$((PORT + 10)) HP=$((PORT + 11))
+{ conf "$P"; health "$HP"; } >reload.conf
+start reload; RS=$SRV
+# hup N: SIGHUP, then wait until N reloads have finished (applied or refused)
+hup() {
+    kill -HUP "$RS"
+    for _ in $(seq 1 50); do
+        [ "$(grep -c "TLS configuration reloaded\|Reload: cannot use\|TLS reload FAILED" reload.log)" -ge "$1" ] &&
+            return 0
+        sleep 0.1
+    done
+}
+req='GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n'
+if wait_port "$P"; then
+    printf '%b' "$req" | timeout 8 openssl s_client -connect "127.0.0.1:$P" -groups X25519 \
+        -sess_out sess.pem -ign_eof >first.out 2>&1
+    hup 1
+    out=$(printf '%b' "$req" | timeout 8 openssl s_client -connect "127.0.0.1:$P" -groups X25519 \
+        -sess_in sess.pem -ign_eof 2>&1)
+    check "TLS session resumed across a reload" 'grep -q "^Reused, TLSv1.3" <<<"$out" && grep -q "200 OK" <<<"$out"'
+
+    check "before: classical client served" '[ "$(sgroup "$P" -groups X25519)" = X25519 ]'
+    sed -i 's/^\[tls\]/[tls]\nrequire_pq = true/' reload.conf
+    hup 2
+    check "require_pq added to the file + SIGHUP: classical client refused" \
+        '[ -z "$(sgroup "$P" -groups X25519)" ] && [ "$(metric "$HP" pqtls_pq_required)" = 1 ]'
+    check "the reload says what it applied" 'grep -q "TLS configuration reloaded (groups: .*post-quantum required)" reload.log'
+
+    sed -i 's/^\[tls\]/[tls]\nmin_version = 1.1/' reload.conf
+    hup 3
+    check "invalid value: reported with file:line, running configuration kept" \
+        'grep -q "Reload: cannot use" reload.log && grep -q "reload.conf:[0-9]*: invalid value .1.1. for \[tls\] min_version" reload.log &&
+         [ -z "$(sgroup "$P" -groups X25519)" ] && [ "$(metric "$HP" pqtls_pq_required)" = 1 ]'
+    if [ "$HAVE_PQ" = 1 ]; then
+        check "PQ client still served" '[ "$(sgroup "$P" -groups X25519MLKEM768)" = X25519MLKEM768 ]'
+    else
+        skip "PQ client still served (no PQ-capable openssl CLI)"
+    fi
+
+    sed -i -e '/^min_version = 1.1/d' -e '/^require_pq = true/d' -e "s/^port = $P/port = $((P + 50))/" reload.conf
+    hup 4
+    check "require_pq removed again: classical client served" '[ "$(sgroup "$P" -groups X25519)" = X25519 ]'
+    check "a changed [listen] port is reported as needing a restart" \
+        'grep -q "settings in \[listen\] .* changed; they take effect after a restart" reload.log'
+else
+    bad "server for the reload test did not start"; cat reload.log
+fi
+stop "$RS"
+
 echo
 echo "e2e-tls: $PASS passed, $FAIL failed, $SKIP skipped"
 [ "$FAIL" -eq 0 ] || exit 1

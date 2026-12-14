@@ -203,8 +203,8 @@ static void setup_oqs_provider_path(void) {
 
 /* Groups the operator asked for: the configured list, or the default one
  * if that is empty. */
-static void requested_groups(pq_conn_manager_t *mgr, char *out, size_t len) {
-    const char *g = mgr->config->tls_groups;
+static void requested_groups(const pq_server_config_t *cfg, char *out, size_t len) {
+    const char *g = cfg->tls_groups;
     snprintf(out, len, "%s", g[0] ? g : PQ_DEFAULT_TLS_GROUPS);
 }
 
@@ -225,7 +225,7 @@ static int load_providers(pq_conn_manager_t *mgr) {
     if (OpenSSL_version_num() >= 0x30500000L) {
         char req[PQ_MAX_GROUPS], resolved[PQ_MAX_GROUPS];
         pq_tls_dropped_t dropped;
-        requested_groups(mgr, req, sizeof(req));
+        requested_groups(mgr->config, req, sizeof(req));
         pq_tls_resolve_groups(req, 0, resolved, sizeof(resolved), &dropped);
         /* Only groups OpenSSL does not implement can come from oqs-provider. */
         need_oqs = dropped.unsupported[0] != '\0';
@@ -269,18 +269,19 @@ static void log_openssl_error(pq_conn_manager_t *mgr, const char *what) {
 }
 
 /**
- * Build a fully configured SSL_CTX from the current configuration.
- * Used both at startup and for hot reload, so a reload can never weaken the
- * policy (groups, --require-pq, protocol floor) that startup enforced.
- * Caller must hold config_lock (read).
+ * Build a fully configured SSL_CTX from @p cfg (the live configuration or a
+ * private snapshot of it). Used both at startup and for hot reload, so a
+ * reload can never weaken the policy (groups, --require-pq, protocol floor)
+ * that startup enforced. Publishes pq_available / ocsp_next_update only on
+ * success.
  */
-static SSL_CTX *build_ssl_ctx(pq_conn_manager_t *mgr, char *effective, size_t eff_len) {
-    const pq_server_config_t *cfg = mgr->config;
+static SSL_CTX *build_ssl_ctx(pq_conn_manager_t *mgr, const pq_server_config_t *cfg,
+                              char *effective, size_t eff_len) {
 
     /* ---- key-exchange groups ---- */
     char req[PQ_MAX_GROUPS], groups[PQ_MAX_GROUPS];
     pq_tls_dropped_t dropped;
-    requested_groups(mgr, req, sizeof(req));
+    requested_groups(cfg, req, sizeof(req));
     int n = pq_tls_resolve_groups(req, cfg->require_pq, groups, sizeof(groups), &dropped);
     if (n < 0) {
         LOG_ERROR(mgr, "Failed to evaluate TLS groups '%s'", req);
@@ -435,12 +436,11 @@ fail:
  * Client-side SSL_CTX for tls:// backends. It offers the same key exchange
  * groups as the frontend, post-quantum first, but does not require them:
  * --require-pq is a policy for clients, and backends often run older TLS
- * stacks. Caller must hold config_lock (read).
+ * stacks.
  */
-static SSL_CTX *build_backend_ctx(pq_conn_manager_t *mgr) {
-    const pq_server_config_t *cfg = mgr->config;
+static SSL_CTX *build_backend_ctx(pq_conn_manager_t *mgr, const pq_server_config_t *cfg) {
     char req[PQ_MAX_GROUPS], groups[PQ_MAX_GROUPS];
-    requested_groups(mgr, req, sizeof(req));
+    requested_groups(cfg, req, sizeof(req));
     int ngroups = pq_tls_resolve_groups(req, 0, groups, sizeof(groups), NULL);
 
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
@@ -497,6 +497,35 @@ static SSL_CTX *build_backend_ctx(pq_conn_manager_t *mgr) {
 fail:
     SSL_CTX_free(ctx);
     return NULL;
+}
+
+/* Session ticket keys survive a rebuild of the TLS context, so a reload
+ * (SIGHUP, management API, every OCSP file refresh) does not force every
+ * client back to a full handshake. They are renewed when the client
+ * certificate policy changes (a session must not outlive the
+ * authentication it was established with) and after PQ_TICKET_KEY_MAX_AGE. */
+#define PQ_TICKET_KEY_MAX_AGE (12 * 3600)
+
+static void keep_ticket_keys(pq_conn_manager_t *mgr, SSL_CTX *ctx,
+                             const pq_server_config_t *cfg) {
+    if (cfg->session_cache_size <= 0) return;           /* tickets disabled */
+    char auth[sizeof(mgr->ticket_auth)];
+    snprintf(auth, sizeof(auth), "%d:%s", cfg->require_client_auth,
+             cfg->require_client_auth ? cfg->ca_file : "");
+    time_t now = time(NULL);
+    if (mgr->ticket_keys_set && strcmp(auth, mgr->ticket_auth) == 0 &&
+        now - mgr->ticket_keys_born < PQ_TICKET_KEY_MAX_AGE &&
+        SSL_CTX_set_tlsext_ticket_keys(ctx, mgr->ticket_keys, sizeof(mgr->ticket_keys)) == 1)
+        return;
+    /* Adopt the fresh keys of the new context. */
+    if (SSL_CTX_get_tlsext_ticket_keys(ctx, mgr->ticket_keys, sizeof(mgr->ticket_keys)) == 1) {
+        mgr->ticket_keys_set = 1;
+        mgr->ticket_keys_born = now;
+        snprintf(mgr->ticket_auth, sizeof(mgr->ticket_auth), "%s", auth);
+    } else {
+        mgr->ticket_keys_set = 0;
+    }
+    ERR_clear_error();
 }
 
 /* ======================================================================== */
@@ -1165,6 +1194,7 @@ pq_conn_manager_t* pq_conn_manager_create(const pq_server_config_t *cfg) {
     pthread_mutex_init(&mgr->slot_lock, NULL);
     pthread_rwlock_init(&mgr->ssl_ctx_lock, NULL);
     pthread_rwlock_init(&mgr->config_lock, NULL);
+    pthread_mutex_init(&mgr->reload_lock, NULL);
     pthread_attr_init(&mgr->conn_attr);
     pthread_attr_setdetachstate(&mgr->conn_attr, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&mgr->conn_attr, PQ_CONN_STACK_SIZE);
@@ -1209,9 +1239,10 @@ pq_conn_manager_t* pq_conn_manager_create(const pq_server_config_t *cfg) {
 
     if (load_providers(mgr) != 0) goto fail;
 
-    mgr->ssl_ctx = build_ssl_ctx(mgr, mgr->effective_groups, sizeof(mgr->effective_groups));
+    mgr->ssl_ctx = build_ssl_ctx(mgr, cfg, mgr->effective_groups, sizeof(mgr->effective_groups));
     if (!mgr->ssl_ctx) goto fail;
-    mgr->backend_ctx = build_backend_ctx(mgr);
+    keep_ticket_keys(mgr, mgr->ssl_ctx, cfg);
+    mgr->backend_ctx = build_backend_ctx(mgr, cfg);
     if (!mgr->backend_ctx) goto fail;
     LOG_INFO(mgr, "TLS key exchange groups: %s%s", mgr->effective_groups,
              cfg->require_pq ? "  (post-quantum required)" : "");
@@ -1263,9 +1294,11 @@ fail:
     free(mgr->free_slots);
     pthread_attr_destroy(&mgr->conn_attr);
     pthread_rwlock_destroy(&mgr->config_lock);
+    pthread_mutex_destroy(&mgr->reload_lock);
     pthread_rwlock_destroy(&mgr->ssl_ctx_lock);
     pthread_mutex_destroy(&mgr->slot_lock);
     pthread_mutex_destroy(&mgr->log_mutex);
+    OPENSSL_cleanse(mgr->ticket_keys, sizeof(mgr->ticket_keys));
     free(mgr);
     return NULL;
 }
@@ -1410,9 +1443,11 @@ void pq_conn_manager_destroy(pq_conn_manager_t *mgr) {
     free(mgr->free_slots);
     pthread_attr_destroy(&mgr->conn_attr);
     pthread_rwlock_destroy(&mgr->config_lock);
+    pthread_mutex_destroy(&mgr->reload_lock);
     pthread_rwlock_destroy(&mgr->ssl_ctx_lock);
     pthread_mutex_destroy(&mgr->slot_lock);
     pthread_mutex_destroy(&mgr->log_mutex);
+    OPENSSL_cleanse(mgr->ticket_keys, sizeof(mgr->ticket_keys));
     free(mgr);
 }
 
@@ -1483,30 +1518,21 @@ int pq_conn_manager_metrics_json(pq_conn_manager_t *mgr, char *buf, size_t len) 
         uptime);
 }
 
-/**
- * Hot-reload the TLS configuration without dropping connections.
- *
- * Existing SSL* objects hold their own reference to the SSL_CTX they were
- * created from (SSL_new() up-refs it), so freeing the old context here only
- * drops our reference.
- */
-int pq_conn_manager_reload(pq_conn_manager_t *mgr) {
-    if (!mgr) return -1;
-
-    LOG_INFO(mgr, "Reloading TLS configuration...");
-
+/* Build both contexts from @p cfg and swap them in. Caller holds
+ * reload_lock, so reloads are applied in order and a context built from an
+ * older configuration can never replace a newer one. */
+static int rebuild_contexts(pq_conn_manager_t *mgr, const pq_server_config_t *cfg) {
     char groups[PQ_MAX_GROUPS];
-    pq_conn_manager_config_rdlock(mgr);
     /* Backend context first: build_ssl_ctx publishes PQ/OCSP state on
      * success, which must only happen if the reload goes through. */
-    SSL_CTX *new_backend_ctx = build_backend_ctx(mgr);
-    SSL_CTX *new_ctx = new_backend_ctx ? build_ssl_ctx(mgr, groups, sizeof(groups)) : NULL;
-    pq_conn_manager_config_unlock(mgr);
-    if (!new_ctx || !new_backend_ctx) {
+    SSL_CTX *new_backend_ctx = build_backend_ctx(mgr, cfg);
+    SSL_CTX *new_ctx = new_backend_ctx ? build_ssl_ctx(mgr, cfg, groups, sizeof(groups)) : NULL;
+    if (!new_ctx) {
         SSL_CTX_free(new_backend_ctx);
         LOG_ERROR(mgr, "TLS reload FAILED — keeping the previous configuration");
         return -1;
     }
+    keep_ticket_keys(mgr, new_ctx, cfg);
 
     pthread_rwlock_wrlock(&mgr->ssl_ctx_lock);
     SSL_CTX *old_ctx = mgr->ssl_ctx;
@@ -1519,6 +1545,114 @@ int pq_conn_manager_reload(pq_conn_manager_t *mgr) {
     SSL_CTX_free(old_ctx);
     SSL_CTX_free(old_backend_ctx);
 
-    LOG_INFO(mgr, "TLS configuration reloaded (groups: %s)", groups);
+    LOG_INFO(mgr, "TLS configuration reloaded (groups: %s%s)", groups,
+             cfg->require_pq ? ", post-quantum required" : "");
     return 0;
+}
+
+/**
+ * Hot-reload the TLS configuration without dropping connections.
+ *
+ * Existing SSL* objects hold their own reference to the SSL_CTX they were
+ * created from (SSL_new() up-refs it), so freeing the old context here only
+ * drops our reference.
+ */
+int pq_conn_manager_reload(pq_conn_manager_t *mgr) {
+    if (!mgr) return -1;
+    pq_server_config_t *snap = malloc(sizeof(*snap));
+    if (!snap) return -1;
+
+    pthread_mutex_lock(&mgr->reload_lock);
+    LOG_INFO(mgr, "Reloading TLS configuration...");
+    pq_conn_manager_config_rdlock(mgr);
+    memcpy(snap, mgr->config, sizeof(*snap));
+    pq_conn_manager_config_unlock(mgr);
+    int rc = rebuild_contexts(mgr, snap);
+    pthread_mutex_unlock(&mgr->reload_lock);
+    free(snap);
+    return rc;
+}
+
+/* The [tls] settings, which a reload applies. */
+static void copy_tls_settings(pq_server_config_t *dst, const pq_server_config_t *src) {
+    memcpy(dst->cert_file, src->cert_file, sizeof(dst->cert_file));
+    memcpy(dst->key_file, src->key_file, sizeof(dst->key_file));
+    memcpy(dst->ca_file, src->ca_file, sizeof(dst->ca_file));
+    memcpy(dst->ocsp_response_file, src->ocsp_response_file, sizeof(dst->ocsp_response_file));
+    memcpy(dst->tls_groups, src->tls_groups, sizeof(dst->tls_groups));
+    dst->require_client_auth  = src->require_client_auth;
+    dst->require_pq           = src->require_pq;
+    dst->tls_min_version      = src->tls_min_version;
+    dst->session_cache_size   = src->session_cache_size;
+    dst->handshake_timeout_ms = src->handshake_timeout_ms;
+}
+
+/* First section whose settings differ (they need a restart), or NULL. */
+static const char *restart_only_change(const pq_server_config_t *a, const pq_server_config_t *b) {
+#define DIFF_STR(f) (strcmp(a->f, b->f) != 0)
+#define DIFF(f)     (a->f != b->f)
+    if (DIFF_STR(bind_address) || DIFF(listen_port) ||
+        DIFF(forwarding_proxy_count)) return "[listen]";
+    for (int i = 0; i < a->forwarding_proxy_count && i < PQ_MAX_TRUSTED_PROXIES; i++)
+        if (DIFF_STR(forwarding_proxies[i])) return "[listen]";
+    if (DIFF(upstream_count) || DIFF(upstream_timeout_ms) || DIFF(upstream_connect_timeout_ms) ||
+        DIFF(proxy_mode) || DIFF_STR(backend_tls_ca) || DIFF_STR(backend_tls_cert) ||
+        DIFF_STR(backend_tls_key) || DIFF(backend_tls_verify)) return "[upstream]";
+    for (int i = 0; i < a->upstream_count && i < PQ_MAX_UPSTREAMS; i++) {
+        const pq_upstream_t *x = &a->upstreams[i], *y = &b->upstreams[i];
+        if (strcmp(x->host, y->host) || x->port != y->port || x->weight != y->weight ||
+            x->use_tls != y->use_tls || strcmp(x->sni, y->sni)) return "[upstream]";
+    }
+    if (DIFF(worker_threads) || DIFF(max_connections) || DIFF(drain_timeout_ms) ||
+        DIFF_STR(pid_file)) return "[server]";
+    if (DIFF_STR(log_file) || DIFF(log_level) || DIFF(access_log) || DIFF(json_logging))
+        return "[logging]";
+    if (DIFF(health_port)) return "[health]";
+    if (DIFF(rate_limit_per_ip) || DIFF(rate_limit_burst)) return "[rate_limit]";
+    if (DIFF(acl_mode) || DIFF(acl_count)) return "[acl]";
+    for (int i = 0; i < a->acl_count && i < PQ_MAX_ACL; i++)
+        if (DIFF_STR(acl_entries[i])) return "[acl]";
+    return NULL;
+#undef DIFF_STR
+#undef DIFF
+}
+
+int pq_conn_manager_reload_config(pq_conn_manager_t *mgr, const pq_server_config_t *fresh,
+                                  const char *errors) {
+    if (!mgr) return -1;
+    const char *path = mgr->config->config_file_path;   /* constant after startup */
+    if (!fresh) {
+        LOG_ERROR(mgr, "Reload: cannot use %s — keeping the running configuration", path);
+        for (const char *p = errors; p && *p; ) {
+            const char *e = strchr(p, '\n');
+            int len = e ? (int)(e - p) : (int)strlen(p);
+            if (len > 0) LOG_ERROR(mgr, "  %.*s", len, p);
+            p = e ? e + 1 : NULL;
+        }
+        return -1;
+    }
+    pq_server_config_t *next = malloc(sizeof(*next));
+    if (!next) return -1;
+
+    pthread_mutex_lock(&mgr->reload_lock);
+    LOG_INFO(mgr, "Reloading TLS configuration from %s...", path);
+    pq_conn_manager_config_rdlock(mgr);
+    memcpy(next, mgr->config, sizeof(*next));
+    pq_conn_manager_config_unlock(mgr);
+    const char *other = restart_only_change(next, fresh);
+    if (other)
+        LOG_WARN(mgr, "Reload: settings in %s of %s changed; they take effect after a "
+                 "restart (a reload applies [tls])", other, path);
+    copy_tls_settings(next, fresh);
+    int rc = rebuild_contexts(mgr, next);
+    if (rc == 0) {
+        /* The policy checks that connections apply themselves (require_pq,
+         * handshake_timeout) follow the new context. */
+        pq_conn_manager_config_wrlock(mgr);
+        copy_tls_settings((pq_server_config_t *)mgr->config, next);
+        pq_conn_manager_config_unlock(mgr);
+    }
+    pthread_mutex_unlock(&mgr->reload_lock);
+    free(next);
+    return rc;
 }

@@ -22,6 +22,7 @@
 #include <stdatomic.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
+#include <limits.h>
 
 #include <oqs/oqs.h>
 #include <openssl/crypto.h>
@@ -41,6 +42,50 @@ static const char *const default_config_paths[] = {
 };
 
 static pq_conn_manager_t *g_manager = NULL;
+
+/* Command line and start directory, to read the configuration again on
+ * SIGHUP exactly as at startup. */
+static int    g_argc;
+static char **g_argv;
+static char   g_cwd[PATH_MAX];
+
+/* Defaults, then the configuration file (if any), then the command-line
+ * overrides; validated. Returns 0, pq_server_config_parse_args()'s codes
+ * (>0 help, -1 bad option) or -2 for an invalid configuration. */
+static int load_config(pq_server_config_t *cfg, const char *path) {
+    pq_server_config_defaults(cfg);
+    if (path) {
+        if (pq_server_config_load(cfg, path) != 0) return -2;
+        snprintf(cfg->config_file_path, sizeof(cfg->config_file_path), "%s", path);
+    }
+    int ret = pq_server_config_parse_args(cfg, g_argc, g_argv);
+    if (ret != 0) return ret;
+    /* Daemon mode runs in "/": resolve relative paths against the start
+     * directory first (they are checked, and re-read on SIGHUP, from there). */
+    if (cfg->daemonize && pq_server_config_absolute_paths(cfg, g_cwd) != 0) return -2;
+    return pq_server_config_validate(cfg) == 0 ? 0 : -2;
+}
+
+/* SIGHUP: read the configuration file again and apply its [tls] settings
+ * (certificates are re-read in any case). */
+static void reload_config(pq_conn_manager_t *mgr) {
+    const char *path = mgr->config->config_file_path;
+    if (!path[0]) {
+        pq_conn_manager_reload(mgr);
+        return;
+    }
+    pq_server_config_t *fresh = malloc(sizeof(*fresh));
+    char *errs = NULL;
+    size_t errs_len = 0;
+    FILE *es = open_memstream(&errs, &errs_len);
+    pq_server_config_set_error_stream(es);
+    int ok = fresh && es && load_config(fresh, path) == 0;
+    pq_server_config_set_error_stream(NULL);
+    if (es) fclose(es);
+    pq_conn_manager_reload_config(mgr, ok ? fresh : NULL, errs && errs[0] ? errs : "out of memory");
+    free(errs);
+    free(fresh);
+}
 
 /* ======================================================================== */
 /* Signal handling (async-signal-safe: only set flags)                      */
@@ -122,7 +167,7 @@ static void* signal_watcher_thread(void *arg) {
 
     while (!g_shutdown && !g_watcher_exit) {
         if (atomic_exchange(&g_reload, 0)) {
-            pq_conn_manager_reload(mgr);
+            reload_config(mgr);
         }
         usleep(500000); /* Check every 500ms */
     }
@@ -185,7 +230,8 @@ static void print_help(const char *prog) {
     printf("  %s agility [-n 1000] [-w 100] [-o results.csv] [-j results.json]\n", prog);
     printf("  Crypto-agility benchmark across ALL registry providers incl. hybrids\n");
     printf("\nSignals:\n");
-    printf("  SIGHUP   Reload TLS certificates without dropping connections\n");
+    printf("  SIGHUP   Re-read the [tls] settings of the config file and the certificate,\n");
+    printf("           key, CA and OCSP files without dropping connections\n");
     printf("  SIGINT   Graceful shutdown\n");
     printf("  SIGTERM  Graceful shutdown\n");
     printf("\nExamples:\n");
@@ -378,50 +424,38 @@ int main(int argc, char **argv) {
         return run_agility(argc, argv);
     }
 
-    pq_server_config_t config;
-    pq_server_config_defaults(&config);
+    g_argc = argc;
+    g_argv = argv;
+    if (!getcwd(g_cwd, sizeof(g_cwd))) {
+        perror("getcwd");
+        return 1;
+    }
 
     /* First pass: find --config/-f to load config file first */
-    int config_loaded = 0;
+    const char *config_path = NULL;
     for (int i = 1; i < argc; i++) {
-        const char *path = NULL;
         if ((strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--config") == 0) && i + 1 < argc)
-            path = argv[i + 1];
+            config_path = argv[i + 1];
         else if (strncmp(argv[i], "--config=", 9) == 0)
-            path = argv[i] + 9;
-        if (path) {
-            if (pq_server_config_load(&config, path) != 0) {
-                return 1;
-            }
-            snprintf(config.config_file_path, sizeof(config.config_file_path), "%s", path);
-            config_loaded = 1;
-            break;
-        }
+            config_path = argv[i] + 9;
+        if (config_path) break;
     }
     /* Auto-load the default config if one exists (a missing file is fine,
      * a broken one is not). */
-    for (int i = 0; !config_loaded && default_config_paths[i]; i++) {
-        if (access(default_config_paths[i], F_OK) != 0) continue;
-        if (pq_server_config_load(&config, default_config_paths[i]) != 0) return 1;
-        snprintf(config.config_file_path, sizeof(config.config_file_path), "%s",
-                 default_config_paths[i]);
-        config_loaded = 1;
+    for (int i = 0; !config_path && default_config_paths[i]; i++) {
+        if (access(default_config_paths[i], F_OK) == 0) config_path = default_config_paths[i];
     }
 
-    /* Second pass: CLI args override config file */
-    int ret = pq_server_config_parse_args(&config, argc, argv);
+    /* Config file, then CLI overrides, then validation */
+    pq_server_config_t config;
+    int ret = load_config(&config, config_path);
     if (ret > 0) {
         print_banner();
         print_help(argv[0]);
         return 0;
     }
     if (ret < 0) {
-        fprintf(stderr, "Try '%s --help' for usage.\n", argv[0]);
-        return 1;
-    }
-
-    /* Validate */
-    if (pq_server_config_validate(&config) != 0) {
+        if (ret == -1) fprintf(stderr, "Try '%s --help' for usage.\n", argv[0]);
         return 1;
     }
 
@@ -460,7 +494,7 @@ int main(int argc, char **argv) {
 
     if (!config.daemonize) {
         printf("Server ready. Press Ctrl+C to stop.\n");
-        printf("Send SIGHUP to reload certificates.\n\n");
+        printf("Send SIGHUP to reload the TLS settings and certificates.\n\n");
     }
 
     /* Run server (blocks until stopped and drained) */

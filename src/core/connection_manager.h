@@ -62,6 +62,11 @@ typedef struct {
     void             *oqs_provider;      /* OSSL_PROVIDER* (NULL if not needed/available) */
     void             *default_provider;  /* OSSL_PROVIDER* */
     char              effective_groups[PQ_MAX_GROUPS]; /* groups actually offered (ssl_ctx_lock) */
+    pthread_mutex_t   reload_lock;       /* serializes reloads (build + swap)  */
+    unsigned char     ticket_keys[80];   /* session ticket keys kept across reloads */
+    int               ticket_keys_set;   /* (all three: reload_lock)          */
+    time_t            ticket_keys_born;
+    char              ticket_auth[PQ_MAX_PATH + 8]; /* client-auth policy they belong to */
     atomic_int        pq_available;      /* effective groups include a PQ group */
     atomic_long       ocsp_next_update;  /* stapled response: 0 none, -1 no nextUpdate,
                                             else its nextUpdate as a Unix time */
@@ -127,12 +132,26 @@ typedef struct {
 
 /**
  * Rebuild the TLS context from the current configuration (certificates,
- * groups, PQ policy) without dropping connections. Triggered by SIGHUP and
- * by the management API. On failure the previous context stays active.
+ * groups, PQ policy) without dropping connections. Triggered by the
+ * management API and by a replaced OCSP response file. On failure the
+ * previous context stays active. Reloads are serialized.
  *
  * Must NOT be called while holding the config write lock.
  */
 int pq_conn_manager_reload(pq_conn_manager_t *mgr);
+
+/**
+ * SIGHUP: apply the [tls] settings of @p fresh (the configuration file read
+ * again, with the command-line overrides applied and validated) and rebuild
+ * the TLS context. On failure nothing changes. Changed settings outside
+ * [tls] are reported as needing a restart. If @p fresh is NULL, re-reading
+ * the file failed: @p errors (may be NULL; one message per line) is logged
+ * and the running configuration stays active.
+ *
+ * Must NOT be called while holding the config lock.
+ */
+int pq_conn_manager_reload_config(pq_conn_manager_t *mgr, const pq_server_config_t *fresh,
+                                  const char *errors);
 
 /**
  * Create and initialize the connection manager.

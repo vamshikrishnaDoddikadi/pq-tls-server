@@ -12,6 +12,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 
 #define PQ_MAX_PATH       1024
 #define PQ_MAX_UPSTREAMS  16
@@ -164,6 +165,21 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv);
  * @return 0 on success, -1 on validation error (message printed to stderr).
  */
 int pq_server_config_validate(const pq_server_config_t *cfg);
+
+/**
+ * Make every relative file path (certificates, keys, OCSP, log, pid, config
+ * file, certificate store, unix: backends) absolute by prefixing @p base,
+ * so they keep working after daemon mode's chdir("/") and on reload.
+ *
+ * @return 0 on success, -1 if a path would become too long.
+ */
+int pq_server_config_absolute_paths(pq_server_config_t *cfg, const char *base);
+
+/**
+ * Send this thread's configuration messages (parse and validation errors)
+ * to @p fp instead of stderr; NULL restores stderr.
+ */
+void pq_server_config_set_error_stream(FILE *fp);
 
 /**
  * Print configuration summary to stdout.
