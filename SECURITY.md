@@ -6,9 +6,9 @@ PQ-TLS Server provides cryptographic security for TLS connections using post-qua
 
 **Do not file a public GitHub issue for security vulnerabilities.**
 
-Please report vulnerabilities through **GitHub Private Vulnerability
-Reporting**: use the "Report a vulnerability" button on the repository's
-Security tab. (There is no security e-mail address or PGP key yet.)
+Please report vulnerabilities by e-mail to
+**doddikadivamshikrishna@gmail.com**. (GitHub Private Vulnerability
+Reporting is not enabled for this repository, and there is no PGP key yet.)
 
 You should receive a response within 48 hours. If you don't, follow up.
 
