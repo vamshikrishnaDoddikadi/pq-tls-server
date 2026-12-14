@@ -11,8 +11,13 @@
                           bytes; print what was read and "sent=N"
   trickle PORT KIND GAP MAX
         KIND crlf: an empty line every GAP s; head: a request head one byte
-        every GAP s; record: one TLS record one byte every GAP s.
+        every GAP s; record: one TLS record one byte every GAP s; body: a
+        request body one byte every GAP s; body1k: 1 KiB every GAP s.
         Prints "closed=<seconds> first=<first response line>" or "open"
+  slowread PORT KIND N SECONDS
+        with a small receive buffer, read 4 KiB every 0.1 s for SECONDS,
+        then the rest as fast as possible; KIND http: of a GET /big?n=N
+        body, tcp: of the stream until close. Prints "got=<bytes>"
   pipeline PORT SECONDS   pipeline small requests in 1000-byte writes every
                           30 ms (writes end inside heads); "sent=N answered=M"
   ws PORT                 Upgrade on /ws, then check the tunnel echoes bytes
@@ -163,7 +168,10 @@ def cmd_trickle(port, kind, gap, limit):
     else:
         s = connect(port)
         raw = s
+        post = [b"POST /up HTTP/1.1\r\nHost: t\r\nContent-Length: 1000000\r\n\r\n"]
         chunks = [b"\r\n"] * 10000 if kind == "crlf" else \
+            post + [b"x"] * 10000 if kind == "body" else \
+            post + [b"x" * 1024] * 900 if kind == "body1k" else \
             [bytes([c]) for c in b"GET /slow HTTP/1.1\r\nHost: t\r\nX-Pad: " + b"a" * 5000]
     first = b""
     for c in chunks:
@@ -190,6 +198,36 @@ def cmd_trickle(port, kind, gap, limit):
     if kind != "record" and first:
         first += read_until_close(raw, 2)
     print("closed=%.1f first=%s" % (time.time() - t0, first.split(b"\r\n", 1)[0].decode("latin-1")))
+
+
+def cmd_slowread(port, kind, n, seconds):
+    raw = socket.socket()
+    raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+    raw.settimeout(10)
+    raw.connect(("127.0.0.1", port))
+    s = CTX.wrap_socket(raw, server_hostname="localhost")
+    got = 0
+    if kind == "http":
+        s.sendall(b"GET /big?n=%d HTTP/1.1\r\nHost: t\r\n\r\n" % n)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            d = s.recv(4096)
+            if not d:
+                break
+            head += d
+        got = len(head.split(b"\r\n\r\n", 1)[1]) if b"\r\n\r\n" in head else 0
+    t0 = time.time()
+    try:
+        while got < n:
+            d = s.recv(4096 if time.time() - t0 < seconds else 1 << 20)
+            if not d:
+                break
+            got += len(d)
+            if time.time() - t0 < seconds:
+                time.sleep(0.1)
+    except (OSError, ssl.SSLError):
+        pass
+    print("got=%d" % got)
 
 
 def cmd_pipeline(port, seconds):
@@ -342,6 +380,8 @@ def main():
         cmd_banner(port, int(args[0]))
     elif cmd == "trickle":
         cmd_trickle(port, args[0], float(args[1]), float(args[2]))
+    elif cmd == "slowread":
+        cmd_slowread(port, args[0], int(args[1]), float(args[2]))
     elif cmd == "pipeline":
         cmd_pipeline(port, float(args[0]))
     elif cmd == "ws":

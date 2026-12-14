@@ -25,10 +25,13 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <sys/uio.h>
+#include <sys/ioctl.h>
 #include "../core/server_log.h"
 
 #define PROXY_BUF_SIZE  65536  /* holds several 16 KiB TLS records */
 #define RELAY_TICK_MS   1000   /* granularity of timeout / shutdown checks */
+#define BODY_MIN_RATE   500    /* bytes/s a request body must average after
+                                  the first header_timeout_ms */
 
 /* ======================================================================== */
 /* Connect to upstream                                                      */
@@ -139,8 +142,30 @@ static long elapsed_ms(const struct timespec *since) {
            (long)(now.tv_nsec - since->tv_nsec) / 1000000L;
 }
 
-/* Write everything to a non-blocking socket; each stall may last at most
- * timeout_ms (a peer that stops reading cannot pin the thread forever). */
+/* Wait for @p ev on a non-blocking socket. Fails once timeout_ms pass in
+ * which the peer took none of the bytes queued for it: a peer that stops
+ * reading cannot pin the thread forever, but a slow reader is not idle (a
+ * full send buffer reports POLLOUT only after draining to about half, which
+ * can take far longer than timeout_ms at a slow but steady rate). */
+static int wait_io(int fd, short ev, int timeout_ms) {
+    int q0 = -1;
+#ifdef TIOCOUTQ
+    if (ev == POLLOUT && ioctl(fd, TIOCOUTQ, &q0) != 0) q0 = -1;
+#endif
+    for (;;) {
+        struct pollfd pfd = { .fd = fd, .events = ev };
+        int r = poll(&pfd, 1, timeout_ms);
+        if (r > 0 || (r < 0 && errno == EINTR)) return 0;
+        if (r < 0 || q0 < 0) return -1;
+#ifdef TIOCOUTQ
+        int q;
+        if (ioctl(fd, TIOCOUTQ, &q) != 0 || q >= q0) return -1;
+        q0 = q;                                         /* progress */
+#endif
+    }
+}
+
+/* Write everything to a non-blocking socket (stalls bounded by wait_io). */
 static int send_all(int fd, const void *data, size_t len, int timeout_ms) {
     const unsigned char *p = data;
     while (len > 0) {
@@ -152,9 +177,7 @@ static int send_all(int fd, const void *data, size_t len, int timeout_ms) {
         }
         if (w < 0 && errno == EINTR) continue;
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            struct pollfd pfd = { .fd = fd, .events = POLLOUT };
-            int r = poll(&pfd, 1, timeout_ms);
-            if (r > 0 || (r < 0 && errno == EINTR)) continue;
+            if (wait_io(fd, POLLOUT, timeout_ms) == 0) continue;
             return -1;                                  /* timed out */
         }
         return -1;
@@ -177,10 +200,7 @@ static int ssl_write_all(SSL *ssl, const void *data, size_t len, int timeout_ms)
         short ev = (e == SSL_ERROR_WANT_WRITE) ? POLLOUT
                  : (e == SSL_ERROR_WANT_READ)  ? POLLIN : 0;
         if (!ev) { ERR_clear_error(); return -1; }
-        struct pollfd pfd = { .fd = fd, .events = ev };
-        int r = poll(&pfd, 1, timeout_ms);
-        if (r > 0 || (r < 0 && errno == EINTR)) continue;
-        return -1;
+        if (wait_io(fd, ev, timeout_ms) != 0) return -1;
     }
     return 0;
 }
@@ -189,6 +209,7 @@ void pq_proxy_send_status(SSL *ssl, int status, int timeout_ms) {
     const char *reason;
     switch (status) {
     case 400: reason = "Bad Request"; break;
+    case 405: reason = "Method Not Allowed"; break;
     case 408: reason = "Request Timeout"; break;
     case 431: reason = "Request Header Fields Too Large"; break;
     case 502: reason = "Bad Gateway"; break;
@@ -199,9 +220,11 @@ void pq_proxy_send_status(SSL *ssl, int status, int timeout_ms) {
     char resp[256];
     int body_len = (int)strlen(reason) + 2;
     int n = snprintf(resp, sizeof(resp),
-                     "HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\n"
+                     "HTTP/1.1 %d %s\r\n%sContent-Type: text/plain\r\n"
                      "Content-Length: %d\r\nConnection: close\r\n\r\n%s\r\n",
-                     status, reason, body_len, reason);
+                     status, reason,
+                     status == 405 ? "Allow: GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH\r\n" : "",
+                     body_len, reason);
     if (n > 0 && (size_t)n < sizeof(resp))
         (void)ssl_write_all(ssl, resp, (size_t)n, timeout_ms);
 }
@@ -378,16 +401,41 @@ SSL *pq_proxy_backend_tls(SSL_CTX *ctx, int fd, const char *host, const char *sn
 /* ======================================================================== */
 
 /* The proxy may answer the client itself: nothing of a backend response is
- * in flight and the backend owes none (400/408/431), or owes the next one
+ * in flight and the backend owes none (400/405/408/431), or owes the next one
  * (502/504). */
 static int may_answer(const pq_http_rewriter_t *rw, int backend_owes) {
     long u = pq_http_rewriter_unanswered(rw);
     return backend_owes ? u > 0 : u == 0;
 }
 
+/* The rewriter rejected a request (4xx): keep what was emitted for the
+ * requests before it and hold the answer back until they are answered (never
+ * inside a response). Returns PQ_RW_OK, or rc unchanged when part of the
+ * rejected request may already have reached the backend (no answer then). */
+static int hold_reject(pq_http_rewriter_t *rw, backend_out_t *out, int rc, int *reject) {
+    if (rc != PQ_RW_BAD_REQUEST && rc != PQ_RW_METHOD_NOT_ALLOWED && rc != PQ_RW_TOO_LARGE)
+        return rc;
+    long drop = pq_http_rewriter_retract(rw, out->len);
+    if (drop < 0) return rc;
+    out->len -= (size_t)drop;
+    *reject = rc;
+    return PQ_RW_OK;
+}
+
+/* Answer a rejected request with @p status if @p ok, else only record it. */
+static void reject_reply(SSL *ssl, pq_proxy_result_t *r, int status, int ok) {
+    if (ok) {
+        pq_proxy_send_status(ssl, status, 1000);
+        r->http_status = status;
+    } else {
+        r->unsent_status = status;
+    }
+    r->error = -1;
+}
+
 pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, SSL *backend_ssl,
                                  int idle_timeout_ms, const pq_proxy_info_t *info) {
-    pq_proxy_result_t result = {0, 0, 0, 0, 0, 0};
+    pq_proxy_result_t result = {0};
     const int client_fd = SSL_get_fd(ssl);
     const int client_flags = fcntl(client_fd, F_GETFL, 0);
     const int tick = idle_timeout_ms < RELAY_TICK_MS ? idle_timeout_ms : RELAY_TICK_MS;
@@ -423,17 +471,23 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, SSL *backend_ssl,
     SSL_set_options(ssl, SSL_OP_IGNORE_UNEXPECTED_EOF);
 #endif
 
-    struct timespec last_activity, head_started;
+    struct timespec last_activity, head_started, body_started;
     clock_gettime(CLOCK_MONOTONIC, &last_activity);
-    int in_head = 0;
-    unsigned long head_req = 0;
+    int in_head = 0, in_body = 0;
+    unsigned long head_req = 0, body_req = 0;
     int client_eof = 0, backend_eof = 0, client_want_write = 0;
+    int reject = 0;     /* 4xx for a rejected request, sent once the earlier ones are answered */
 
     for (;;) {
         if (info && info->force_stop && atomic_load(info->force_stop)) break;
+        if (reject && pq_http_rewriter_unanswered(rw) == 0) {
+            reject_reply(ssl, &result, reject, 1);
+            break;
+        }
         int draining = info && info->running && !atomic_load(info->running);
 
-        int want_client = !client_eof && !(rw && pq_http_rewriter_awaiting_response(rw));
+        /* After a rejected request nothing more is read from the client. */
+        int want_client = !client_eof && !reject && !(rw && pq_http_rewriter_awaiting_response(rw));
         /* Data already decrypted inside OpenSSL never shows up in poll(). */
         int client_pending  = want_client ? SSL_pending(ssl) : 0;
         int backend_pending = (!backend_eof && be.ssl) ? SSL_pending(be.ssl) : 0;
@@ -460,20 +514,29 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, SSL *backend_ssl,
         /* Timers are checked on every pass (the idle timer at its end):
          * bytes that never complete a TLS record wake poll() but are not
          * activity. Slow request heads (slowloris) are bounded per request,
-         * from the first byte of the head (or of the empty lines before it),
-         * independently of the idle timeout that trickled bytes would keep
-         * resetting. */
+         * from the first byte of the head (or of the empty lines before it)
+         * while no response is owed, independently of the idle timeout that
+         * trickled bytes would keep resetting. A request body must average
+         * BODY_MIN_RATE after a first header_timeout_ms. */
         if (rw && info->header_timeout_ms > 0) {
             int now_in_head = pq_http_rewriter_in_head(rw);
+            long long body = pq_http_rewriter_body_received(rw);
             unsigned long reqs = pq_http_rewriter_request_count(rw);
             if (now_in_head && (!in_head || reqs != head_req))
                 clock_gettime(CLOCK_MONOTONIC, &head_started);
+            if (body >= 0 && (!in_body || reqs != body_req))
+                clock_gettime(CLOCK_MONOTONIC, &body_started);
             in_head = now_in_head;
-            head_req = reqs;
+            in_body = body >= 0;
+            head_req = body_req = reqs;
             if (in_head && elapsed_ms(&head_started) >= info->header_timeout_ms) {
-                if (may_answer(rw, 0)) pq_proxy_send_status(ssl, 408, 1000);
-                result.http_status = 408;
-                result.error = -1;
+                reject_reply(ssl, &result, 408, may_answer(rw, 0));
+                break;
+            }
+            if (in_body && elapsed_ms(&body_started) >=
+                    info->header_timeout_ms + body * 1000 / BODY_MIN_RATE) {
+                /* 408 answers this request if the backend has not */
+                reject_reply(ssl, &result, 408, pq_http_rewriter_unanswered(rw) == 1);
                 break;
             }
         }
@@ -490,18 +553,13 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, SSL *backend_ssl,
             client_want_write = 0;
             int n = SSL_read(ssl, buf, PROXY_BUF_SIZE);
             if (n > 0) {
-                clock_gettime(CLOCK_MONOTONIC, &last_activity);
                 result.bytes_from_client += (size_t)n;
                 if (rw) {
                     int rc = pq_http_rewriter_feed(rw, buf, (size_t)n, out_emit, &out);
+                    rc = hold_reject(rw, &out, rc, &reject);
                     if (rc == PQ_RW_OK && out_flush(&out) != 0) rc = PQ_RW_EMIT_FAILED;
                     if (rc != PQ_RW_OK) {
-                        if (rc == PQ_RW_BAD_REQUEST || rc == PQ_RW_TOO_LARGE) {
-                            /* Only answer if no backend response can be in
-                             * flight, or the reply would interleave with it. */
-                            if (may_answer(rw, 0)) pq_proxy_send_status(ssl, rc, 1000);
-                            result.http_status = rc;
-                        }
+                        if (rc > 0) result.unsent_status = rc;
                         result.error = -1;
                         break;
                     }
@@ -509,6 +567,9 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, SSL *backend_ssl,
                     result.error = -1;
                     break;
                 }
+                /* Set after the write: time spent writing to a peer that is
+                 * slowly taking the data is progress, not idle time. */
+                clock_gettime(CLOCK_MONOTONIC, &last_activity);
             } else {
                 int e = SSL_get_error(ssl, n);
                 if (e == SSL_ERROR_WANT_READ) {
@@ -534,22 +595,25 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, SSL *backend_ssl,
         if (!backend_eof && (backend_pending > 0 || fds[1].revents)) {
             ssize_t n = backend_read(&be, buf, PROXY_BUF_SIZE);
             if (n > 0) {
-                clock_gettime(CLOCK_MONOTONIC, &last_activity);
                 if (ssl_write_all(ssl, buf, (size_t)n, idle_timeout_ms) != 0) {
                     result.error = -1;
                     break;
                 }
                 result.bytes_from_backend += (size_t)n;  /* delivered */
                 if (rw) {
+                    /* (may parse client bytes held back during an Upgrade) */
                     int rc = pq_http_rewriter_on_response(rw, buf, (size_t)n, out_emit, &out);
+                    rc = hold_reject(rw, &out, rc, &reject);
                     if (rc == PQ_RW_OK && out_flush(&out) != 0) rc = PQ_RW_EMIT_FAILED;
                     if (rc != PQ_RW_OK) {
-                        if (rc == PQ_RW_BAD_REQUEST || rc == PQ_RW_TOO_LARGE)
-                            result.http_status = rc;
+                        if (rc > 0) result.unsent_status = rc;
                         result.error = -1;
                         break;
                     }
                 }
+                clock_gettime(CLOCK_MONOTONIC, &last_activity);   /* after the writes */
+            } else if (info && info->force_stop && atomic_load(info->force_stop)) {
+                break;  /* the drain timeout shut the sockets down: no backend failure */
             } else if (n == 0 && (!rw || pq_http_rewriter_is_passthrough(rw))) {
                 /* Opaque stream: pass the half-close on and keep relaying
                  * what the client still sends. */
@@ -579,6 +643,8 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, SSL *backend_ssl,
             break;
         }
     }
+    if (reject && !result.http_status) result.unsent_status = reject;
+    if (info && info->force_stop && atomic_load(info->force_stop)) result.force_closed = 1;
 
 done:
     if (client_flags >= 0) fcntl(client_fd, F_SETFL, client_flags);

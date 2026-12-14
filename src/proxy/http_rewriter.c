@@ -32,7 +32,7 @@ typedef enum {
     ST_CHUNK_DATA,   /* forwarding chunk data                       */
     ST_CHUNK_CRLF,   /* expecting the CRLF that ends chunk data     */
     ST_TRAILER,      /* reading trailer fields after the last chunk */
-    ST_AWAIT,        /* Upgrade/CONNECT sent, waiting for response  */
+    ST_AWAIT,        /* Upgrade sent, waiting for the response      */
     ST_PASSTHROUGH,  /* byte-for-byte relay                         */
     ST_ERROR
 } rw_state_t;
@@ -47,7 +47,7 @@ typedef enum {
     RS_CHUNK_CRLF,
     RS_TRAILER,
     RS_CLOSE,        /* body ends when the backend closes              */
-    RS_TUNNEL,       /* after 101 / CONNECT 2xx: opaque                */
+    RS_TUNNEL,       /* after 101: opaque                              */
     RS_LOST          /* cannot be followed: boundaries unknown         */
 } rs_state_t;
 
@@ -56,6 +56,8 @@ struct pq_http_rewriter {
     int           err;
     int           head_begun;       /* bytes of the next request head (or empty lines) seen */
     unsigned long requests;
+    uint64_t      cur_emitted;      /* bytes emitted for the current request */
+    uint64_t      body_bytes;       /* body bytes of the current request received */
 
     unsigned char head[PQ_RW_MAX_HEAD];
     size_t        head_len;
@@ -66,8 +68,7 @@ struct pq_http_rewriter {
     size_t        line_len;
     size_t        trailer_bytes;
 
-    int           await_after_body; /* request asked for Upgrade/CONNECT */
-    int           await_connect;    /* 1 = CONNECT (2xx), 0 = Upgrade (101) */
+    int           await_after_body; /* request asked for Upgrade */
     unsigned char *pending;         /* client bytes received during ST_AWAIT */
     size_t        pending_len;
 
@@ -196,13 +197,20 @@ static int emit_or_fail(pq_http_rewriter_t *rw, pq_rw_emit_fn emit, void *ctx,
                         const void *data, size_t len) {
     if (len == 0) return PQ_RW_OK;
     if (emit(ctx, data, len) != 0) return fail(rw, PQ_RW_EMIT_FAILED);
+    rw->cur_emitted += len;
     return PQ_RW_OK;
+}
+
+/* The backend owes a response it is known to be working on. */
+static int owed(const pq_http_rewriter_t *rw) {
+    return rw->requests > rw->responses && rw->rs != RS_LOST && rw->rs != RS_TUNNEL;
 }
 
 static void finish_request(pq_http_rewriter_t *rw) {
     rw->head_len = 0;
     rw->line_len = 0;
-    /* Wait for the Upgrade/CONNECT answer, unless the responses cannot be
+    rw->cur_emitted = 0;
+    /* Wait for the Upgrade answer, unless the responses cannot be
      * followed: then no tunnel is ever opened and parsing simply goes on. */
     if (rw->await_after_body && rw->rs != RS_LOST) {
         rw->await_after_body = 0;
@@ -395,8 +403,12 @@ static int process_head(pq_http_rewriter_t *rw, pq_rw_emit_fn emit, void *ctx) {
         return fail(rw, PQ_RW_BAD_REQUEST);
     }
 
-    int is_connect = (method_len == 7 && memcmp(h, "CONNECT", 7) == 0);
-    int is_head    = (method_len == 4 && memcmp(h, "HEAD", 4) == 0);
+    /* A reverse proxy has no use for CONNECT, and a backend that answers
+     * it with 2xx while it keeps parsing HTTP would get every later byte
+     * unrewritten if that opened a tunnel. */
+    if (method_len == 7 && memcmp(h, "CONNECT", 7) == 0)
+        return fail(rw, PQ_RW_METHOD_NOT_ALLOWED);
+    int is_head = (method_len == 4 && memcmp(h, "HEAD", 4) == 0);
 
     OUT_APPEND(h, rl_len + 2);
 
@@ -565,9 +577,9 @@ static int process_head(pq_http_rewriter_t *rw, pq_rw_emit_fn emit, void *ctx) {
         rw->rs = RS_LOST;
     rw->req_head[rw->requests % PQ_RW_MAX_INFLIGHT] = (unsigned char)is_head;
     rw->requests++;
+    rw->body_bytes = 0;
 
-    rw->await_after_body = is_connect || (has_upgrade && conn_upgrade);
-    rw->await_connect = is_connect;
+    rw->await_after_body = has_upgrade && conn_upgrade;
 
     if (has_te) {
         rw->line_len = 0;
@@ -726,10 +738,15 @@ int pq_http_rewriter_feed(pq_http_rewriter_t *rw, const unsigned char *in,
 
         case ST_HEAD: {
             if (rw->head_len == 0) {
-                rw->head_begun = 1;          /* empty lines count for the head timer */
-                /* RFC 9112 §2.2: ignore empty lines before a request-line */
+                /* RFC 9112 §2.2: ignore empty lines before a request-line.
+                 * They count for the head timer, unless they follow a
+                 * request whose answer is still owed (old clients send one
+                 * after a POST body). */
+                size_t i0 = i;
                 while (i < len && (in[i] == '\r' || in[i] == '\n')) i++;
+                if (i > i0 && !owed(rw)) rw->head_begun = 1;
                 if (i == len) return PQ_RW_OK;
+                rw->head_begun = 1;
                 /* A request-line starts with a method token. Anything else
                  * (leading whitespace, a binary protocol) is not HTTP/1.x
                  * and must not reach the backend unrewritten. */
@@ -770,6 +787,7 @@ int pq_http_rewriter_feed(pq_http_rewriter_t *rw, const unsigned char *in,
             if (rc != PQ_RW_OK) return rc;
             i += n;
             rw->remaining -= n;
+            rw->body_bytes += n;
             if (rw->remaining == 0) {
                 if (rw->st == ST_BODY) {
                     finish_request(rw);
@@ -783,6 +801,7 @@ int pq_http_rewriter_feed(pq_http_rewriter_t *rw, const unsigned char *in,
 
         case ST_CHUNK_CRLF: {
             unsigned char c = in[i++];
+            rw->body_bytes++;
             if (rw->crlf_pos == 0) {
                 if (c != '\r') return fail(rw, PQ_RW_BAD_REQUEST);
                 rw->crlf_pos = 1;
@@ -798,7 +817,9 @@ int pq_http_rewriter_feed(pq_http_rewriter_t *rw, const unsigned char *in,
 
         case ST_CHUNK_SIZE:
         case ST_TRAILER: {
+            size_t i0 = i;
             int got = take_line(rw, in, len, &i);
+            rw->body_bytes += i - i0;
             if (got < 0) return fail(rw, PQ_RW_BAD_REQUEST);
             if (got == 0) continue;
             rc = (rw->st == ST_CHUNK_SIZE) ? process_chunk_size_line(rw, emit, ctx)
@@ -819,7 +840,7 @@ int pq_http_rewriter_feed(pq_http_rewriter_t *rw, const unsigned char *in,
 /* Response tracking                                                        */
 /* ======================================================================== */
 
-/* The response to the pending Upgrade/CONNECT request is known: open the
+/* The response to the pending Upgrade request is known: open the
  * tunnel, or resume parsing the client bytes held back meanwhile. */
 static int settle_await(pq_http_rewriter_t *rw, int tunnel, pq_rw_emit_fn emit, void *ctx) {
     unsigned char *pend = rw->pending;
@@ -894,7 +915,7 @@ static void header_line(pq_http_rewriter_t *rw, const unsigned char *l, size_t n
 static int end_of_head(pq_http_rewriter_t *rw, pq_rw_emit_fn emit, void *ctx) {
     int code = rw->rs_code;
     int awaited = rw->st == ST_AWAIT && rw->responses + 1 == rw->requests;
-    int tunnel = awaited && (rw->await_connect ? (code >= 200 && code < 300) : code == 101);
+    int tunnel = awaited && code == 101;
 
     if (tunnel) {
         rw->responses++;
@@ -1055,7 +1076,26 @@ int pq_http_rewriter_idle(const pq_http_rewriter_t *rw) {
 }
 
 int pq_http_rewriter_in_head(const pq_http_rewriter_t *rw) {
-    return rw && rw->st == ST_HEAD && rw->head_begun;
+    return rw && rw->st == ST_HEAD && rw->head_begun && !owed(rw);
+}
+
+long long pq_http_rewriter_body_received(const pq_http_rewriter_t *rw) {
+    if (!rw) return -1;
+    switch (rw->st) {
+    case ST_BODY: case ST_CHUNK_SIZE: case ST_CHUNK_DATA: case ST_CHUNK_CRLF: case ST_TRAILER:
+        return (long long)rw->body_bytes;
+    default:
+        return -1;
+    }
+}
+
+long pq_http_rewriter_retract(pq_http_rewriter_t *rw, size_t buffered) {
+    if (!rw || rw->st != ST_ERROR || rw->err == PQ_RW_EMIT_FAILED) return -1;
+    if (rw->cur_emitted > buffered) return -1;
+    long n = (long)rw->cur_emitted;
+    if (n > 0) rw->requests--;              /* its head was counted */
+    rw->cur_emitted = 0;
+    return n;
 }
 
 int pq_http_rewriter_awaiting_response(const pq_http_rewriter_t *rw) {
