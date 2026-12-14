@@ -210,6 +210,8 @@ void pq_server_config_defaults(pq_server_config_t *cfg) {
     cfg->log_level = 1; /* INFO */
     cfg->access_log = 1;
     cfg->health_port = 0; /* disabled */
+    cfg->mgmt_enabled = 1;
+    safe_copy(cfg->mgmt_bind, "127.0.0.1", sizeof(cfg->mgmt_bind));
     cfg->rate_limit_per_ip = 0; /* disabled */
     cfg->rate_limit_burst = 0;
     cfg->acl_mode = PQ_ACL_MODE_DISABLED;
@@ -334,7 +336,28 @@ static key_result_t apply_key(pq_server_config_t *cfg, const char *section,
         STR_KEY("totp_secret", mgmt_totp_secret);
         STR_KEY("cert_store", cert_store_path);
         BOOL_KEY("enabled", mgmt_enabled);
-        BOOL_KEY("localhost_only", mgmt_localhost_only);
+        if (strcmp(key, "bind") == 0) {
+            unsigned char a[sizeof(struct in6_addr)];
+            if (strlen(val) >= sizeof(cfg->mgmt_bind) ||
+                (inet_pton(AF_INET, val, a) != 1 && inet_pton(AF_INET6, val, a) != 1))
+                return KEY_INVALID;
+            safe_copy(cfg->mgmt_bind, val, sizeof(cfg->mgmt_bind));
+            return KEY_OK;
+        }
+        if (strcmp(key, "allow") == 0) {
+            pq_cidr_t c;
+            if (cfg->mgmt_allow_count >= PQ_MAX_MGMT_ALLOW ||
+                strlen(val) >= sizeof(cfg->mgmt_allow[0]) || pq_cidr_parse(val, &c) != 0)
+                return KEY_INVALID;
+            safe_copy(cfg->mgmt_allow[cfg->mgmt_allow_count++], val, sizeof(cfg->mgmt_allow[0]));
+            return KEY_OK;
+        }
+        if (strcmp(key, "localhost_only") == 0) {   /* deprecated alias of bind */
+            int b;
+            if (parse_bool(val, &b) != 0) return KEY_INVALID;
+            safe_copy(cfg->mgmt_bind, b ? "127.0.0.1" : "0.0.0.0", sizeof(cfg->mgmt_bind));
+            return KEY_OK;
+        }
     }
     return KEY_UNKNOWN;
 }
@@ -422,6 +445,7 @@ enum {
     OPT_BACKEND_CERT,
     OPT_BACKEND_KEY,
     OPT_BACKEND_NO_VERIFY,
+    OPT_MGMT_BIND,
 };
 
 int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) {
@@ -449,6 +473,7 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) 
         {"backend-cert",   required_argument, NULL, OPT_BACKEND_CERT},
         {"backend-key",    required_argument, NULL, OPT_BACKEND_KEY},
         {"backend-no-verify", no_argument,    NULL, OPT_BACKEND_NO_VERIFY},
+        {"mgmt-bind",      required_argument, NULL, OPT_MGMT_BIND},
         {"help",           no_argument,       NULL, 'h'},
         {NULL, 0, NULL, 0}
     };
@@ -535,6 +560,17 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) 
         case OPT_BACKEND_NO_VERIFY:
             cfg->backend_tls_verify = 0;
             break;
+        case OPT_MGMT_BIND: {
+            unsigned char a[sizeof(struct in6_addr)];
+            if (strlen(optarg) >= sizeof(cfg->mgmt_bind) ||
+                (inet_pton(AF_INET, optarg, a) != 1 && inet_pton(AF_INET6, optarg, a) != 1)) {
+                fprintf(stderr, "invalid value '%s' for --mgmt-bind (expected an IPv4 or "
+                        "IPv6 address)\n", optarg);
+                return -1;
+            }
+            safe_copy(cfg->mgmt_bind, optarg, sizeof(cfg->mgmt_bind));
+            break;
+        }
         case 'h':
             return 1; /* signal caller to print help */
         default:
@@ -672,8 +708,8 @@ void pq_server_config_print(const pq_server_config_t *cfg) {
                cfg->acl_mode == PQ_ACL_MODE_ALLOWLIST ? "allowlist" : "blocklist",
                cfg->acl_count);
     if (cfg->health_port)
-        printf("  Dashboard:    %s:%d\n",
-               cfg->mgmt_localhost_only ? "127.0.0.1" : "0.0.0.0", cfg->health_port);
+        printf("  Dashboard:    %s:%d%s\n", cfg->mgmt_bind, cfg->health_port,
+               cfg->mgmt_enabled ? "" : " (health and metrics only)");
     if (cfg->daemonize)
         printf("  Daemonize:    yes\n");
     printf("\n");

@@ -22,7 +22,6 @@
 #include "tls_policy.h"
 #include "ocsp_staple.h"
 #include "../proxy/http_proxy.h"
-#include "../dashboard/dashboard.h"
 #include "../mgmt/mgmt_server.h"
 #include "../mgmt/log_streamer.h"
 #include "../security/rate_limiter.h"
@@ -1195,6 +1194,7 @@ pq_conn_manager_t* pq_conn_manager_create(const pq_server_config_t *cfg) {
 
     mgr->listen_fd = create_listen_socket(mgr);
     if (mgr->listen_fd < 0) goto fail;
+    if (cfg->health_port > 0 && pq_mgmt_listen(cfg) != 0) goto fail;
 
     /* Acceptor threads: a few suffice, connections get their own threads. */
     mgr->worker_count = cfg->worker_threads;
@@ -1230,6 +1230,7 @@ pq_conn_manager_t* pq_conn_manager_create(const pq_server_config_t *cfg) {
     return mgr;
 
 fail:
+    pq_mgmt_stop();
     atomic_store(&g_log_mgr, NULL);
     if (mgr->listen_fd >= 0) close(mgr->listen_fd);
     if (mgr->ssl_ctx) SSL_CTX_free(mgr->ssl_ctx);
@@ -1267,14 +1268,9 @@ int pq_conn_manager_run(pq_conn_manager_t *mgr) {
     if (mgr->config->health_port > 0) {
         /* The management server writes back into the (shared) config. */
         pq_server_config_t *mutable_cfg = (pq_server_config_t *)mgr->config;
-        if (pq_mgmt_start(mgr, mutable_cfg, mgr->config->health_port,
-                          mgr->config->config_file_path) == 0) {
-            LOG_INFO(mgr, "Management dashboard on http://%s:%d",
-                     mgr->config->mgmt_localhost_only ? "127.0.0.1" : "0.0.0.0",
-                     mgr->config->health_port);
-        } else if (pq_dashboard_start(mgr, mgr->config->health_port) == 0) {
-            LOG_INFO(mgr, "Dashboard (read-only) on http://0.0.0.0:%d",
-                     mgr->config->health_port);
+        if (pq_mgmt_start(mgr, mutable_cfg, mgr->config->config_file_path) != 0) {
+            atomic_store(&mgr->running, 0);
+            return -1;
         }
     }
 
@@ -1346,7 +1342,6 @@ void pq_conn_manager_stop(pq_conn_manager_t *mgr) {
     atomic_store(&mgr->running, 0);
     /* Idempotent; joins the management thread unless called from it. */
     pq_mgmt_stop();
-    pq_dashboard_stop();
     /* Wakes acceptors blocked in accept() (they get EINVAL). */
     if (mgr->listen_fd >= 0) shutdown(mgr->listen_fd, SHUT_RDWR);
 }

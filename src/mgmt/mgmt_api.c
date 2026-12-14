@@ -68,23 +68,6 @@ static void send_json(int fd, const char *status, const char *json) {
     send_http(fd, status, "application/json", json, strlen(json));
 }
 
-static void send_json_with_cookie(int fd, const char *json, const char *token) {
-    char header[1024];
-    int hlen = snprintf(header, sizeof(header),
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: application/json\r\n"
-        "Content-Length: %zu\r\n"
-        "Set-Cookie: mgmt_token=%s; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=%d\r\n"
-        "Cache-Control: no-store\r\n"
-        "X-Content-Type-Options: nosniff\r\n"
-        "X-Frame-Options: DENY\r\n"
-        "Referrer-Policy: no-referrer\r\n"
-        "Connection: close\r\n\r\n",
-        strlen(json), token, MGMT_SESSION_TTL_SEC);
-    send(fd, header, (size_t)hlen, MSG_NOSIGNAL);
-    send(fd, json, strlen(json), MSG_NOSIGNAL);
-}
-
 static void send_error(int fd, const char *status, const char *message) {
     char buf[512];
     json_builder_t jb;
@@ -197,25 +180,14 @@ void mgmt_api_auth_login(mgmt_api_ctx_t *ctx) {
 
     char resp[256];
     snprintf(resp, sizeof(resp), "{\"token\":\"%s\"}", token);
-    send_json_with_cookie(ctx->client_fd, resp, token);
+    send_json(ctx->client_fd, "200 OK", resp);
 }
 
 void mgmt_api_auth_logout(mgmt_api_ctx_t *ctx) {
     if (ctx->auth_token) {
         mgmt_auth_destroy_session(ctx->auth_token);
     }
-    /* Clear cookie */
-    char header[512];
-    const char *body = "{\"status\":\"ok\"}";
-    int hlen = snprintf(header, sizeof(header),
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: application/json\r\n"
-        "Content-Length: %zu\r\n"
-        "Set-Cookie: mgmt_token=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0\r\n"
-        "Connection: close\r\n\r\n",
-        strlen(body));
-    send(ctx->client_fd, header, (size_t)hlen, MSG_NOSIGNAL);
-    send(ctx->client_fd, body, strlen(body), MSG_NOSIGNAL);
+    send_json(ctx->client_fd, "200 OK", "{\"status\":\"ok\"}");
 }
 
 void mgmt_api_auth_status(mgmt_api_ctx_t *ctx) {
@@ -307,7 +279,7 @@ void mgmt_api_auth_setup(mgmt_api_ctx_t *ctx) {
 
     char resp[256];
     snprintf(resp, sizeof(resp), "{\"status\":\"ok\",\"token\":\"%s\"}", token);
-    send_json_with_cookie(ctx->client_fd, resp, token);
+    send_json(ctx->client_fd, "200 OK", resp);
 }
 
 /* ======================================================================== */
@@ -1178,18 +1150,12 @@ static void log_stream_fn(int fd, void *arg) {
     log_streamer_stream_sse(fd);   /* closes fd */
 }
 
-/* The dispatcher leaves this fd open: we own it on every path. The stream
- * runs on its own thread so an open log viewer does not block the (single-
- * threaded) management server. */
+/* The stream runs on its own thread, which then owns the fd; on every
+ * other path the management server closes it. */
 void mgmt_api_logs_stream(mgmt_api_ctx_t *ctx) {
-    if (!require_auth(ctx)) {
-        close(ctx->client_fd);
-        return;
-    }
-    if (pq_mgmt_spawn_stream(ctx->client_fd, log_stream_fn, NULL) != 0) {
+    if (!require_auth(ctx)) return;
+    if (pq_mgmt_spawn_stream(ctx->client_fd, log_stream_fn, NULL) != 0)
         send_error(ctx->client_fd, "503 Service Unavailable", "Too many open streams");
-        close(ctx->client_fd);
-    }
 }
 
 void mgmt_api_logs_recent(mgmt_api_ctx_t *ctx) {
@@ -1248,7 +1214,8 @@ void mgmt_api_algorithms(mgmt_api_ctx_t *ctx) {
 
 int mgmt_api_dispatch(mgmt_api_ctx_t *ctx) {
     const char *m = ctx->method;
-    const char *p = ctx->path;
+    char p[2048];                       /* route on the path without "?query" */
+    snprintf(p, sizeof(p), "%.*s", (int)strcspn(ctx->path, "?"), ctx->path);
 
     /* CORS preflight */
     if (strcmp(m, "OPTIONS") == 0) {
