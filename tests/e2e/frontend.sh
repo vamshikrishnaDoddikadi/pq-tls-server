@@ -197,9 +197,20 @@ if [ -n "$CHROME" ] && [ -n "$SETUP_TOKEN" ]; then
         --disable-sync --remote-debugging-address=127.0.0.1 --remote-debugging-port="$CDP_PORT" \
         --host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost" \
         --user-data-dir="${E2E_CHROME_PROFILE:-$WORK/chrome}" "${sandbox[@]}" about:blank \
-        >/dev/null 2>&1 &
-    PIDS+=($!)
-    wait_port "$CDP_PORT" && HAVE_UI=1
+        >"$WORK/chrome.log" 2>&1 &
+    chrome_pid=$!
+    PIDS+=($chrome_pid)
+    # A cold start on a busy CI runner can take well over wait_port's 10 s;
+    # stop waiting early if Chrome has already exited.
+    for _ in $(seq 1 300); do
+        (echo >"/dev/tcp/127.0.0.1/$CDP_PORT") 2>/dev/null && { HAVE_UI=1; break; }
+        kill -0 "$chrome_pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if [ "$HAVE_UI" != 1 ]; then
+        echo "        $CHROME did not open its debugging port; its last output:"
+        tail -n 20 "$WORK/chrome.log" | sed 's/^/        | /'
+    fi
 fi
 if [ "$HAVE_UI" = 1 ]; then
     echo "== dashboard in headless Chrome (setup wizard, every page)"
