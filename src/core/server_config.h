@@ -149,13 +149,23 @@ void pq_server_config_defaults(pq_server_config_t *cfg);
 int pq_server_config_load(pq_server_config_t *cfg, const char *path);
 
 /**
- * Override configuration from CLI arguments.
- * Recognized flags: -p/--port, -c/--cert, -k/--key, --ca, --backend,
- *                   --workers, --log, -v/--verbose, -d/--daemon,
- *                   --health-port, --groups, --rate-limit, --json-log,
- *                   --session-cache
+ * First pass over the command line, before the configuration file is read:
+ * finds -f/--config in every form getopt accepts ("-fFILE", "--conf FILE",
+ * "-vf FILE", ...; the last one wins) and whether help or the version was
+ * asked for. Prints nothing (errors are reported by the full pass).
  *
- * @return 0 on success, -1 on error.
+ * @param config_path receives the file named on the command line, or NULL
+ * @return 0, 1 for -h/--help, 2 for -V/--version
+ */
+int pq_server_config_prescan(int argc, char **argv, const char **config_path);
+
+/**
+ * Override configuration from CLI arguments (see --help). The first
+ * -b/--backend and -T/--trusted-proxy replace the lists from the
+ * configuration file; further ones add to them. String values that do not
+ * fit are rejected.
+ *
+ * @return 0 on success, -1 on error, 1 for --help, 2 for --version.
  */
 int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv);
 

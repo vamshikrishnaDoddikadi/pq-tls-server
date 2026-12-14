@@ -22,8 +22,14 @@ FAIL=0
 SKIP=0
 PIDS=()
 
+# port_pid PORT: pid of the process listening on 127.0.0.1:PORT (daemons)
+port_pid() { ss -Hltnp "sport = :$1" 2>/dev/null | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1; }
+DAEMON_PORTS=()
 cleanup() {
     for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done
+    for port in "${DAEMON_PORTS[@]}"; do
+        p=$(port_pid "$port"); [ -n "$p" ] && kill "$p" 2>/dev/null
+    done
     for f in "$WORK"/*.pid; do
         [ -f "$f" ] && p=$(cat "$f" 2>/dev/null) && [ -n "$p" ] && kill "$p" 2>/dev/null
     done
@@ -394,6 +400,62 @@ else
     bad "server for the reload test did not start"; cat reload.log
 fi
 stop "$RS"
+
+# --- command line -----------------------------------------------------------
+echo "== command line"
+out=$("$BIN" --version 2>&1); rc=$?
+check "--version prints the version and exits 0" '[ $rc = 0 ] && grep -q "^pq-tls-server [0-9][0-9.]*$" <<<"$out" && grep -q "liboqs" <<<"$out"'
+
+# A config file that fails to load names itself in the error: proof it was read.
+printf "[tls]\nmin_version = 9\n" >cli-bad.conf
+for form in "-fFILE" "--conf=FILE" "-vf FILE" "--conf FILE"; do
+    # shellcheck disable=SC2086
+    out=$(timeout 10 "$BIN" ${form/FILE/cli-bad.conf} 2>&1)
+    check "config file given as '$form' is loaded" 'grep -q "cli-bad.conf:2: invalid value" <<<"$out"'
+done
+
+# -b / -T replace the file's lists. The listen port is taken (by the test
+# backend), so the server prints its configuration (-v) and exits.
+conf "$BACKEND_PORT" >cli.conf
+sed -i -e "s/^backend = .*/backend = 127.0.0.1:1/" -e 's/^\[listen\]/[listen]\ntrusted_proxy = 10.0.0.1/' cli.conf
+out=$(timeout 10 "$BIN" -f cli.conf -v -b "127.0.0.1:$BACKEND_PORT" -T 10.9.9.9 2>&1)
+check "-b replaces the file's backends" \
+    'grep -q "Upstreams:    1" <<<"$out" && grep -q "127.0.0.1:$BACKEND_PORT (weight" <<<"$out" && ! grep -q "127.0.0.1:1 (weight" <<<"$out"'
+check "-T replaces the file's trusted proxies" 'grep -q "Trusted proxies: 10.9.9.9$" <<<"$out"'
+long=$(printf 'X25519:%0600d' 0)
+out=$(timeout 10 "$BIN" -f cli.conf -g "$long" 2>&1); rc=$?
+check "overlong --groups is rejected instead of cut short" '[ $rc != 0 ] && grep -q "value for --groups is too long" <<<"$out"'
+
+# --- daemon mode -----------------------------------------------------------
+echo "== daemon mode"
+P=$((PORT + 12)); P2=$((PORT + 13))
+DAEMON_PORTS+=("$P" "$P2")
+conf "$P" >daemon.conf
+sed -i -e "s|^cert = .*|cert = chain.pem|" -e "s|^key = .*|key = server.key|" daemon.conf
+# relative paths everywhere: config, cert, key, log, pid file
+timeout 20 "$BIN" -d -f daemon.conf --log daemon.log --pid-file daemon.pid >daemon.out 2>&1; rc=$?
+check "daemon with relative paths: parent exits 0 once listening" \
+    '[ $rc = 0 ] && wait_port "$P" && [ "$(sgroup "$P" -groups X25519)" = X25519 ]'
+dpid=$(cat daemon.pid 2>/dev/null)
+check "pid file names the running daemon" '[ -n "$dpid" ] && [ "$dpid" = "$(port_pid "$P")" ]'
+kill -HUP "$dpid" 2>/dev/null
+check "kill -HUP \$(cat pidfile) reloads, relative paths still valid" \
+    'wait_log daemon.log "TLS configuration reloaded" && ! grep -q "Reload: cannot use\|reload FAILED" daemon.log'
+
+sed "s/^port = $P/port = $P2/" daemon.conf >daemon2.conf
+timeout 20 "$BIN" -d -f daemon2.conf --log daemon2.log --pid-file daemon.pid >daemon2.out 2>&1; rc=$?
+check "second daemon with the same pid file: exit 1, pid file untouched" \
+    '[ $rc = 1 ] && grep -q "held by a running instance" daemon2.out && [ "$(cat daemon.pid)" = "$dpid" ] && [ -z "$(port_pid "$P2")" ]'
+
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out wrong.key 2>/dev/null
+sed "s|^key = .*|key = wrong.key|" daemon2.conf >daemon3.conf
+timeout 20 "$BIN" -d -f daemon3.conf --pid-file daemon3.pid >daemon3.out 2>&1; rc=$?
+check "daemon whose startup fails: exit 1, the error on stderr, no pid file" \
+    '[ $rc = 1 ] && grep -q "private key\|Private key" daemon3.out && [ ! -e daemon3.pid ]'
+
+kill "$dpid" 2>/dev/null
+for _ in $(seq 1 50); do [ -e daemon.pid ] || break; sleep 0.1; done
+check "pid file removed when the daemon stops" '[ ! -e daemon.pid ] && [ -z "$(port_pid "$P")" ]'
 
 echo
 echo "e2e-tls: $PASS passed, $FAIL failed, $SKIP skipped"

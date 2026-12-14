@@ -1367,6 +1367,7 @@ int pq_conn_manager_run(pq_conn_manager_t *mgr) {
     LOG_INFO(mgr, "Listening on %s:%u  (%d acceptors, max %d connections)",
              mgr->config->bind_address, mgr->config->listen_port,
              mgr->worker_count, mgr->slot_count);
+    if (mgr->on_ready) mgr->on_ready();
 
     for (int i = 0; i < mgr->worker_count; i++) {
         if (started[i]) pthread_join(mgr->workers[i], NULL);

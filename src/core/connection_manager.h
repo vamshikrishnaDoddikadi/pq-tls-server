@@ -117,6 +117,10 @@ typedef struct {
     /* Per-instance upstream health (avoids global state) */
     atomic_int        upstream_healthy[PQ_MAX_UPSTREAMS];
 
+    /* Called once by pq_conn_manager_run() when the server accepts
+     * connections (daemon mode reports successful startup then). */
+    void            (*on_ready)(void);
+
     /* Management UI state */
     atomic_int        restart_pending;          /* 0=none, 1=pending, 2=restart now */
     time_t            start_time;               /* Server start timestamp */

@@ -420,6 +420,17 @@ static int cli_int(const char *opt, const char *arg, long min, long max, long *o
     return 0;
 }
 
+/* A string option: rejected (like the same value in the file) when it does
+ * not fit, instead of being silently cut short. */
+static int cli_str(const char *opt, const char *arg, char *dst, size_t size) {
+    if (strlen(arg) >= size) {
+        fprintf(err_out(), "value for %s is too long (max %zu characters)\n", opt, size - 1);
+        return -1;
+    }
+    memcpy(dst, arg, strlen(arg) + 1);
+    return 0;
+}
+
 /* Long-only options */
 enum {
     OPT_BACKEND_CA = 1000,
@@ -428,50 +439,73 @@ enum {
     OPT_BACKEND_NO_VERIFY,
 };
 
-int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) {
-    static struct option long_opts[] = {
-        {"port",           required_argument, NULL, 'p'},
-        {"cert",           required_argument, NULL, 'c'},
-        {"key",            required_argument, NULL, 'k'},
-        {"ca",             required_argument, NULL, 'a'},
-        {"backend",        required_argument, NULL, 'b'},
-        {"workers",        required_argument, NULL, 'w'},
-        {"log",            required_argument, NULL, 'l'},
-        {"verbose",        no_argument,       NULL, 'v'},
-        {"daemon",         no_argument,       NULL, 'd'},
-        {"config",         required_argument, NULL, 'f'},
-        {"health-port",    required_argument, NULL, 'H'},
-        {"groups",         required_argument, NULL, 'g'},
-        {"require-pq",     no_argument,       NULL, 'Q'},
-        {"rate-limit",     required_argument, NULL, 'R'},
-        {"json-log",       no_argument,       NULL, 'j'},
-        {"session-cache",  required_argument, NULL, 'S'},
-        {"mode",           required_argument, NULL, 'm'},
-        {"trusted-proxy",  required_argument, NULL, 'T'},
-        {"ocsp-response",  required_argument, NULL, 'O'},
-        {"backend-ca",     required_argument, NULL, OPT_BACKEND_CA},
-        {"backend-cert",   required_argument, NULL, OPT_BACKEND_CERT},
-        {"backend-key",    required_argument, NULL, OPT_BACKEND_KEY},
-        {"backend-no-verify", no_argument,    NULL, OPT_BACKEND_NO_VERIFY},
-        {"help",           no_argument,       NULL, 'h'},
-        {NULL, 0, NULL, 0}
-    };
+static const struct option g_long_opts[] = {
+    {"port",           required_argument, NULL, 'p'},
+    {"cert",           required_argument, NULL, 'c'},
+    {"key",            required_argument, NULL, 'k'},
+    {"ca",             required_argument, NULL, 'a'},
+    {"backend",        required_argument, NULL, 'b'},
+    {"workers",        required_argument, NULL, 'w'},
+    {"log",            required_argument, NULL, 'l'},
+    {"verbose",        no_argument,       NULL, 'v'},
+    {"daemon",         no_argument,       NULL, 'd'},
+    {"pid-file",       required_argument, NULL, 'P'},
+    {"config",         required_argument, NULL, 'f'},
+    {"health-port",    required_argument, NULL, 'H'},
+    {"groups",         required_argument, NULL, 'g'},
+    {"require-pq",     no_argument,       NULL, 'Q'},
+    {"rate-limit",     required_argument, NULL, 'R'},
+    {"json-log",       no_argument,       NULL, 'j'},
+    {"session-cache",  required_argument, NULL, 'S'},
+    {"mode",           required_argument, NULL, 'm'},
+    {"trusted-proxy",  required_argument, NULL, 'T'},
+    {"ocsp-response",  required_argument, NULL, 'O'},
+    {"backend-ca",     required_argument, NULL, OPT_BACKEND_CA},
+    {"backend-cert",   required_argument, NULL, OPT_BACKEND_CERT},
+    {"backend-key",    required_argument, NULL, OPT_BACKEND_KEY},
+    {"backend-no-verify", no_argument,    NULL, OPT_BACKEND_NO_VERIFY},
+    {"help",           no_argument,       NULL, 'h'},
+    {"version",        no_argument,       NULL, 'V'},
+    {NULL, 0, NULL, 0}
+};
+static const char g_short_opts[] = "p:c:k:a:b:w:l:vdP:f:H:g:R:jS:m:hVQT:O:";
 
-    optind = 1;
+int pq_server_config_prescan(int argc, char **argv, const char **config_path) {
+    int saved_opterr = opterr, opt, result = 0;
+    opterr = 0;                                   /* the full pass reports errors */
+    optind = 0;                                   /* restart getopt from scratch  */
+    *config_path = NULL;
+    while ((opt = getopt_long(argc, argv, g_short_opts, g_long_opts, NULL)) != -1) {
+        if (opt == 'f') *config_path = optarg;
+        else if (opt == 'h') result = 1;
+        else if (opt == 'V' && result == 0) result = 2;
+    }
+    opterr = saved_opterr;
+    return result;
+}
+
+int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) {
+    /* The first -b / -T replaces the file's list, later ones add to it. */
+    int cli_backends = 0, cli_proxies = 0;
+
+    optind = 0;
     int opt;
     long v;
-    while ((opt = getopt_long(argc, argv, "p:c:k:a:b:w:l:vdf:H:g:R:jS:m:hQT:O:",
-                              long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, g_short_opts, g_long_opts, NULL)) != -1) {
         switch (opt) {
         case 'p':
             if (cli_int("--port", optarg, 1, 65535, &v) != 0) return -1;
             cfg->listen_port = (uint16_t)v;
             break;
-        case 'c': safe_copy(cfg->cert_file, optarg, sizeof(cfg->cert_file)); break;
-        case 'k': safe_copy(cfg->key_file, optarg, sizeof(cfg->key_file)); break;
-        case 'a': safe_copy(cfg->ca_file, optarg, sizeof(cfg->ca_file)); break;
-        case 'O': safe_copy(cfg->ocsp_response_file, optarg, sizeof(cfg->ocsp_response_file)); break;
+        case 'c': if (cli_str("--cert", optarg, cfg->cert_file, sizeof(cfg->cert_file))) return -1; break;
+        case 'k': if (cli_str("--key", optarg, cfg->key_file, sizeof(cfg->key_file))) return -1; break;
+        case 'a': if (cli_str("--ca", optarg, cfg->ca_file, sizeof(cfg->ca_file))) return -1; break;
+        case 'O':
+            if (cli_str("--ocsp-response", optarg, cfg->ocsp_response_file,
+                        sizeof(cfg->ocsp_response_file))) return -1;
+            break;
         case 'b':
+            if (!cli_backends++) cfg->upstream_count = 0;
             if (cfg->upstream_count >= PQ_MAX_UPSTREAMS) {
                 fprintf(err_out(), "too many backends (max %d)\n", PQ_MAX_UPSTREAMS);
                 return -1;
@@ -488,17 +522,18 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) 
             if (cli_int("--workers", optarg, 0, 1024, &v) != 0) return -1;
             cfg->worker_threads = (int)v;
             break;
-        case 'l': safe_copy(cfg->log_file, optarg, sizeof(cfg->log_file)); break;
+        case 'l': if (cli_str("--log", optarg, cfg->log_file, sizeof(cfg->log_file))) return -1; break;
         case 'v': cfg->verbose = 1; cfg->log_level = 0; break;
         case 'd': cfg->daemonize = 1; break;
+        case 'P': if (cli_str("--pid-file", optarg, cfg->pid_file, sizeof(cfg->pid_file))) return -1; break;
         case 'f':
-            /* config file — already loaded before arg parsing */
+            /* config file — found by pq_server_config_prescan() and loaded first */
             break;
         case 'H':
             if (cli_int("--health-port", optarg, 0, 65535, &v) != 0) return -1;
             cfg->health_port = (int)v;
             break;
-        case 'g': safe_copy(cfg->tls_groups, optarg, sizeof(cfg->tls_groups)); break;
+        case 'g': if (cli_str("--groups", optarg, cfg->tls_groups, sizeof(cfg->tls_groups))) return -1; break;
         case 'Q': cfg->require_pq = 1; break;
         case 'R':
             if (cli_int("--rate-limit", optarg, 0, 1000000, &v) != 0) return -1;
@@ -520,6 +555,7 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) 
             }
             break;
         case 'T':
+            if (!cli_proxies++) cfg->forwarding_proxy_count = 0;
             if (add_trusted_proxy_list(cfg, optarg) != 0) {
                 fprintf(err_out(), "invalid value '%s' for --trusted-proxy (expected a "
                         "comma-separated list of IP addresses or CIDR ranges, max %d)\n",
@@ -528,19 +564,24 @@ int pq_server_config_parse_args(pq_server_config_t *cfg, int argc, char **argv) 
             }
             break;
         case OPT_BACKEND_CA:
-            safe_copy(cfg->backend_tls_ca, optarg, sizeof(cfg->backend_tls_ca));
+            if (cli_str("--backend-ca", optarg, cfg->backend_tls_ca, sizeof(cfg->backend_tls_ca)))
+                return -1;
             break;
         case OPT_BACKEND_CERT:
-            safe_copy(cfg->backend_tls_cert, optarg, sizeof(cfg->backend_tls_cert));
+            if (cli_str("--backend-cert", optarg, cfg->backend_tls_cert,
+                        sizeof(cfg->backend_tls_cert))) return -1;
             break;
         case OPT_BACKEND_KEY:
-            safe_copy(cfg->backend_tls_key, optarg, sizeof(cfg->backend_tls_key));
+            if (cli_str("--backend-key", optarg, cfg->backend_tls_key,
+                        sizeof(cfg->backend_tls_key))) return -1;
             break;
         case OPT_BACKEND_NO_VERIFY:
             cfg->backend_tls_verify = 0;
             break;
         case 'h':
             return 1; /* signal caller to print help */
+        case 'V':
+            return 2; /* signal caller to print the version */
         default:
             return -1;
         }
