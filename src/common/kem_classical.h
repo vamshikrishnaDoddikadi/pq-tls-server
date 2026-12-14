@@ -1,6 +1,6 @@
 /**
  * @file kem_classical.h
- * @brief Classical KEM Providers (X25519, ECDH P-256) for Crypto-Agility Registry
+ * @brief Classical KEM Providers (X25519, ECDH P-256/P-384) for Crypto-Agility Registry
  * @author Vamshi Krishna Doddikadi
  * @date 2026
  *
@@ -27,6 +27,9 @@ const pq_kem_provider_t *pq_kem_provider_x25519(void);
 
 /** ECDH P-256 provider (128-bit classical security) */
 const pq_kem_provider_t *pq_kem_provider_p256(void);
+
+/** ECDH P-384 provider (192-bit classical security) */
+const pq_kem_provider_t *pq_kem_provider_p384(void);
 
 /* ========================================================================
  * Raw P-256 key helpers

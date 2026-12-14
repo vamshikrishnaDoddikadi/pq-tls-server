@@ -8,12 +8,19 @@
  * Supports both static (compiled-in) and dynamic (shared library plugin)
  * registration.
  *
+ * What the registry is (and is not): a catalogue and benchmark library.
+ * The server's TLS key exchange is done by OpenSSL providers; the server
+ * uses the registry for /api/algorithms, for the group list when
+ * [tls] groups is empty, and for the negotiation audit log, which the
+ * handshake path feeds (pq_registry_log_tls_handshake).  The server does
+ * not load plugins; only bench_runner -p does.
+ *
  * Usage:
  *   pq_registry_t *reg = pq_registry_create();
  *   pq_registry_register_builtins(reg);          // ML-KEM, ML-DSA, X25519, ...
- *   pq_registry_load_plugins(reg, "/etc/pqc-proxy/algorithms/");
- *   pq_registry_set_kem_preference(reg, prefs, nprefs);
- *   const pq_kem_provider_t *p = pq_registry_select_kem(reg, "ML-KEM-768");
+ *   pq_registry_load_plugins(reg, "/usr/lib/pq-tls/plugins");  // absolute, trusted
+ *   pq_registry_set_kem_preference(reg, names);
+ *   const pq_kem_provider_t *p = pq_registry_find_kem(reg, "ML-KEM-768");
  */
 
 #ifndef PQ_CRYPTO_REGISTRY_H
@@ -42,16 +49,29 @@ extern "C" {
  * ======================================================================== */
 
 /**
- * @brief Records the outcome of one algorithm negotiation
+ * @brief Records the outcome of one TLS key-exchange negotiation
+ *
+ * All strings are copied into the entry (NUL-terminated, truncated to the
+ * field size), so an entry stays valid after the connection is gone.
  */
+#define PQ_NEG_ADDR_LEN     64
+#define PQ_NEG_NAME_LEN     64
+#define PQ_NEG_PROTO_LEN    16
+#define PQ_NEG_GROUPS_LEN  160
+
 typedef struct {
-    uint64_t    timestamp_us;       /**< Microsecond timestamp */
-    const char *selected_name;      /**< Algorithm that was selected */
-    int         nist_level;         /**< Security level of selection */
-    bool        is_hybrid;          /**< Was a hybrid KEM used? */
-    bool        is_fallback;        /**< Did we fall back to classical? */
-    const char *client_groups;      /**< Client's supported groups (truncated) */
-    const char *reason;             /**< Why this algorithm was chosen */
+    uint64_t    timestamp_us;                   /**< Wall clock, microseconds since the
+                                                     Unix epoch (0 = fill in on logging) */
+    char        client[PQ_NEG_ADDR_LEN];        /**< Client address "ip:port" / "[ip6]:port" */
+    char        group[PQ_NEG_NAME_LEN];         /**< Negotiated key-exchange group */
+    char        cipher[PQ_NEG_NAME_LEN];        /**< Negotiated cipher suite */
+    char        protocol[PQ_NEG_PROTO_LEN];     /**< e.g. "TLSv1.3" */
+    char        client_groups[PQ_NEG_GROUPS_LEN]; /**< Groups the client supports
+                                                     (colon-separated, truncated) */
+    int         nist_level;                     /**< NIST PQ level of the group, 0 = classical */
+    bool        is_pq;                          /**< Group includes post-quantum key exchange */
+    bool        is_hybrid;                      /**< Classical + PQ hybrid group */
+    bool        accepted;                       /**< false = refused by policy (--require-pq) */
 } pq_negotiation_log_entry_t;
 
 /* ========================================================================
@@ -122,20 +142,36 @@ int pq_registry_register_builtins(pq_registry_t *reg);
 /**
  * @brief Load all plugin shared libraries from a directory
  *
- * Scans dir for *.so files, dlopen()s each, calls pq_plugin_init(),
- * and registers the providers they expose.
+ * Scans @p dir for regular *.so files (symbolic links and other entries are
+ * skipped) and loads each with pq_registry_load_plugin().
  *
  * @param reg  Registry
- * @param dir  Directory path (e.g. "/etc/pqc-proxy/algorithms/")
- * @return Number of plugins loaded, or negative error code
+ * @param dir  Absolute path of a trusted directory: owned by root or the
+ *             effective user and not group- or world-writable
+ * @return Number of plugins loaded, or a negative error code if @p dir is
+ *         not absolute, cannot be opened or is not trusted
  */
 int pq_registry_load_plugins(pq_registry_t *reg, const char *dir);
 
 /**
  * @brief Load a single plugin shared library
+ *
+ * Checks, in this order: the path is absolute; the resolved file is a
+ * regular file owned by root or the effective user and not group- or
+ * world-writable, in a directory with the same properties (only then is it
+ * dlopen()ed, which runs its constructors); the plugin exports
+ * PQ_PLUGIN_API_VERSION_SYMBOL with the value PQ_PLUGIN_API_VERSION (read
+ * before pq_plugin_init() is called); the descriptor's counts match its
+ * NULL-terminated arrays; every provider is complete.  A plugin counts as
+ * loaded only if at least one of its providers was registered; otherwise
+ * it is unloaded again.
+ *
  * @return PQ_SUCCESS or error code
  */
 int pq_registry_load_plugin(pq_registry_t *reg, const char *path);
+
+/** Number of plugins currently loaded */
+size_t pq_registry_plugin_count(const pq_registry_t *reg);
 
 /* ========================================================================
  * Provider Lookup
@@ -168,6 +204,16 @@ const pq_hybrid_combiner_t *pq_registry_find_combiner(const pq_registry_t *reg,
  */
 const pq_hybrid_kem_t *pq_registry_find_hybrid(const pq_registry_t *reg,
                                                  const char *tls_group);
+
+/**
+ * @brief Registry entry describing a TLS group as OpenSSL names it
+ *
+ * Case-insensitive; accepts OpenSSL's names for the classical groups
+ * ("x25519", "secp256r1", "prime256v1", "secp384r1").
+ * @return Hybrid descriptor (pq == NULL for classical groups) or NULL
+ */
+const pq_hybrid_kem_t *pq_registry_describe_group(const pq_registry_t *reg,
+                                                   const char *group);
 
 /* ========================================================================
  * Enumeration
@@ -250,12 +296,15 @@ int pq_registry_generate_groups_string(const pq_registry_t *reg,
  * Policy Configuration
  * ======================================================================== */
 
-/** Crypto-agility policy */
+/**
+ * Crypto-agility policy.  It shapes pq_registry_generate_groups_string()
+ * and whether pq_registry_log_negotiation() records anything; the server
+ * maps --require-pq onto allow_classical_only = false.
+ */
 typedef struct {
-    bool  allow_classical_only;   /**< false = hard-fail if no PQC available */
-    int   min_nist_level;         /**< Minimum acceptable NIST security level */
-    bool  log_negotiation;        /**< Write audit log for every negotiation */
-    bool  prefer_hybrid;          /**< Prefer hybrid over pure-PQ */
+    bool  allow_classical_only;   /**< false = classical-only groups are left out */
+    int   min_nist_level;         /**< Minimum NIST level of post-quantum entries */
+    bool  log_negotiation;        /**< Record negotiations in the audit log */
 } pq_crypto_policy_t;
 
 /**
@@ -272,24 +321,53 @@ const pq_crypto_policy_t *pq_registry_get_policy(const pq_registry_t *reg);
  * Negotiation Audit Log
  * ======================================================================== */
 
+/** Capacity of the negotiation audit ring buffer */
+#define PQ_REGISTRY_NEGOTIATION_LOG_SIZE 1024
+
 /**
  * @brief Record a negotiation outcome
  *
- * Thread-safe; uses a lock-free ring buffer internally.
+ * Thread-safe (mutex-protected ring buffer of the most recent
+ * PQ_REGISTRY_NEGOTIATION_LOG_SIZE entries).  The entry is copied.  Does
+ * nothing (and returns PQ_SUCCESS) when the policy disables logging.
  */
 int pq_registry_log_negotiation(pq_registry_t *reg,
                                  const pq_negotiation_log_entry_t *entry);
+
+struct ssl_st;
+
+/**
+ * @brief Record a completed TLS handshake in the negotiation audit log
+ *
+ * Fills an entry from the connection (protocol, cipher, the groups the
+ * client supports) and the caller's view of it.  Called by the server's
+ * handshake path for every completed handshake.
+ *
+ * @param ssl          Established connection (may be NULL in tests)
+ * @param client_addr  Client IP address (text)
+ * @param client_port  Client port
+ * @param group        Negotiated key-exchange group name
+ * @param is_pq        Whether @p group is post-quantum
+ * @param accepted     false if the server refused the connection by policy
+ */
+int pq_registry_log_tls_handshake(pq_registry_t *reg, struct ssl_st *ssl,
+                                   const char *client_addr, unsigned client_port,
+                                   const char *group, bool is_pq, bool accepted);
 
 /**
  * @brief Read recent negotiation log entries
  * @param reg    Registry
  * @param out    Output array
  * @param max    Maximum entries to return
- * @return Number of entries written
+ * @return Number of entries written: the most recent min(max, logged)
+ *         entries, oldest first
  */
 size_t pq_registry_get_negotiation_log(const pq_registry_t *reg,
                                         pq_negotiation_log_entry_t *out,
                                         size_t max);
+
+/** Total number of negotiations recorded since the registry was created */
+uint64_t pq_registry_negotiation_total(const pq_registry_t *reg);
 
 /* ========================================================================
  * Capability Reporting (for management API)
@@ -298,7 +376,12 @@ size_t pq_registry_get_negotiation_log(const pq_registry_t *reg,
 /**
  * @brief Emit a JSON summary of all registered algorithms
  *
- * Used by the /api/algorithms management endpoint.
+ * {"kem_providers":[...],"sig_providers":[...],"hybrid_kems":[...],
+ *  "policy":{...}}.  Every hybrid entry carries "tls_group" (empty if it
+ * has no TLS codepoint), "combiner" and "construction": "tls" when the
+ * entry describes what the TLS group computes (draft-ietf-tls-ecdhe-mlkem
+ * concatenation), "classical" for classical-only groups, "benchmark" for
+ * constructions that only the benchmarks run.
  *
  * @param reg          Registry
  * @param buf          Output buffer
@@ -306,6 +389,14 @@ size_t pq_registry_get_negotiation_log(const pq_registry_t *reg,
  * @return Length of JSON string, or negative error
  */
 int pq_registry_to_json(const pq_registry_t *reg, char *buf, size_t buf_size);
+
+/**
+ * @brief Like pq_registry_to_json() without the enclosing braces and the
+ *        policy: "kem_providers":[...],"sig_providers":[...],"hybrid_kems":[...]
+ *
+ * For callers that embed the catalogue in a larger JSON object.
+ */
+int pq_registry_catalogue_json(const pq_registry_t *reg, char *buf, size_t buf_size);
 
 /**
  * @brief Get count of available KEM providers

@@ -11,6 +11,8 @@
  * Built-in combiners (pq_hybrid_combiner_t vtables):
  *   - KDF-Concat: HKDF-SHA256 over length-framed classical_ss || pq_ss,
  *     with the caller-supplied context bound into the HKDF info.
+ *   - TLS concatenation (two orders): what the TLS 1.3 hybrid groups
+ *     X25519MLKEM768 / SecP256r1MLKEM768 / SecP384r1MLKEM1024 compute.
  *   - XOR: classical_ss XOR pq_ss.  DEPRECATED and INSECURE - see below.
  *
  * Standalone combiner function:
@@ -60,10 +62,14 @@ extern "C" {
  * out = HKDF-SHA256(salt = "",
  *                   ikm  = I2OSP(len(classical_ss), 2) || classical_ss ||
  *                          I2OSP(len(pq_ss), 2)        || pq_ss,
- *                   info = "pq-tls-kdf-concat-v2" || context,
+ *                   info = "pq-tls-kdf-concat-v3" || I2OSP(len(context), 2) || context,
  *                   L    = 32)
  *
- * When @p context is empty, the fixed label "pq-tls-hybrid-v1" is used.
+ * The context (at most 65535 bytes, may be empty) is length-prefixed, so
+ * every context, including the empty one, yields a distinct key.
+ *
+ * This is a benchmark / library construction: TLS 1.3 hybrid groups do NOT
+ * use it (see pq_combiner_tls_concat_pq_first()).
  *
  * @warning Without a transcript-binding context (see
  *          pq_combiner_transcript_hash()) this is NOT a generic IND-CCA
@@ -73,6 +79,21 @@ extern "C" {
  *          used as in TLS 1.3, where the transcript is bound separately.
  */
 const pq_hybrid_combiner_t *pq_combiner_kdf_concat(void);
+
+/**
+ * @brief Combiners describing the TLS 1.3 hybrid groups of
+ *        draft-ietf-tls-ecdhe-mlkem, as OpenSSL implements them
+ *
+ * The shared secret is the plain concatenation of the component secrets,
+ * which the TLS 1.3 key schedule then processes together with the
+ * transcript:
+ *   pq_first:        pq_ss || classical_ss   (X25519MLKEM768)
+ *   classical_first: classical_ss || pq_ss   (SecP256r1MLKEM768, SecP384r1MLKEM1024)
+ * The output length is the sum of the inputs (at most 128 bytes each); the
+ * context is ignored.
+ */
+const pq_hybrid_combiner_t *pq_combiner_tls_concat_pq_first(void);
+const pq_hybrid_combiner_t *pq_combiner_tls_concat_classical_first(void);
 
 /**
  * @brief Get the XOR combiner

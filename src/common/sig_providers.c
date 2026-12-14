@@ -12,6 +12,11 @@
  * ct_size first (never trusting the caller's input value, which may be 0 or
  * uninitialised).
  *
+ * Ed25519 is implemented here directly on EVP (not through pq_sig.c): its
+ * secret key is seed || public key (64 bytes), so sign() imports the key
+ * pair without recomputing the public key and times only the signature,
+ * as a TLS server holding its key does.
+ *
  * is_available() runs pq_sig_self_test() once per algorithm (pthread_once,
  * so it is thread-safe and cheap after the first call): it checks that the
  * backend exists, that liboqs's sizes match the constants used for the
@@ -23,6 +28,9 @@
 #include "pq_sig.h"
 #include "pq_errors.h"
 
+#include <openssl/core_names.h>
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <string.h>
@@ -133,12 +141,112 @@ DEFINE_SIG_PROVIDER(mldsa87, PQ_SIG_MLDSA87, "ML-DSA-87", "2.16.840.1.101.3.4.3.
 const pq_sig_provider_t *pq_sig_provider_mldsa87(void) { return &mldsa87_provider; }
 
 /* ========================================================================
- * Ed25519 (Classical)
+ * Ed25519 (Classical) - sk = seed (32) || public key (32)
  * ======================================================================== */
 
-DEFINE_SIG_PROVIDER(ed25519, PQ_SIG_ED25519, "Ed25519", "1.3.101.112",
-                    PQ_ALG_FAMILY_CLASSICAL, 1,
-                    PQ_SIG_ED25519_PUBLICKEY_BYTES, PQ_SIG_ED25519_SECRETKEY_BYTES,
-                    PQ_SIG_ED25519_SIGNATURE_BYTES);
+#define ED25519_PK 32
+#define ED25519_SK 64
+#define ED25519_SIG 64
+
+static const char *ed25519_name(void) { return "Ed25519"; }
+
+static const pq_algorithm_metadata_t ed25519_meta = {
+    .name       = "Ed25519",
+    .oid        = "1.3.101.112",
+    .tls_group  = NULL,
+    .family     = PQ_ALG_FAMILY_CLASSICAL,
+    .status     = PQ_ALG_STATUS_STANDARD,
+    .nist_level = 0,    /* classical: no post-quantum security */
+    .pk_size    = ED25519_PK,
+    .sk_size    = ED25519_SK,
+    .ct_size    = ED25519_SIG,
+    .ss_size    = 0,
+};
+
+static const pq_algorithm_metadata_t *ed25519_metadata(void) { return &ed25519_meta; }
+
+static int ed25519_keygen(uint8_t *pk, uint8_t *sk)
+{
+    EVP_PKEY *k = EVP_PKEY_Q_keygen(NULL, NULL, "ED25519");
+    size_t pl = ED25519_PK, sl = 32;
+    int rc = PQ_ERR_KEY_GENERATION_FAILED;
+    if (k && EVP_PKEY_get_raw_public_key(k, pk, &pl) > 0 && pl == ED25519_PK &&
+        EVP_PKEY_get_raw_private_key(k, sk, &sl) > 0 && sl == 32) {
+        memcpy(sk + 32, pk, ED25519_PK);
+        rc = PQ_SUCCESS;
+    } else {
+        OPENSSL_cleanse(sk, ED25519_SK);
+    }
+    EVP_PKEY_free(k);
+    return rc;
+}
+
+static int ed25519_sign(const uint8_t *sk, const uint8_t *msg, size_t msg_len,
+                        uint8_t *sig, size_t *sig_len)
+{
+    if (!sk || !sig || !sig_len || (!msg && msg_len)) return PQ_ERR_NULL_POINTER;
+    EVP_PKEY *k = NULL;
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name(NULL, "ED25519", NULL);
+    OSSL_PARAM params[] = {
+        OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_PRIV_KEY, (void *)sk, 32),
+        OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_PUB_KEY, (void *)(sk + 32), ED25519_PK),
+        OSSL_PARAM_construct_end(),
+    };
+    EVP_MD_CTX *md = NULL;
+    size_t len = ED25519_SIG;
+    int rc = PQ_ERR_SIGNATURE_FAILED;
+
+    if (!ctx || EVP_PKEY_fromdata_init(ctx) <= 0 ||
+        EVP_PKEY_fromdata(ctx, &k, EVP_PKEY_KEYPAIR, params) <= 0)
+        goto done;
+    md = EVP_MD_CTX_new();
+    if (md && EVP_DigestSignInit(md, NULL, NULL, NULL, k) == 1 &&
+        EVP_DigestSign(md, sig, &len, msg, msg_len) == 1 && len == ED25519_SIG) {
+        *sig_len = len;
+        rc = PQ_SUCCESS;
+    }
+
+done:
+    EVP_MD_CTX_free(md);
+    EVP_PKEY_free(k);
+    EVP_PKEY_CTX_free(ctx);
+    return rc;
+}
+
+static int ed25519_verify(const uint8_t *pk, const uint8_t *msg, size_t msg_len,
+                          const uint8_t *sig, size_t sig_len)
+{
+    return pq_sig_verify(PQ_SIG_ED25519, msg, msg_len, sig, sig_len, pk);
+}
+
+static pthread_once_t ed25519_once = PTHREAD_ONCE_INIT;
+static bool ed25519_available = false;
+static void ed25519_probe(void)
+{
+    uint8_t pk[ED25519_PK], sk[ED25519_SK], sig[ED25519_SIG];
+    size_t sl = 0;
+    static const uint8_t msg[] = "self test";
+    ed25519_available = ed25519_keygen(pk, sk) == PQ_SUCCESS &&
+                        ed25519_sign(sk, msg, sizeof(msg), sig, &sl) == PQ_SUCCESS &&
+                        ed25519_verify(pk, msg, sizeof(msg), sig, sl) == PQ_SUCCESS;
+    OPENSSL_cleanse(sk, sizeof(sk));
+}
+static bool ed25519_is_available(void)
+{
+    pthread_once(&ed25519_once, ed25519_probe);
+    return ed25519_available;
+}
+
+static void ed25519_cleanup(void) { }
+
+static const pq_sig_provider_t ed25519_provider = {
+    .name          = ed25519_name,
+    .metadata      = ed25519_metadata,
+    .keygen        = ed25519_keygen,
+    .sign          = ed25519_sign,
+    .verify        = ed25519_verify,
+    .is_available  = ed25519_is_available,
+    .cleanup       = ed25519_cleanup,
+};
 
 const pq_sig_provider_t *pq_sig_provider_ed25519(void) { return &ed25519_provider; }
