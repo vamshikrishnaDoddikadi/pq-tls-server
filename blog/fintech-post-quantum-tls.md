@@ -65,7 +65,7 @@ Measured with `pq-tls-server benchmark` on an AMD Ryzen 7 3700X (OpenSSL 3.6.3, 
 
 So the hybrid adds about 0.16 ms of CPU per handshake on this machine, and the handshake carries about 2.3 KB more data (the ML-KEM-768 key share in the ClientHello, 1184 bytes, and the ciphertext in the ServerHello, 1088 bytes). Network round trips usually cost more than that. These numbers come from one desktop machine (details in RESEARCH-FINDINGS.md in the repository); run `pq-tls-server benchmark` on your own hardware before you plan capacity.
 
-## Getting Started (5 Minutes)
+## Getting Started
 
 ```bash
 # Build the image and make a test certificate (the image is not on a registry yet)

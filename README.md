@@ -411,7 +411,7 @@ dashboard says so; first-run setup then creates no account.
 | `GET /api/config` | Yes | Full config as JSON, plus `config_file` and `config_writable` |
 | `PUT /api/config/{listen,tls,upstreams,server,logging,rate_limit,acl}`, `POST /api/config/tls/reload` | Yes | Change a section / reload certificates |
 | `/api/certs`, `/api/certs/{upload,generate}`, `/api/certs/NAME/{apply,details}` | Yes | Certificate management |
-| `GET /api/mgmt/status`, `POST /api/mgmt/restart` | Yes | Version, `pq_available`, `pq_source` (native, oqs-provider, both or none), OpenSSL version; restart |
+| `GET /api/mgmt/status`, `POST /api/mgmt/restart` | Yes | Version, `pq_available`, `pq_source` (`native`, `oqs-provider`, `native+oqs-provider` or `none`), OpenSSL version; restart |
 | `GET /api/logs/stream`, `GET /api/logs/recent?lines=N` | Yes | Log streaming and history |
 
 API requests authenticate only with `Authorization: Bearer <token>` (the

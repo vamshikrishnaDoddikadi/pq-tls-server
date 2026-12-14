@@ -71,7 +71,7 @@ You need a **self-hosted post-quantum TLS termination proxy.**
 ### What PQ-TLS Server Does NOT Do (And Why That's Good)
 
 - It does NOT manage your PKI — use your existing CA or DoD PKI infrastructure
-- It does NOT connect to external services — works 100% in air-gapped environments
+- It does NOT connect to external services (only to its backends) — it works in air-gapped environments
 - It does NOT store secrets in a database — config is a simple INI file
 - It does NOT require internet access at run time
 

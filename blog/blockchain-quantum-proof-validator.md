@@ -1,6 +1,6 @@
-# Quantum-Proof Your Validator: Post-Quantum TLS for Blockchain Infrastructure
+# Post-Quantum TLS for Your Validator: Hybrid ML-KEM for Blockchain Infrastructure
 
-**TL;DR:** Every validator, RPC node, and bridge endpoint uses ECDSA/ECDH for TLS — both broken by Shor's algorithm. Here's how to add post-quantum TLS to your blockchain infrastructure in 5 minutes.
+**TL;DR:** Every validator, RPC node, and bridge endpoint uses ECDSA/ECDH for TLS — both broken by Shor's algorithm. Here's how to add post-quantum TLS to your blockchain infrastructure without changing the nodes themselves.
 
 ---
 
