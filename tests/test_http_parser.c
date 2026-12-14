@@ -484,6 +484,35 @@ TEST(test_parse_after_complete) {
     PASS("test_parse_after_complete");
 }
 
+/* Test (HTTP-10): a complete head followed in the same call by more than
+ * the head buffer holds (body / pipelined data) parses, and *consumed tells
+ * the caller where its part starts. */
+TEST(test_head_plus_large_body_one_call) {
+    static char data[PQ_HTTP_MAX_HEADER_SIZE + 600];
+    const char *head = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 8500\r\n\r\n";
+    size_t hl = strlen(head), total = hl + 8500;
+    ASSERT(total <= sizeof(data));
+    memcpy(data, head, hl);
+    memset(data + hl, 'b', 8500);
+
+    pq_http_request_t req;
+    size_t consumed = 0;
+    pq_http_request_init(&req);
+    ASSERT(pq_http_request_parse(&req, data, total, &consumed) == HTTP_PARSE_COMPLETE);
+    ASSERT(req.content_length == 8500);
+    ASSERT(consumed == PQ_HTTP_MAX_HEADER_SIZE && consumed < total);
+    ASSERT(req._body_offset == hl);
+
+    /* A head that really is too large is still refused. */
+    static char big[PQ_HTTP_MAX_HEADER_SIZE + 100];
+    memset(big, 'a', sizeof(big));
+    memcpy(big, "GET / HTTP/1.1\r\nX: ", 19);
+    pq_http_request_init(&req);
+    ASSERT(pq_http_request_parse(&req, big, sizeof(big), &consumed) == HTTP_PARSE_ERROR);
+
+    PASS("test_head_plus_large_body_one_call");
+}
+
 /* Run all HTTP parser tests */
 int run_http_parser_tests(void) {
     test_simple_get();
@@ -506,6 +535,7 @@ int run_http_parser_tests(void) {
     test_duplicate_host_rejected();
     test_request_line_strict();
     test_parse_after_complete();
+    test_head_plus_large_body_one_call();
 
     return 0;
 }
