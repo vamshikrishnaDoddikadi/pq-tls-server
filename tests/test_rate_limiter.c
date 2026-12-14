@@ -194,51 +194,71 @@ static double now_sec(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
-/* Test: MAX_TRACKED_IPS (65536) is enforced, fail closed, then recovers */
-TEST(test_table_capacity_enforced) {
-    const int max_tracked = 65536;
-    char ip[32];
+/* Test: IPv6 clients are limited per /64, IPv4 per address (SEC-03) */
+TEST(test_ipv6_prefix_keying) {
+    char ip[64];
+    pq_rate_limiter_init(1, 2);
 
-    /* rate 1/s, burst 5: after one allow() an entry needs 1 s to refill */
-    pq_rate_limiter_init(1, 5);
-    uint64_t denials_before = pq_rate_limiter_capacity_denials();
+    /* One host rotating through its /64 is one client */
+    int ok = 0;
+    for (int i = 0; i < 1000; i++) {
+        snprintf(ip, sizeof(ip), "2001:db8:1:2::%x", i + 1);
+        ok += pq_rate_limiter_allow(ip);
+    }
+    ASSERT(ok == 2);
+    ASSERT(pq_rate_limiter_allow("2001:db8:1:2:ffff:ffff:ffff:ffff") == 0);
+    ASSERT(pq_rate_limiter_allow("2001:db8:1:3::1") == 1);   /* next /64 */
+
+    /* IPv4 per address; the IPv4-mapped form is the same client */
+    ASSERT(pq_rate_limiter_allow("192.0.2.1") == 1);
+    ASSERT(pq_rate_limiter_allow("::ffff:192.0.2.1") == 1);
+    ASSERT(pq_rate_limiter_allow("192.0.2.1") == 0);
+    ASSERT(pq_rate_limiter_allow("192.0.2.2") == 1);
+
+    /* Not an address: cannot be keyed, refused */
+    ASSERT(pq_rate_limiter_allow("unknown") == 0);
+    ASSERT(pq_rate_limiter_allow(NULL) == 0);
+    ASSERT(pq_rate_limiter_tracked_ips() == 4);
+
+    pq_rate_limiter_destroy();
+    ASSERT(pq_rate_limiter_allow("unknown") == 1);           /* disabled */
+    PASS("test_ipv6_prefix_keying");
+}
+
+/* Test: a full table forgets its oldest client instead of refusing new
+ * ones, and a client that is being limited stays limited (SEC-03) */
+TEST(test_table_full_evicts_oldest) {
+    const int max_tracked = 65536;
+    char ip[64];
+
+    pq_rate_limiter_init(1, 1);            /* a used token takes 1 s to refill */
+    uint64_t ev0 = pq_rate_limiter_evictions();
+    ASSERT(pq_rate_limiter_allow("198.51.100.7") == 1);
+    ASSERT(pq_rate_limiter_allow("198.51.100.7") == 0);
 
     double start = now_sec();
-    for (int i = 0; i < max_tracked; i++) {
-        snprintf(ip, sizeof(ip), "10.%d.%d.%d", (i >> 16) & 255, (i >> 8) & 255, i & 255);
-        ASSERT(pq_rate_limiter_allow(ip) == 1);
+    int limited_got_in = 0;
+    for (int i = 0; i < max_tracked + 1000; i++) {
+        snprintf(ip, sizeof(ip), "2001:db8:%x:%x::1", i >> 16, i & 0xffff);
+        ASSERT(pq_rate_limiter_allow(ip) == 1);   /* never locked out */
+        if (i % 1000 == 0)
+            limited_got_in += pq_rate_limiter_allow("198.51.100.7");
     }
+    double took = now_sec() - start;
+
     ASSERT(pq_rate_limiter_tracked_ips() == max_tracked);
+    ASSERT(pq_rate_limiter_evictions() - ev0 == 1001);
+    /* at most the tokens that refilled meanwhile (none if it took < 1 s) */
+    ASSERT(limited_got_in <= (int)took);
 
-    /* Nothing is evictable yet (no bucket has refilled): new IP denied */
-    int denied = pq_rate_limiter_allow("192.0.2.1");
-    double filled_in = now_sec() - start;
-    if (filled_in < 0.9) {
-        ASSERT(denied == 0);
-        ASSERT(pq_rate_limiter_capacity_denials() == denials_before + 1);
-        ASSERT(pq_rate_limiter_tracked_ips() == max_tracked);
-    } else {
-        printf("NOTE: table fill took %.2fs, skipping strict fail-closed check\n", filled_in);
-    }
-
-    /* Tracked IPs keep working while the table is full */
-    ASSERT(pq_rate_limiter_allow("10.0.0.7") == 1);
-
-    /* Once buckets have refilled, entries are reclaimed and new IPs pass */
+    /* Once buckets have refilled, cleanup forgets everything */
     struct timespec ts = { 1, 200 * 1000 * 1000 };
-    nanosleep(&ts, NULL);
-    ASSERT(pq_rate_limiter_allow("192.0.2.2") == 1);
-    ASSERT(pq_rate_limiter_tracked_ips() <= max_tracked);
-
-    /* Periodic cleanup reclaims refilled entries too */
     nanosleep(&ts, NULL);
     pq_rate_limiter_cleanup();
     ASSERT(pq_rate_limiter_tracked_ips() == 0);
 
     pq_rate_limiter_destroy();
-    ASSERT(pq_rate_limiter_tracked_ips() == 0);
-
-    PASS("test_table_capacity_enforced");
+    PASS("test_table_full_evicts_oldest");
 }
 
 /* Test: re-init reconfigures in place and keeps per-IP state */
@@ -333,7 +353,8 @@ int run_rate_limiter_tests(void) {
     test_cleanup();
     test_burst_independence();
     test_sustained_rate_limit();
-    test_table_capacity_enforced();
+    test_ipv6_prefix_keying();
+    test_table_full_evicts_oldest();
     test_reinit_keeps_state();
     test_concurrent_reconfigure();
 
