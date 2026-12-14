@@ -317,6 +317,21 @@ endforeach()
 target_compile_definitions(pq-tls-registry-tests PRIVATE
     PQ_TEST_PLUGIN_DIR="${CMAKE_BINARY_DIR}/test-plugins")
 
+# Standalone registry benchmark runner (crypto-agility benchmarks, -p plugins)
+add_executable(bench_runner
+    src/benchmark/bench_runner.c
+    src/benchmark/bench_agility.c
+)
+target_include_directories(bench_runner PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/common
+    ${CMAKE_SOURCE_DIR}/src/benchmark
+    ${OQS_INCLUDE_DIR}
+)
+target_link_libraries(bench_runner PRIVATE pq_common Threads::Threads)
+set_target_properties(bench_runner PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
 # =========================================================================
 # Install
 # =========================================================================

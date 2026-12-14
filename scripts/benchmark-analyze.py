@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """
-ML-KEM Hybrid Benchmark Suite — Statistical Analysis & Publication Plots
+ML-KEM Hybrid Benchmark Suite — Statistical Analysis & Plots
 
-Reads benchmark CSV/JSON results and produces:
-  - Statistical summary tables
-  - Publication-ready comparison charts (matplotlib)
+Reads the CSV/JSON written by bench_runner (or `pq-tls-server agility`) and
+produces:
+  - Summary tables (medians with inter-quartile range)
+  - Comparison charts (matplotlib)
   - LaTeX-formatted result tables
+
+Caveats: these are the crypto-agility registry providers (liboqs for ML-KEM /
+ML-DSA); on OpenSSL >= 3.5 TLS uses OpenSSL's own ML-KEM, which
+`pq-tls-server benchmark` measures.  Timings move with CPU frequency scaling
+and load: check the *_run_spread_pct columns (spread of the per-run medians)
+before comparing numbers, and pin the CPU (bench_runner -c) where possible.
 
 Usage:
     python3 benchmark-analyze.py --input ./benchmark-results/20260329_120000 --output ./analysis
@@ -43,11 +50,20 @@ COLORS = {
     'HQC-128':             '#f59e0b',  # amber
     'HQC-192':             '#f97316',  # orange
     'HQC-256':             '#dc2626',  # dark red
-    'X25519 + ML-KEM-512': '#22d3ee',  # cyan
+    'P-256':               '#9ca3af',  # light gray
+    'P-384':               '#4b5563',  # dark gray
     'X25519 + ML-KEM-768': '#a78bfa',  # light purple
-    'X25519 + ML-KEM-1024':'#f87171',  # light red
-    'X25519 + HQC-128':    '#fbbf24',  # light amber
+    'P-256 + ML-KEM-768':  '#c4b5fd',  # lavender
+    'P-384 + ML-KEM-1024': '#fca5a5',  # pink
+    'X25519 + ML-KEM-512 (KDF)':  '#22d3ee',  # cyan
+    'X25519 + ML-KEM-1024 (KDF)': '#f87171',  # light red
+    'X25519 + HQC-128 (KDF)':     '#fbbf24',  # light amber
 }
+
+
+def classical_component(label: str) -> str:
+    """'X25519 + ML-KEM-768' -> 'X25519' (the hybrid's own classical part)."""
+    return label.split(' + ')[0].strip()
 
 
 def load_results(input_dir: str) -> dict:
@@ -75,49 +91,46 @@ def statistical_summary(df: pd.DataFrame, output_dir: str):
     kem_df = df[df['type'] == 'kem'].copy()
     hybrid_df = df[df['type'] == 'hybrid'].copy()
 
-    # KEM summary
+    # KEM summary (medians and inter-quartile range)
+    cols = ['algorithm', 'nist_level']
+    for op in ('keygen', 'encaps', 'decaps'):
+        cols += [f'{op}_median_us', f'{op}_p25_us', f'{op}_p75_us', f'{op}_run_spread_pct']
     if not kem_df.empty:
-        summary = kem_df[[
-            'algorithm', 'nist_level',
-            'keygen_mean_us', 'encaps_mean_us', 'decaps_mean_us',
-            'keygen_ci95_low', 'keygen_ci95_high',
-            'encaps_ci95_low', 'encaps_ci95_high',
-            'decaps_ci95_low', 'decaps_ci95_high',
-            'wire_bytes', 'samples'
-        ]].round(3)
-
+        summary = kem_df[cols + ['wire_bytes', 'samples']].round(3)
         summary.to_csv(os.path.join(output_dir, 'kem_summary.csv'), index=False)
-        print("\nKEM Benchmark Summary:")
+        print("\nKEM Benchmark Summary (median, p25, p75 in us; spread in %):")
         print(summary.to_string(index=False))
 
     # Hybrid summary
     if not hybrid_df.empty:
-        summary = hybrid_df[[
-            'algorithm', 'nist_level',
-            'keygen_mean_us', 'encaps_mean_us', 'decaps_mean_us',
-            'wire_bytes'
-        ]].round(3)
-
+        summary = hybrid_df[['algorithm', 'tls_group', 'nist_level',
+                             'keygen_median_us', 'encaps_median_us', 'decaps_median_us',
+                             'wire_bytes']].round(3)
         summary.to_csv(os.path.join(output_dir, 'hybrid_summary.csv'), index=False)
         print("\nHybrid Benchmark Summary:")
         print(summary.to_string(index=False))
 
-    # Overhead analysis: hybrid vs classical baseline
+    # Overhead analysis: each hybrid against ITS OWN classical component
     if not kem_df.empty and not hybrid_df.empty:
-        x25519_row = kem_df[kem_df['algorithm'] == 'X25519']
-        if not x25519_row.empty:
-            baseline_enc = x25519_row.iloc[0]['encaps_mean_us']
-            baseline_dec = x25519_row.iloc[0]['decaps_mean_us']
-            baseline_wire = x25519_row.iloc[0]['wire_bytes']
-
-            overhead = hybrid_df[['algorithm', 'nist_level']].copy()
-            overhead['encaps_overhead_us'] = hybrid_df['encaps_mean_us'] - baseline_enc
-            overhead['decaps_overhead_us'] = hybrid_df['decaps_mean_us'] - baseline_dec
-            overhead['wire_overhead_bytes'] = hybrid_df['wire_bytes'] - baseline_wire
-            overhead['encaps_overhead_pct'] = (overhead['encaps_overhead_us'] / baseline_enc * 100).round(1)
-
+        rows = []
+        for _, h in hybrid_df.iterrows():
+            base = kem_df[kem_df['algorithm'] == classical_component(h['algorithm'])]
+            if base.empty:
+                continue
+            b = base.iloc[0]
+            rows.append({
+                'algorithm': h['algorithm'], 'baseline': b['algorithm'],
+                'nist_level': h['nist_level'],
+                'encaps_overhead_us': h['encaps_median_us'] - b['encaps_median_us'],
+                'decaps_overhead_us': h['decaps_median_us'] - b['decaps_median_us'],
+                'wire_overhead_bytes': h['wire_bytes'] - b['wire_bytes'],
+                'encaps_overhead_pct': round((h['encaps_median_us'] - b['encaps_median_us'])
+                                             / b['encaps_median_us'] * 100, 1),
+            })
+        if rows:
+            overhead = pd.DataFrame(rows)
             overhead.to_csv(os.path.join(output_dir, 'overhead_analysis.csv'), index=False)
-            print("\nOverhead vs X25519 Baseline:")
+            print("\nOverhead vs each hybrid's classical component (medians):")
             print(overhead.to_string(index=False))
 
 
@@ -134,18 +147,19 @@ def plot_kem_comparison(df: pd.DataFrame, output_dir: str):
     fig.suptitle('KEM Algorithm Performance Comparison', fontsize=14, fontweight='bold')
 
     operations = [
-        ('keygen_mean_us', 'Key Generation', 'keygen_ci95_low', 'keygen_ci95_high'),
-        ('encaps_mean_us', 'Encapsulation', 'encaps_ci95_low', 'encaps_ci95_high'),
-        ('decaps_mean_us', 'Decapsulation', 'decaps_ci95_low', 'decaps_ci95_high'),
+        ('keygen_median_us', 'Key Generation', 'keygen_p25_us', 'keygen_p75_us'),
+        ('encaps_median_us', 'Encapsulation', 'encaps_p25_us', 'encaps_p75_us'),
+        ('decaps_median_us', 'Decapsulation', 'decaps_p25_us', 'decaps_p75_us'),
     ]
 
-    for ax, (col, title, ci_low, ci_high) in zip(axes, operations):
+    for ax, (col, title, q_low, q_high) in zip(axes, operations):
         algorithms = kem_df['algorithm'].values
         means = kem_df[col].values
         colors = [COLORS.get(a, '#888888') for a in algorithms]
 
-        yerr_low = means - kem_df[ci_low].values
-        yerr_high = kem_df[ci_high].values - means
+        # error bars: inter-quartile range (not a CI of the mean)
+        yerr_low = means - kem_df[q_low].values
+        yerr_high = kem_df[q_high].values - means
         yerr = np.array([yerr_low, yerr_high])
         yerr = np.maximum(yerr, 0)  # ensure non-negative
 
@@ -178,7 +192,7 @@ def plot_hybrid_overhead(df: pd.DataFrame, output_dir: str):
     fig.suptitle('Hybrid Key Exchange: Handshake Overhead', fontsize=14, fontweight='bold')
 
     algorithms = hybrid_df['algorithm'].values
-    total_enc = hybrid_df['encaps_mean_us'].values
+    total_enc = hybrid_df['encaps_median_us'].values
     wire_bytes = hybrid_df['wire_bytes'].values
 
     colors = [COLORS.get(a, '#888888') for a in algorithms]
@@ -194,16 +208,18 @@ def plot_hybrid_overhead(df: pd.DataFrame, output_dir: str):
 
     ax.set_xticks(x)
     ax.set_xticklabels(algorithms, rotation=45, ha='right', fontsize=9)
-    ax.set_ylabel('Encapsulation Time (us)')
+    ax.set_ylabel('Encapsulation Time, median (us)')
     ax.set_xlabel('Hybrid Configuration')
 
-    # Add X25519 baseline line
-    x25519_row = kem_df[kem_df['algorithm'] == 'X25519']
-    if not x25519_row.empty:
-        baseline = x25519_row.iloc[0]['encaps_mean_us']
-        ax.axhline(y=baseline, color='gray', linestyle='--', linewidth=1,
-                    label=f'X25519 baseline ({baseline:.1f}us)')
-        ax.legend(fontsize=9)
+    # Mark each hybrid's own classical baseline
+    for i, a in enumerate(algorithms):
+        base = kem_df[kem_df['algorithm'] == classical_component(a)]
+        if not base.empty:
+            b = base.iloc[0]['encaps_median_us']
+            ax.plot([i - 0.4, i + 0.4], [b, b], color='black', linestyle='--', linewidth=1)
+    ax.plot([], [], color='black', linestyle='--', linewidth=1,
+            label='classical component alone')
+    ax.legend(fontsize=9)
 
     plt.tight_layout()
     plt.savefig(os.path.join(output_dir, 'hybrid_overhead.pdf'), dpi=300, bbox_inches='tight')
@@ -220,7 +236,7 @@ def plot_wire_size_comparison(df: pd.DataFrame, output_dir: str):
     fig, ax = plt.subplots(figsize=(10, 5))
     fig.suptitle('TLS Handshake Wire Size (pk + ciphertext)', fontsize=14, fontweight='bold')
 
-    all_df = df.sort_values('wire_bytes')
+    all_df = df[df['type'].isin(['kem', 'hybrid'])].sort_values('wire_bytes')
     algorithms = all_df['algorithm'].values
     wire = all_df['wire_bytes'].values
     colors = [COLORS.get(a, '#888888') for a in algorithms]
@@ -249,17 +265,19 @@ def generate_latex_table(df: pd.DataFrame, output_dir: str):
 
     latex = r"""\begin{table}[t]
 \centering
-\caption{KEM Algorithm Performance Comparison (mean $\pm$ 95\% CI, microseconds)}
+\caption{KEM Algorithm Performance (median [p25, p75], microseconds)}
 \label{tab:kem-benchmark}
 \begin{tabular}{lccccr}
 \toprule
 \textbf{Algorithm} & \textbf{NIST} & \textbf{KeyGen} & \textbf{Encaps} & \textbf{Decaps} & \textbf{Wire (B)} \\
 \midrule
 """
+    def cell(row, op):
+        return (f"${row[op + '_median_us']:.1f}$ "
+                f"[{row[op + '_p25_us']:.1f}, {row[op + '_p75_us']:.1f}]")
+
     for _, row in kem_df.iterrows():
-        kg_ci = f"${row['keygen_mean_us']:.1f} \\pm {(row['keygen_ci95_high'] - row['keygen_mean_us']):.1f}$"
-        enc_ci = f"${row['encaps_mean_us']:.1f} \\pm {(row['encaps_ci95_high'] - row['encaps_mean_us']):.1f}$"
-        dec_ci = f"${row['decaps_mean_us']:.1f} \\pm {(row['decaps_ci95_high'] - row['decaps_mean_us']):.1f}$"
+        kg_ci, enc_ci, dec_ci = cell(row, 'keygen'), cell(row, 'encaps'), cell(row, 'decaps')
 
         latex += f"    {row['algorithm']} & {row['nist_level']} & {kg_ci} & {enc_ci} & {dec_ci} & {int(row['wire_bytes']):,} \\\\\n"
 
