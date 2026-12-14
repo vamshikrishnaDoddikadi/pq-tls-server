@@ -132,7 +132,26 @@ static void test_sig_providers(void) {
         }
         free(pk); free(sk); free(sig);
     }
-    if (g_failures == before) PASS("signature providers (Ed25519 sign with sig_len=0 input)");
+
+    /* CB-01: Ed25519's sk is seed || public key.  Signing with a public half
+     * that does not belong to the seed gives the same R with a different S,
+     * which reveals the private scalar: sign() must refuse it. */
+    {
+        const pq_sig_provider_t *ed = pq_sig_provider_ed25519();
+        uint8_t pk[32], sk[64], pk2[32], sk2[64], bad[64], sig[64];
+        size_t sl = 0;
+        CHECK(ed->keygen(pk, sk) == PQ_SUCCESS && ed->keygen(pk2, sk2) == PQ_SUCCESS);
+        memcpy(bad, sk, 32);
+        memcpy(bad + 32, pk2, 32);
+        CHECK(ed->sign(bad, msg, sizeof(msg) - 1, sig, &sl) != PQ_SUCCESS);
+        memcpy(bad + 32, pk, 32);           /* one flipped bit of the right key */
+        bad[63] ^= 0x80;
+        CHECK(ed->sign(bad, msg, sizeof(msg) - 1, sig, &sl) != PQ_SUCCESS);
+        CHECK(ed->sign(sk, msg, sizeof(msg) - 1, sig, &sl) == PQ_SUCCESS);
+        CHECK(ed->verify(pk, msg, sizeof(msg) - 1, sig, sl) == PQ_SUCCESS);
+    }
+    if (g_failures == before)
+        PASS("signature providers (Ed25519 sign with sig_len=0 input, mismatched public half refused)");
 }
 
 /* ------------------------------------------------------------------------ */
