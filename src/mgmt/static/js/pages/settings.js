@@ -10,7 +10,7 @@ var SettingsPage = {
     init: function() {
         API.getConfig().then(function(cfg) {
             SettingsPage.renderContent(cfg);
-        }).catch(function() { Toast.error('Failed to load settings'); });
+        }).catch(function(e) { Toast.error('Failed to load settings: ' + e.message); });
     },
 
     renderContent: function(cfg) {
@@ -96,7 +96,7 @@ var SettingsPage = {
             } else {
                 Toast.success('Listen settings saved');
             }
-        }).catch(function() { Toast.error('Failed to save'); });
+        }).catch(function(e) { Toast.error('Failed to save: ' + e.message); });
     },
 
     saveServer: function() {
@@ -110,7 +110,7 @@ var SettingsPage = {
             } else {
                 Toast.success('Server settings saved');
             }
-        }).catch(function() { Toast.error('Failed to save'); });
+        }).catch(function(e) { Toast.error('Failed to save: ' + e.message); });
     },
 
     saveLogging: function() {
@@ -126,7 +126,7 @@ var SettingsPage = {
             } else {
                 Toast.success('Logging settings applied');
             }
-        }).catch(function() { Toast.error('Failed to save'); });
+        }).catch(function(e) { Toast.error('Failed to save: ' + e.message); });
     },
 
     restartServer: function() {

@@ -107,7 +107,7 @@ var CertificatesPage = {
             } else {
                 Toast.error(r.error || 'Upload failed');
             }
-        }).catch(function() { Toast.error('Upload failed'); });
+        }).catch(function(e) { Toast.error('Upload failed: ' + e.message); });
     },
 
     showGenerate: function() {
@@ -156,7 +156,7 @@ var CertificatesPage = {
             } else {
                 Toast.error(r.error || 'Generation failed');
             }
-        }).catch(function() { Toast.error('Generation failed'); });
+        }).catch(function(e) { Toast.error('Generation failed: ' + e.message); });
     },
 
     applyCert: function(idx) {
@@ -172,7 +172,7 @@ var CertificatesPage = {
                     } else {
                         Toast.error(r.error || 'Apply failed');
                     }
-                }).catch(function() { Toast.error('Apply failed'); });
+                }).catch(function(e) { Toast.error('Apply failed: ' + e.message); });
             }
         );
     },

@@ -79,10 +79,12 @@ static long now_ms(void) {
 /* ======================================================================== */
 
 /* The dashboard builds some markup with inline event handlers, hence
- * 'unsafe-inline' for scripts; everything else is locked to this origin,
+ * 'unsafe-inline' for scripts; everything else is locked to this origin
+ * (all assets, Chart.js included, are embedded; fonts are system fonts),
  * and framing / plugins / foreign form targets are refused. */
 #define MGMT_CSP "default-src 'self'; script-src 'self' 'unsafe-inline'; " \
-                 "style-src 'self' 'unsafe-inline'; img-src 'self' data:; " \
+                 "style-src 'self' 'unsafe-inline'; " \
+                 "font-src 'self'; img-src 'self' data:; " \
                  "connect-src 'self'; object-src 'none'; base-uri 'none'; " \
                  "form-action 'self'; frame-ancestors 'none'"
 
@@ -547,7 +549,11 @@ static void route(conn_t *c, size_t head_len) {
     if (get) {
         const char *lookup = strcmp(clean, "/") == 0 ? "index.html" : clean + 1;
         const embedded_asset_t *asset = find_embedded_asset(lookup);
-        if (!asset) {                   /* SPA fallback */
+        /* SPA fallback: serve index.html for unknown routes, but not for a
+         * missing file (last segment has an extension): HTML in place of a
+         * script or stylesheet only hides the error. */
+        const char *last = strrchr(clean, '/');
+        if (!asset && !strchr(last ? last : clean, '.')) {
             lookup = "index.html";
             asset = find_embedded_asset(lookup);
         }

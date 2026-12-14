@@ -40,18 +40,28 @@ var Form = {
         return true;
     },
 
+    /* IPv4 or IPv6 address, optionally with a /prefix (the server does
+     * the authoritative check). */
     validateCidr: function(value) {
         var parts = value.split('/');
+        if (parts.length > 2) return false;
         var ip = parts[0];
-        var prefix = parts.length > 1 ? parseInt(parts[1], 10) : 32;
+        var v6 = ip.indexOf(':') >= 0;
+        var max = v6 ? 128 : 32;
+        if (parts.length > 1 && !/^\d{1,3}$/.test(parts[1])) return false;
+        var prefix = parts.length > 1 ? parseInt(parts[1], 10) : max;
+        if (prefix > max) return false;
 
+        if (v6) {
+            if (!/^[0-9a-fA-F:.]+$/.test(ip)) return false;
+            try { new URL('http://[' + ip + ']/'); } catch (e) { return false; }
+            return true;
+        }
         var ipParts = ip.split('.');
         if (ipParts.length !== 4) return false;
         for (var i = 0; i < 4; i++) {
-            var n = parseInt(ipParts[i], 10);
-            if (isNaN(n) || n < 0 || n > 255) return false;
+            if (!/^\d{1,3}$/.test(ipParts[i]) || parseInt(ipParts[i], 10) > 255) return false;
         }
-        if (isNaN(prefix) || prefix < 0 || prefix > 32) return false;
         return true;
     },
 

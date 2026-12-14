@@ -7,6 +7,8 @@ var LogsPage = {
     paused: false,
     filterLevel: { DEBUG: true, INFO: true, WARN: true, ERROR: true },
     searchText: '',
+    entries: [],        /* every received line, so filters can be re-applied */
+    MAX_ENTRIES: 1000,
 
     render: function() {
         return '<h2 class="page-title">Logs</h2>' +
@@ -25,13 +27,17 @@ var LogsPage = {
         '<button class="btn btn-sm" onclick="LogsPage.downloadLogs()">Download</button>' +
         '</div></div>' +
         '<div id="logViewer" style="background:var(--bg-primary);border:1px solid var(--border);' +
-        'border-radius:6px;height:500px;overflow-y:auto;padding:12px;font-family:\'Consolas\',\'Monaco\',monospace;' +
+        'border-radius:6px;height:500px;overflow-y:auto;padding:12px;font-family:var(--font-mono);' +
         'font-size:0.8em;line-height:1.6;white-space:pre-wrap;word-break:break-all"></div>' +
         '</div>';
     },
 
     init: function() {
         var self = this;
+        self.entries = [];
+        self.filterLevel = { DEBUG: true, INFO: true, WARN: true, ERROR: true };
+        self.searchText = '';
+        self.paused = false;
 
         /* Load recent logs first */
         API.logsRecent(200).then(function(logs) {
@@ -42,50 +48,39 @@ var LogsPage = {
             }
         }).catch(function() {});
 
-        /* Live streaming. EventSource cannot send an Authorization header
-         * and session tokens must not travel in URLs, so read the SSE
-         * stream with fetch() instead. */
-        var ctrl = new AbortController();
-        self.evtSrc = { close: function() { ctrl.abort(); } };
-        fetch('/api/logs/stream', {
-            headers: { 'Authorization': 'Bearer ' + API.getToken() },
-            signal: ctrl.signal
-        }).then(function(resp) {
-            if (!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status);
-            var reader = resp.body.getReader();
-            var decoder = new TextDecoder();
-            var buf = '';
-            function pump() {
-                return reader.read().then(function(chunk) {
-                    if (chunk.done) throw new Error('closed');
-                    buf += decoder.decode(chunk.value, { stream: true });
-                    var events = buf.split('\n\n');
-                    buf = events.pop();
-                    events.forEach(function(ev) {
-                        if (self.paused || ev.indexOf('data: ') !== 0) return;
-                        try {
-                            self.appendEntry(JSON.parse(ev.substring(6)));
-                        } catch (ex) { /* ignore parse errors */ }
-                    });
-                    return pump();
-                });
-            }
-            return pump();
-        }).catch(function(err) {
-            if (err && err.name === 'AbortError') return;
+        /* Live stream (fetch-based SSE, token in the Authorization header) */
+        self.evtSrc = API.stream('/api/logs/stream', function(entry) {
+            if (!self.paused) self.appendEntry(entry);
+        }, function() {
             self.appendLine('--- Log stream disconnected ---', 'ERROR');
         });
     },
 
     appendEntry: function(entry) {
         if (!entry || !entry.level) return;
-        if (!this.filterLevel[entry.level]) return;
+        this.entries.push(entry);
+        if (this.entries.length > this.MAX_ENTRIES) this.entries.shift();
+        if (this.matches(entry)) this.showEntry(entry);
+    },
 
+    matches: function(entry) {
+        if (this.filterLevel[entry.level] === false) return false;
         var msg = entry.msg || '';
-        if (this.searchText && msg.toLowerCase().indexOf(this.searchText) === -1) return;
+        return !this.searchText || msg.toLowerCase().indexOf(this.searchText) !== -1;
+    },
 
-        var text = '[' + (entry.ts || '') + '] [' + entry.level + '] ' + msg;
-        this.appendLine(text, entry.level);
+    showEntry: function(entry) {
+        this.appendLine('[' + (entry.ts || '') + '] [' + entry.level + '] ' + (entry.msg || ''),
+                        entry.level);
+    },
+
+    /* Re-apply the level filters and the search to every kept line. */
+    rerender: function() {
+        var viewer = document.getElementById('logViewer');
+        if (!viewer) return;
+        viewer.textContent = '';
+        var self = this;
+        this.entries.forEach(function(e) { if (self.matches(e)) self.showEntry(e); });
     },
 
     appendLine: function(text, level) {
@@ -116,10 +111,12 @@ var LogsPage = {
 
     toggleFilter: function(level) {
         this.filterLevel[level] = document.getElementById('log' + level.charAt(0) + level.slice(1).toLowerCase()).checked;
+        this.rerender();
     },
 
     updateSearch: function() {
         this.searchText = (Form.getValue('logSearch') || '').toLowerCase();
+        this.rerender();
     },
 
     togglePause: function() {

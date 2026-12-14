@@ -15,7 +15,7 @@ var SecurityPage = {
             SecurityPage.config = cfg;
             SecurityPage.aclEntries = (cfg.acl && cfg.acl.entries) || [];
             SecurityPage.renderContent(cfg);
-        }).catch(function() { Toast.error('Failed to load security config'); });
+        }).catch(function(e) { Toast.error('Failed to load security config: ' + e.message); });
     },
 
     renderContent: function(cfg) {
@@ -93,7 +93,7 @@ var SecurityPage = {
             } else {
                 Toast.success('Rate limit applied');
             }
-        }).catch(function() { Toast.error('Failed to apply rate limit'); });
+        }).catch(function(e) { Toast.error('Failed to apply rate limit: ' + e.message); });
     },
 
     saveAcl: function() {
@@ -107,7 +107,7 @@ var SecurityPage = {
             } else {
                 Toast.success('ACL applied');
             }
-        }).catch(function() { Toast.error('Failed to apply ACL'); });
+        }).catch(function(e) { Toast.error('Failed to apply ACL: ' + e.message); });
     },
 
     destroy: function() {}
