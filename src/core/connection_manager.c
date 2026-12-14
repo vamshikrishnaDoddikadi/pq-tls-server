@@ -970,6 +970,12 @@ static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
         LOG_WARN(mgr, "Rejected request from %s:%u with HTTP %d",
                  conn.client_addr, conn.client_port, result.http_status);
     }
+    if (result.upstream_status) {
+        LOG_WARN(mgr, "Backend %s:%u %s: answered %s:%u with HTTP %d", up.host, up.port,
+                 result.upstream_status == 504 ? "did not answer in time"
+                                               : "closed the connection without answering",
+                 conn.client_addr, conn.client_port, result.upstream_status);
+    }
 
     if (access_log) {
         LOG_INFO(mgr, "CLOSE %s:%u  upstream=%s%s:%u%s%s  requests=%lu in=%zu out=%zu",

@@ -194,6 +194,7 @@ void pq_proxy_send_status(SSL *ssl, int status, int timeout_ms) {
     case 431: reason = "Request Header Fields Too Large"; break;
     case 502: reason = "Bad Gateway"; break;
     case 503: reason = "Service Unavailable"; break;
+    case 504: reason = "Gateway Timeout"; break;
     default:  reason = "Error"; break;
     }
     char resp[256];
@@ -284,6 +285,18 @@ static ssize_t backend_read(backend_t *b, void *buf, size_t len) {
     return r;
 }
 
+/* Tell the client the backend finished sending (close_notify); the client
+ * may keep sending. */
+static void ssl_close_notify(SSL *ssl, int timeout_ms) {
+    for (;;) {
+        int r = SSL_shutdown(ssl);
+        if (r >= 0 || SSL_get_error(ssl, r) != SSL_ERROR_WANT_WRITE) break;
+        struct pollfd pfd = { .fd = SSL_get_fd(ssl), .events = POLLOUT };
+        if (poll(&pfd, 1, timeout_ms) <= 0) break;
+    }
+    ERR_clear_error();
+}
+
 /* Pass a client half-close on: TCP FIN, or close_notify on a TLS backend
  * (the backend can still send its response afterwards). */
 static void backend_shutdown_write(const backend_t *b) {
@@ -324,6 +337,11 @@ SSL *pq_proxy_backend_tls(SSL_CTX *ctx, int fd, const char *host, const char *sn
         SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
         setup_ok = SSL_set_tlsext_host_name(ssl, name) == 1 && SSL_set1_host(ssl, name) == 1;
     }
+#ifdef SSL_OP_IGNORE_UNEXPECTED_EOF
+    /* A backend that ends a close-delimited response with a bare FIN has
+     * finished, not failed. */
+    SSL_set_options(ssl, SSL_OP_IGNORE_UNEXPECTED_EOF);
+#endif
     /* SSL_set_alpn_protos returns 0 on success */
     if (setup_ok && alpn_http1)
         setup_ok = SSL_set_alpn_protos(ssl, (const unsigned char *)"\x08http/1.1", 9) == 0;
@@ -360,10 +378,19 @@ SSL *pq_proxy_backend_tls(SSL_CTX *ctx, int fd, const char *host, const char *sn
 /* Bidirectional relay                                                      */
 /* ======================================================================== */
 
+/* The proxy may answer the client itself: nothing of a backend response is
+ * in flight and the backend owes none (400/408/431), or owes the next one
+ * (502/504). */
+static int may_answer(const pq_http_rewriter_t *rw, int backend_owes) {
+    long u = pq_http_rewriter_unanswered(rw);
+    return backend_owes ? u > 0 : u == 0;
+}
+
 pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, SSL *backend_ssl,
                                  int idle_timeout_ms, const pq_proxy_info_t *info) {
-    pq_proxy_result_t result = {0, 0, 0, 0, 0};
+    pq_proxy_result_t result = {0, 0, 0, 0, 0, 0};
     const int client_fd = SSL_get_fd(ssl);
+    const int client_flags = fcntl(client_fd, F_GETFL, 0);
     const int tick = idle_timeout_ms < RELAY_TICK_MS ? idle_timeout_ms : RELAY_TICK_MS;
 
     unsigned char *buf  = malloc(PROXY_BUF_SIZE);
@@ -385,12 +412,23 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, SSL *backend_ssl,
         }
     }
 
+    /* Non-blocking on both sides: a TLS record that arrives byte by byte
+     * makes SSL_read return WANT_READ instead of blocking inside OpenSSL,
+     * so the idle and request-head timers keep running (slowloris). */
     set_nonblocking(backend_fd);
+    set_nonblocking(client_fd);
+#ifdef SSL_OP_IGNORE_UNEXPECTED_EOF
+    /* A client that half-closes with a bare TCP FIN (no close_notify) still
+     * gets its response: without this, OpenSSL 3 marks the session failed
+     * and every later SSL_write is refused. */
+    SSL_set_options(ssl, SSL_OP_IGNORE_UNEXPECTED_EOF);
+#endif
 
     struct timespec last_activity, head_started;
     clock_gettime(CLOCK_MONOTONIC, &last_activity);
     int in_head = 0;
-    int client_eof = 0;
+    unsigned long head_req = 0;
+    int client_eof = 0, backend_eof = 0, client_want_write = 0;
 
     for (;;) {
         if (info && info->force_stop && atomic_load(info->force_stop)) break;
@@ -399,14 +437,14 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, SSL *backend_ssl,
         int want_client = !client_eof && !(rw && pq_http_rewriter_awaiting_response(rw));
         /* Data already decrypted inside OpenSSL never shows up in poll(). */
         int client_pending  = want_client ? SSL_pending(ssl) : 0;
-        int backend_pending = be.ssl ? SSL_pending(be.ssl) : 0;
+        int backend_pending = (!backend_eof && be.ssl) ? SSL_pending(be.ssl) : 0;
         int pending = client_pending > 0 || backend_pending > 0;
 
         struct pollfd fds[2];
         fds[0].fd = want_client ? client_fd : -1;   /* -1: not polled at all */
-        fds[0].events = POLLIN;
+        fds[0].events = POLLIN | (client_want_write ? POLLOUT : 0);
         fds[0].revents = 0;
-        fds[1].fd = backend_fd;
+        fds[1].fd = backend_eof ? -1 : backend_fd;
         fds[1].events = POLLIN | (be.want_write ? POLLOUT : 0);
         fds[1].revents = 0;
 
@@ -420,15 +458,21 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, SSL *backend_ssl,
             }
         }
 
-        /* Slow request heads (slowloris) are bounded independently of the
-         * idle timeout, which trickled bytes would keep resetting. */
+        /* Timers are checked on every pass (the idle timer at its end):
+         * bytes that never complete a TLS record wake poll() but are not
+         * activity. Slow request heads (slowloris) are bounded per request,
+         * from the first byte of the head (or of the empty lines before it),
+         * independently of the idle timeout that trickled bytes would keep
+         * resetting. */
         if (rw && info->header_timeout_ms > 0) {
             int now_in_head = pq_http_rewriter_in_head(rw);
-            if (now_in_head && !in_head) clock_gettime(CLOCK_MONOTONIC, &head_started);
+            unsigned long reqs = pq_http_rewriter_request_count(rw);
+            if (now_in_head && (!in_head || reqs != head_req))
+                clock_gettime(CLOCK_MONOTONIC, &head_started);
             in_head = now_in_head;
+            head_req = reqs;
             if (in_head && elapsed_ms(&head_started) >= info->header_timeout_ms) {
-                if (pq_http_rewriter_request_count(rw) == 0)
-                    pq_proxy_send_status(ssl, 408, 1000);
+                if (may_answer(rw, 0)) pq_proxy_send_status(ssl, 408, 1000);
                 result.http_status = 408;
                 result.error = -1;
                 break;
@@ -436,13 +480,15 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, SSL *backend_ssl,
         }
 
         if (!pending && nready == 0) {
-            if (draining) break;                         /* idle: safe to close */
-            if (elapsed_ms(&last_activity) >= idle_timeout_ms) break;
-            continue;
+            /* Drain: close once nothing is in progress or unanswered; the
+             * drain_timeout force-close bounds slow ones. */
+            if (draining && (!rw || pq_http_rewriter_idle(rw))) break;
+            goto check_idle;
         }
 
         /* ---- client -> backend ---- */
         if (want_client && (client_pending > 0 || fds[0].revents)) {
+            client_want_write = 0;
             int n = SSL_read(ssl, buf, PROXY_BUF_SIZE);
             if (n > 0) {
                 clock_gettime(CLOCK_MONOTONIC, &last_activity);
@@ -454,8 +500,7 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, SSL *backend_ssl,
                         if (rc == PQ_RW_BAD_REQUEST || rc == PQ_RW_TOO_LARGE) {
                             /* Only answer if no backend response can be in
                              * flight, or the reply would interleave with it. */
-                            if (pq_http_rewriter_request_count(rw) == 0)
-                                pq_proxy_send_status(ssl, rc, 1000);
+                            if (may_answer(rw, 0)) pq_proxy_send_status(ssl, rc, 1000);
                             result.http_status = rc;
                         }
                         result.error = -1;
@@ -467,13 +512,16 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, SSL *backend_ssl,
                 }
             } else {
                 int e = SSL_get_error(ssl, n);
-                if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+                if (e == SSL_ERROR_WANT_READ) {
                     /* partial TLS record; poll again */
+                } else if (e == SSL_ERROR_WANT_WRITE) {
+                    client_want_write = 1;
                 } else if (tls_eof_error(e)) {
                     /* Client finished sending: pass the half-close on and
                      * keep delivering the backend's response. */
                     client_eof = 1;
                     backend_shutdown_write(&be);
+                    if (backend_eof) { ERR_clear_error(); break; }
                 } else {
                     ERR_clear_error();
                     result.error = -1;
@@ -484,15 +532,15 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, SSL *backend_ssl,
         }
 
         /* ---- backend -> client ---- */
-        if (backend_pending > 0 || fds[1].revents) {
+        if (!backend_eof && (backend_pending > 0 || fds[1].revents)) {
             ssize_t n = backend_read(&be, buf, PROXY_BUF_SIZE);
             if (n > 0) {
                 clock_gettime(CLOCK_MONOTONIC, &last_activity);
-                result.bytes_from_backend += (size_t)n;
                 if (ssl_write_all(ssl, buf, (size_t)n, idle_timeout_ms) != 0) {
                     result.error = -1;
                     break;
                 }
+                result.bytes_from_backend += (size_t)n;  /* delivered */
                 if (rw) {
                     int rc = pq_http_rewriter_on_response(rw, buf, (size_t)n, out_emit, &out);
                     if (rc == PQ_RW_OK && out_flush(&out) != 0) rc = PQ_RW_EMIT_FAILED;
@@ -503,16 +551,38 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, SSL *backend_ssl,
                         break;
                     }
                 }
-            } else if (n == 0) {
-                break;                                   /* backend closed */
-            } else if (n == -1) {
-                result.error = -1;
+            } else if (n == 0 && (!rw || pq_http_rewriter_is_passthrough(rw))) {
+                /* Opaque stream: pass the half-close on and keep relaying
+                 * what the client still sends. */
+                backend_eof = 1;
+                ssl_close_notify(ssl, idle_timeout_ms);
+                if (client_eof) break;
+            } else if (n == 0 || n == -1) {
+                /* Closed (or reset) before answering the first request on
+                 * this connection: tell the client. On a reused connection
+                 * the close is relayed as it is, so clients retry as they
+                 * would against the backend itself. */
+                if (rw && may_answer(rw, 1) && pq_http_rewriter_response_count(rw) == 0) {
+                    pq_proxy_send_status(ssl, 502, 1000);
+                    result.upstream_status = 502;
+                }
+                if (n == -1) result.error = -1;
                 break;
             }
+        }
+
+    check_idle:
+        if (elapsed_ms(&last_activity) >= idle_timeout_ms) {
+            if (rw && may_answer(rw, 1)) {           /* backend never answered */
+                pq_proxy_send_status(ssl, 504, 1000);
+                result.upstream_status = 504;
+            }
+            break;
         }
     }
 
 done:
+    if (client_flags >= 0) fcntl(client_fd, F_SETFL, client_flags);
     if (rw) {
         result.requests = pq_http_rewriter_request_count(rw);
         pq_http_rewriter_free(rw);
