@@ -72,11 +72,13 @@ So the hybrid adds about 0.16 ms of CPU per handshake on this machine, and the h
 git clone https://github.com/vamshikrishnaDoddikadi/pq-tls-server.git && cd pq-tls-server
 docker build -t pq-tls-server . && scripts/gen-certs.sh
 
-# Run it in front of your backend (dashboard on 127.0.0.1:9090 only)
+# Run it in front of your backend on port 8080 of this host
+# (dashboard on 127.0.0.1:9090 only)
 docker run -d --user "$(id -u):$(id -g)" \
+  --add-host=host.docker.internal:host-gateway \
   -p 8443:8443 -p 127.0.0.1:9090:9090 \
   -v ./certs:/etc/pq-tls-server/certs:ro \
-  pq-tls-server --backend your-backend:8080
+  pq-tls-server --backend host.docker.internal:8080
 
 # Verify (curl built with OpenSSL 3.5+ negotiates X25519MLKEM768)
 curl --cacert certs/ca.crt https://localhost:8443/
@@ -90,4 +92,4 @@ Fintech is the canary in the quantum coal mine. The data is valuable, the timeli
 
 ---
 
-*Vamshi Krishna — building post-quantum infrastructure at pq-tls-server on GitHub*
+*Vamshi Krishna — building post-quantum infrastructure at [pq-tls-server on GitHub](https://github.com/vamshikrishnaDoddikadi/pq-tls-server)*

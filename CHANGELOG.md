@@ -17,9 +17,10 @@ documented promise and the test that checks it.
 - The management (dashboard/metrics) port binds **127.0.0.1** by default:
   `[mgmt] bind` / `--mgmt-bind` to change it, `[mgmt] localhost_only` is a
   deprecated alias. A management port that cannot be bound stops startup.
-- The management API authenticates only with `Authorization: Bearer <token>`;
-  the `mgmt_token` cookie is no longer set or accepted. Login and setup from a
-  browser Origin that matches neither Host, X-Forwarded-Host nor an
+- The management API authenticates only with an `Authorization: Bearer`
+  header that carries the `token` returned by `POST /api/auth/login` (or
+  `/api/auth/setup`); the `mgmt_token` cookie is no longer set or accepted.
+  Login and setup from a browser Origin that matches neither Host, X-Forwarded-Host nor an
   `[mgmt] origin` entry (new, repeatable) get `403`; logins and requests
   without a session for a Host that is not an IP address, localhost or an
   `[mgmt] origin` host get `421` (DNS rebinding), so a dashboard reached by a

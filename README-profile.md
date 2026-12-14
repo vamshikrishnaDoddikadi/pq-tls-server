@@ -50,7 +50,7 @@ Clients         PQ-TLS Server (ML-KEM-768)      Your Backend
 
 **Tech stack:** C11, OpenSSL 3, liboqs, CMake, Docker, Prometheus
 
-### [🧠 NovaOS](https://github.com/vamshikrishnaDoddikadi/NovaOs)
+### 🧠 NovaOS (private repository)
 **AI-Integrated Arch Linux Desktop** — Arch Linux, Hyprland, Hermes Agent patterns
 
 A custom Arch Linux spin with deep AI integration across the desktop experience. Features a voice-activated ("Nova") AGI shell, multi-provider LLM orchestration, subagent delegation, self-evolving error correction, and a memory graph powered by Obsidian + llm-wiki.
