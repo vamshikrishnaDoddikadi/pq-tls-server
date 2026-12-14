@@ -8,25 +8,30 @@
 
 ## 1. Codebase Audit Summary
 
-Size of this revision: 64 tracked `.c` files, about 44K lines of C
-(`.c` + `.h`); 17 unit-test source files run by `ctest` (`pq-tls-tests` and
-`pq-tls-registry-tests`), plus the end-to-end scripts `tests/e2e/e2e.sh` and
-`tests/e2e/crypto-bench.sh`.
+Size of this revision: 65 tracked `.c` files, about 35K lines of hand-written
+C (`.c` + `.h`) plus the generated `src/mgmt/static_assets.c` (29K lines);
+21 unit-test source files in `tests/` (and the loader-test plugin
+`tests/plugins/test_plugin.c`) run by `ctest` (`pq-tls-tests` and
+`pq-tls-registry-tests`), plus nine end-to-end suites in `tests/e2e/`
+(`e2e.sh`, `tls.sh`, `proxy.sh`, `security.sh`, `mgmt-server.sh`,
+`mgmt-api.sh`, `frontend.sh`, `crypto-bench.sh`, `packaging.sh`).
 
 | Dimension | Notes |
 |-----------|-------|
 | **Code organization** | Modular: common (crypto library) / core / proxy / http / mgmt / security / metrics / benchmark |
 | **Build system** | CMake (documented) and a GNU Makefile; hardening flags; CTest; Debug = ASan + UBSan |
-| **Tests** | Unit tests incl. RFC 9180 HPKE vectors, cross-checks against OpenSSL's own HPKE / ML-KEM / ML-DSA / TLS hybrid KEMs, a dlopen() test of the plugin loader; end-to-end TLS tests |
+| **Tests** | Unit tests incl. RFC 9180 HPKE vectors, cross-checks against OpenSSL's own HPKE / ML-KEM / ML-DSA / TLS hybrid KEMs, a dlopen() test of the plugin loader; end-to-end suites for TLS, proxy, security, management API/UI, crypto agility and packaging |
 | **CI** | Build/test matrix, cppcheck, CodeQL (security-extended) |
 | **Helm chart** | 8 templates plus helpers; no NetworkPolicy or PodDisruptionBudget template |
 
 ### Gaps still open in this revision
 - **Helm:** no NetworkPolicy or PodDisruptionBudget template.
 - **Negotiation audit log:** kept in memory (the most recent 1024
-  handshakes); it is lost at restart and is not exported to a file or SIEM.
-  The per-handshake log line (`Handshake OK ... group=... pq=yes|no`) is the
-  durable record.
+  handshakes, including clients refused by `--require-pq`, recorded with
+  `accepted: false` and group `none`); it is lost at restart and is not
+  exported to a file or SIEM. The per-handshake log lines
+  (`Handshake OK ... group=... pq=yes|no`, `Rejected ...`) are the durable
+  record.
 
 ---
 
@@ -35,20 +40,31 @@ Size of this revision: 64 tracked `.c` files, about 44K lines of C
 - **TLS key exchange and certificate signatures are done by OpenSSL**:
   natively on OpenSSL >= 3.5 (ML-KEM hybrid groups X25519MLKEM768,
   SecP256r1MLKEM768, SecP384r1MLKEM1024), or through oqs-provider (liboqs) on
-  OpenSSL 3.0 - 3.4.  The server chooses groups from `[tls] groups`.
+  OpenSSL 3.0 - 3.4.  The server chooses groups from `[tls] groups`; when
+  that is empty it offers `PQ_DEFAULT_TLS_GROUPS`
+  (`X25519MLKEM768:SecP256r1MLKEM768/X25519:P-256`), not a list built by the
+  registry.
 - **The crypto-agility registry** (`src/common/crypto_registry.c`) is a
-  catalogue and benchmark library.  The server uses it for `/api/algorithms`,
-  for the group list when `[tls] groups` is empty, and for the negotiation
-  audit log.  Its providers are never called during a handshake.
-- **Plugins** (`pq_registry_load_plugins`) are loaded only by `bench_runner -p`.
-  The server has no plugin directory, and a plugin could not add a TLS group
-  anyway.  The loader accepts only absolute paths to files owned by root or
-  the current user that are not group- or world-writable, in a directory with
-  the same properties, and checks the plugin's ABI version before calling it.
+  catalogue and benchmark library.  The server uses it for `/api/algorithms`
+  and for the negotiation audit log.  Its providers are never called during a
+  handshake.  Their self tests run at start-up; a failure is logged at ERROR
+  and listed in `/api/algorithms` (`self_test_failures`, `available: false`)
+  but does not stop the server, because TLS does not use these providers.
+- **Plugins** (`pq_registry_load_plugin`) are loaded only by
+  `bench_runner -p FILE.so` (one `-p` per plugin; directories are not
+  scanned).  The server has no plugin directory, and a plugin could not add a
+  TLS group anyway.  The loader accepts only absolute paths.  It resolves the
+  path itself: every directory entry on the way, symbolic links included,
+  must be owned by root or the current user and sit in a directory no other
+  user can write (world-writable only with the sticky bit, as `/tmp`); the
+  plugin file and its directory must not be group- or world-writable.  It
+  checks the plugin's ABI version before calling it.
 - **Policy:** `--require-pq` / `[tls] require_pq` is the policy that matters
-  for TLS.  The registry policy (`allow_classical_only`, `min_nist_level`) only
-  shapes the registry-generated group list; the server maps `require_pq` onto
-  it.
+  for TLS (only PQ groups are offered; classical-only clients are refused in
+  the handshake and recorded in the audit log).  The registry policy
+  (`allow_classical_only`, `min_nist_level`) only shapes
+  `pq_registry_generate_groups_string()` for library users; the server does
+  not use it.
 - **HQC** is not registered by the server; only `bench_runner` registers it,
   and only when the linked liboqs has it (the pinned minimal liboqs 0.15 does
   not, see H-2 in SECURITY-ASSESSMENT.md).
@@ -119,6 +135,13 @@ using any such number.
 
 ## 7. Performance (measured)
 
+`pq-tls-server benchmark` times through OpenSSL's EVP API with the
+providers the server loads: OpenSSL's own ML-KEM / ML-DSA on OpenSSL >= 3.5,
+oqs-provider on 3.0 - 3.4 (found as the server finds it: `OPENSSL_MODULES`
+or next to the binary).  Every row names what ran it (`openssl`,
+`oqs-provider`, `openssl+oqs-provider` for handshakes, `registry:liboqs` for
+the registry providers).  The numbers below are from OpenSSL 3.6.
+
 Machine: AMD Ryzen 7 3700X (8 cores), Arch Linux, CPU governor `powersave`,
 not pinned, other load present; OpenSSL 3.6.3, liboqs 0.15.0; Release build.
 Command: `pq-tls-server benchmark -n 1000 --handshakes 300 --impl all
@@ -144,7 +167,7 @@ decoding the client share, decaps = client side):
 |-----------|----------------|--------|--------|--------|
 | X25519 | OpenSSL | 40 | 77 | 37 |
 | ML-KEM-768 | OpenSSL 3.6 (what TLS uses here) | 43 | 45 | 43 |
-| ML-KEM-768 | liboqs 0.15 (registry, oqs-provider path) | 14 | 14 | 17 |
+| ML-KEM-768 | liboqs 0.15 (registry) | 14 | 14 | 17 |
 | X25519MLKEM768 | OpenSSL 3.6 (what TLS uses here) | 77 | 110 | 73 |
 | X25519MLKEM768 | liboqs + OpenSSL X25519 (registry) | 47 | 77 | 48 |
 
