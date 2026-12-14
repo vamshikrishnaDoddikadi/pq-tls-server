@@ -10,7 +10,8 @@ StartLimitBurst=3
 [Service]
 # The server stays in the foreground and systemd tracks it, so no PID file
 # is needed: do not set daemonize / --daemon here (the unit would stop).
-# Reload certificates and OCSP response with `systemctl reload` (SIGHUP).
+# `systemctl reload` (SIGHUP) re-reads the [tls] settings of the config file
+# and the certificate, key, CA and OCSP files; other sections need a restart.
 Type=simple
 User=pq-tls
 Group=pq-tls

@@ -11,7 +11,8 @@
 # frontend_ui.py drives the SPA itself (setup wizard, dashboard with live
 # data, every page, error reporting with stubbed API answers, escaping,
 # ACL, logs, TLS groups, certificates, CSP, login with and without 2FA).
-# Without one those checks are skipped.
+# Without one those checks are skipped (they fail with E2E_REQUIRE_BROWSER=1,
+# as in CI).
 #
 # Ports: E2E_PORT (default 25580) .. E2E_PORT+4, E2E_BACKEND_PORT (25590).
 # =========================================================================
@@ -191,7 +192,7 @@ ui() {
 HAVE_UI=0
 if [ -n "$CHROME" ] && [ -n "$SETUP_TOKEN" ]; then
     sandbox=(); [ "$(id -u)" = 0 ] && sandbox=(--no-sandbox)
-    "$CHROME" --headless=new --no-first-run --no-default-browser-check --disable-gpu \
+    TMPDIR="$WORK" "$CHROME" --headless=new --no-first-run --no-default-browser-check --disable-gpu \
         --disable-extensions --disable-background-networking --disable-component-update \
         --disable-sync --remote-debugging-address=127.0.0.1 --remote-debugging-port="$CDP_PORT" \
         --host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost" \
@@ -203,6 +204,8 @@ fi
 if [ "$HAVE_UI" = 1 ]; then
     echo "== dashboard in headless Chrome (setup wizard, every page)"
     ui setup "$URL" "$SETUP_TOKEN"
+elif [ "${E2E_REQUIRE_BROWSER:-0}" = 1 ]; then
+    bad "browser checks: no headless Chrome/Chromium started (E2E_REQUIRE_BROWSER=1; set CHROME=...)"
 else
     skip "browser checks (no headless Chrome/Chromium found; set CHROME=...)"
     out=$(curl -s -X POST "$URL/api/auth/setup" -H 'Content-Type: application/json' \

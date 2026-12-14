@@ -8,7 +8,7 @@ data:
   pq-tls-server.conf: |
     [listen]
     address = 0.0.0.0
-    port = {{ .Values.server.port }}
+    port = {{ int .Values.server.port }}
     {{- range .Values.trustedProxies }}
     trusted_proxy = {{ . }}
     {{- end }}
@@ -23,11 +23,11 @@ data:
     require_pq = {{ .Values.requirePq }}
     min_version = 1.3
     session_cache_size = 20000
-    handshake_timeout = {{ .Values.server.handshakeTimeoutMs }}
+    handshake_timeout = {{ int .Values.server.handshakeTimeoutMs }}
 
     [upstream]
     {{- range .Values.backends }}
-    backend = {{ .address }}{{ if .weight }};weight={{ .weight }}{{ end }}
+    backend = {{ .address }}{{ if .weight }};weight={{ int .weight }}{{ end }}
     {{- end }}
     connect_timeout = 5000
     timeout = 30000
@@ -44,9 +44,9 @@ data:
     {{- end }}
 
     [server]
-    workers = {{ .Values.server.workers }}
-    max_connections = {{ .Values.server.maxConnections }}
-    drain_timeout = {{ .Values.server.drainTimeoutMs }}
+    workers = {{ int .Values.server.workers }}
+    max_connections = {{ int .Values.server.maxConnections }}
+    drain_timeout = {{ int .Values.server.drainTimeoutMs }}
 
     [logging]
     level = {{ .Values.logging.level }}
@@ -54,7 +54,7 @@ data:
     json = {{ .Values.logging.json }}
 
     [health]
-    port = {{ .Values.server.mgmtPort }}
+    port = {{ int .Values.server.mgmtPort }}
 
     [mgmt]
     bind = 0.0.0.0
@@ -65,11 +65,16 @@ data:
     origin = {{ if $.Values.ingress.tls }}https{{ else }}http{{ end }}://{{ .host }}
     {{- end }}
     {{- end }}
+    {{- range .Values.mgmtAllow }}
+    allow = {{ . }}
+    {{- end }}
+    # Writable (the persistence volume), for certificates made in the dashboard
+    cert_store = /var/lib/pq-tls-server/certs
 
     {{- if gt (int .Values.rateLimit.perIp) 0 }}
     [rate_limit]
-    per_ip = {{ .Values.rateLimit.perIp }}
-    burst = {{ .Values.rateLimit.burst }}
+    per_ip = {{ int .Values.rateLimit.perIp }}
+    burst = {{ int .Values.rateLimit.burst }}
     {{- end }}
 
     {{- if ne .Values.acl.mode "disabled" }}

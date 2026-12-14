@@ -185,11 +185,19 @@ api GET /api/mgmt/status
 want_version=$(grep -m1 '^project' "$ROOT/CMakeLists.txt" | grep -o 'VERSION [0-9.]*' | cut -d' ' -f2)
 check "status reports the build version ($want_version)" \
     '[ "$(json_get "d[\"version\"]" <<<"$BODY")" = "$want_version" ]'
-if echo | timeout 5 openssl s_client -connect "127.0.0.1:$PORT" -groups X25519MLKEM768 2>&1 |
-        grep -q "Negotiated TLS1.3 group: X25519MLKEM768"; then
+# Only X25519MLKEM768 offered, so a completed handshake negotiated it
+# (OpenSSL 3.0 with oqs-provider prints no group line for it).
+PROVIDER_ARGS=()
+if [ -n "${OPENSSL_MODULES:-}" ] && [ -f "$OPENSSL_MODULES/oqsprovider.so" ]; then
+    PROVIDER_ARGS=(-provider default -provider oqsprovider)
+fi
+if echo | timeout 5 openssl s_client -connect "127.0.0.1:$PORT" -groups X25519MLKEM768 \
+        "${PROVIDER_ARGS[@]}" 2>&1 | grep -q "^New, TLSv1.3"; then
     check "status reports PQ available while X25519MLKEM768 is negotiated" \
         '[ "$(json_get "d[\"pq_available\"]" <<<"$BODY")" = True ] &&
          [ "$(json_get "d[\"oqs_available\"]" <<<"$BODY")" = True ]'
+elif [ "${E2E_REQUIRE_PQ:-0}" = 1 ]; then
+    bad "status reports PQ available: no X25519MLKEM768 handshake (E2E_REQUIRE_PQ=1)"
 else
     skip "status reports PQ available (no PQ-capable openssl CLI)"
 fi
