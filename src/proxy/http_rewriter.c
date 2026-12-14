@@ -99,10 +99,12 @@ struct pq_http_rewriter {
 /* Character classes (RFC 9110 §5.6)                                        */
 /* ======================================================================== */
 
+static int is_alnum(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
 static int is_tchar(unsigned char c) {
-    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
-        return 1;
-    return c != 0 && strchr("!#$%&'*+-.^_`|~", c) != NULL;
+    return is_alnum(c) || (c != 0 && strchr("!#$%&'*+-.^_`|~", c) != NULL);
 }
 
 /* field-vchar / SP / HTAB, including obs-text */
@@ -121,12 +123,12 @@ static int hexval(unsigned char c) {
     return -1;
 }
 
-static int name_cmp(const unsigned char *name, size_t len, const char *lit, int us) {
+static int name_cmp(const unsigned char *name, size_t len, const char *lit, int sep) {
     size_t n = strlen(lit);
     if (len != n) return 0;
     for (size_t i = 0; i < n; i++) {
         unsigned char a = name[i], b = (unsigned char)lit[i];
-        if (us && a == '_') a = '-';
+        if (sep && !is_alnum(a)) a = '-';
         if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
         if (a != b) return 0;
     }
@@ -138,12 +140,21 @@ static int name_is(const unsigned char *name, size_t len, const char *lit) {
     return name_cmp(name, len, lit, 0);
 }
 
-/* Case-insensitive comparison that also treats '_' as '-', because
- * CGI/WSGI-style backends map both to '_' ("X_Forwarded_For" would otherwise
- * smuggle a spoofed HTTP_X_FORWARDED_FOR past the filter). Never used for
- * framing: backends do not read 'Content_Length' as Content-Length. */
+/* Case-insensitive comparison that treats every character other than a
+ * letter or digit as '-', because CGI/FastCGI/WSGI-style backends map each of
+ * them to '_' ("X_Forwarded_For" or "X.Forwarded.For" would otherwise smuggle
+ * a spoofed HTTP_X_FORWARDED_FOR past the filter). Never used for framing:
+ * backends do not read 'Content_Length' as Content-Length. */
 static int name_eq(const unsigned char *name, size_t len, const char *lit) {
     return name_cmp(name, len, lit, 1);
+}
+
+/* A name with separators other than '-' ("X_Forwarded_For"). */
+static int odd_spelling(const unsigned char *name, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (!is_alnum(name[i]) && name[i] != '-') return 1;
+    }
+    return 0;
 }
 
 /* Headers the proxy owns. */
@@ -416,11 +427,11 @@ static int process_head(pq_http_rewriter_t *rw, pq_rw_emit_fn emit, void *ctx) {
             /* Client-supplied values are dropped, unless the peer is a
              * trusted proxy whose forwarding headers are kept and extended.
              * X-Real-IP and X-PQ-* are always set by this proxy alone, and
-             * '_' spellings are always dropped: a load balancer maintains
-             * only the real names and passes "X_Forwarded_For" through
-             * from its client. */
+             * other spellings ("X_Forwarded_For", "X.Forwarded.For") are
+             * always dropped: a load balancer maintains only the real names
+             * and passes the others through from its client. */
             if (!rw->peer_trusted || mk == MH_REAL_IP || mk == MH_PQ ||
-                memchr(line, '_', nlen))
+                odd_spelling(line, nlen))
                 continue;
             if (mk == MH_XFF) {
                 if (vlen == 0) continue;

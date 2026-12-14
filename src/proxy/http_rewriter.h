@@ -8,7 +8,9 @@
  *
  *   - Client-supplied X-Forwarded-For / X-Forwarded-Proto / X-Forwarded-Host /
  *     X-Forwarded-Port / X-Real-IP / Forwarded and all X-PQ-* headers are
- *     removed, and authoritative values are appended. If the peer is a
+ *     removed (also when spelled with other separators, such as
+ *     X_Forwarded_For or X.Forwarded.For), and authoritative values are
+ *     appended. If the peer is a
  *     configured trusted proxy, its X-Forwarded-* and Forwarded headers are
  *     kept instead: the peer address is appended to X-Forwarded-For and
  *     X-Real-IP is resolved from the chain (see

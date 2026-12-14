@@ -89,12 +89,15 @@ TEST(test_strips_spoofed_headers) {
                      "X-Real-IP: 10.0.0.1\r\n"
                      "Forwarded: for=10.0.0.1\r\n"
                      "X_Forwarded_For: 10.9.9.9\r\n"
+                     "X.Forwarded.For: 10.9.9.8\r\n"
+                     "X~Real~IP: 10.9.9.7\r\n"
+                     "x.pq.kem: 10.9.9.6\r\n"
                      "X-Forwarded-Proto: http\r\n"
                      "Accept: */*\r\n\r\n", &g_a);
     ASSERT(rc == PQ_RW_OK);
     ASSERT(strstr(g_a.buf, "127.0.0.1") == NULL);
     ASSERT(strstr(g_a.buf, "10.0.0.1") == NULL);
-    ASSERT(strstr(g_a.buf, "10.9.9.9") == NULL);
+    ASSERT(strstr(g_a.buf, "10.9.9.") == NULL);     /* PRX-R7: any separator */
     ASSERT(strstr(g_a.buf, "X-Forwarded-Proto: http\r") == NULL);
     ASSERT(count_occurrences(g_a.buf, "X-Forwarded-For:") == 1);
     ASSERT(count_occurrences(g_a.buf, "X-PQ-KEM:") == 1);
@@ -656,6 +659,7 @@ TEST(test_forwarding_trusted_peer) {
         "X_Forwarded_For: 6.6.6.6\r\n"
         "X-Forwarded_For: 6.6.6.7\r\n"
         "X_Forwarded_Proto: http\r\n"
+        "X.Forwarded.For: 6.6.6.8\r\n"
         "x_forwarded_host: evil\r\n\r\n", &g_a) == PQ_RW_OK);
     ASSERT(strstr(g_a.buf, "6.6.6.") == NULL && strstr(g_a.buf, "evil") == NULL);
     ASSERT(strstr(g_a.buf, "X-Forwarded-For: 203.0.113.9, 10.0.0.5\r\n"
