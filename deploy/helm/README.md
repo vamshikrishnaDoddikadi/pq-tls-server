@@ -1,5 +1,10 @@
 # This directory contains the Helm chart for deploying PQ-TLS Server on Kubernetes.
 
+Chart version 0.3.0, appVersion 2.3.0. Changes in 0.3.0: a writable copy of
+the configuration (init container, `persistence.existingClaim`),
+`service.mgmtType` and `mgmtAllow`, the ingress hosts as `[mgmt] origin`,
+`serviceAccount.automount` defaults to false, numbers render as integers.
+
 ## Prerequisites
 
 - Kubernetes 1.22+
@@ -43,7 +48,9 @@ Set `tls.selfSigned=false` to require a real certificate (the chart then
 refuses to render without `existingTlsSecret` or `tls.cert`/`tls.key`).
 
 The one-time setup token for the dashboard's first-run wizard is in the pod
-log (`kubectl logs deploy/<release>-pq-tls-server`).
+log (`kubectl logs deploy/<release>-pq-tls-server`). The account is saved in
+the pod's writable copy of the configuration (see [Management
+port](#management-port)).
 
 ## Configuration
 
@@ -134,25 +141,43 @@ API), not the TLS proxy; the chart refuses an ingress without `tls` unless
 Service (port 8443; `<release>-pq-tls-server` is the chart's full name unless
 the release name already contains `pq-tls-server`).
 
-> `service.type` applies to both Services, the TLS one and the management one
-> (`-mgmt`). Setting it to `LoadBalancer` or `NodePort` to publish the proxy
-> also publishes the plain-HTTP dashboard; keep `ClusterIP` and publish the
-> proxy another way, or block the management port with a NetworkPolicy.
+The chart writes `origin = https://<host>` (`http://` without `ingress.tls`)
+into `[mgmt]` for every ingress host: the dashboard answers logins and
+anonymous API requests only for those names, IP addresses and `localhost`
+(`kubectl port-forward` to `localhost` works).
+
+> `service.type` applies to the TLS Service only. The management Service
+> (`-mgmt`) uses `service.mgmtType` (default `ClusterIP`), so publishing the
+> proxy with `LoadBalancer` or `NodePort` does not publish the plain-HTTP
+> dashboard.
 
 ### Management port
 
 The management port (9090: dashboard, API, `/health`, `/metrics`) is plain
 HTTP. The chart sets `[mgmt] bind = 0.0.0.0` so the probes, the `-mgmt`
-Service and the ServiceMonitor reach it. `acl` covers only the TLS port, and
-the chart has no value for `[mgmt] allow`, so restrict the management port
-with a NetworkPolicy (the chart does not ship one).
+Service and the ServiceMonitor reach it. `acl` covers only the TLS port.
+`mgmtAllow` (IPs/CIDRs, rendered as `[mgmt] allow`) restricts the management
+port, the probes and ServiceMonitor included, so list the node addresses and
+the Prometheus pods. Or use a NetworkPolicy (the chart does not ship one).
+
+An init container copies the rendered ConfigMap into the volume `state` at
+`/var/lib/pq-tls-server` when it holds no config yet, and the server runs with
+that copy (the root file system stays read-only). The setup wizard's admin
+account and the UI settings are saved there, and certificates made in the
+dashboard go to `/var/lib/pq-tls-server/certs`. With the default emptyDir they
+last as long as the pod: a new pod after `helm upgrade`, a rollout or
+rescheduling asks for the setup token again. With `persistence.existingClaim`
+(a PersistentVolumeClaim you create; ReadWriteOnce means one replica) they
+survive new pods, but the chart's configuration is then copied only on the
+first start, so later value changes apply after you delete
+`pq-tls-server.conf` on the volume.
 
 Dashboard logins and settings changed in the UI are per pod: use one replica
-for the dashboard or session affinity. The configuration is a read-only
-ConfigMap, so an admin account created in the setup wizard and settings saved
-in the UI do not survive a pod restart; put `admin_user` / `admin_pass_hash`
-into the configuration yourself if you need a lasting account (the chart has
-no value for them).
+for the dashboard or session affinity.
+
+The ServiceAccount token is not mounted (`serviceAccount.automount: false`);
+the server does not use the Kubernetes API. With `serviceAccount.create=false`
+the chart renders no ServiceAccount.
 
 ### Certificates
 

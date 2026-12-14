@@ -46,7 +46,7 @@ This is a cryptographic project. If you discover:
 - Timing side channels in PQ algorithm implementations
 - Weaknesses in the hybrid combiner (X25519MLKEM768)
 - Issues in session management or key material handling
-- Flaws in the crypto-agility policy engine
+- Flaws in the TLS group policy (`require_pq`, `[tls] groups`) or the crypto-agility registry
 
 Please report them immediately.
 
