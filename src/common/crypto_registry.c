@@ -567,6 +567,17 @@ size_t pq_registry_list_sigs(const pq_registry_t *reg,
     return n;
 }
 
+size_t pq_registry_unavailable(const pq_registry_t *reg, const char **names, size_t max)
+{
+    if (!reg || !names) return 0;
+    size_t n = 0;
+    for (size_t i = 0; i < reg->kem_count && n < max; i++)
+        if (!reg->kems[i]->is_available()) names[n++] = reg->kems[i]->name();
+    for (size_t i = 0; i < reg->sig_count && n < max; i++)
+        if (!reg->sigs[i]->is_available()) names[n++] = reg->sigs[i]->name();
+    return n;
+}
+
 size_t pq_registry_list_hybrids(const pq_registry_t *reg,
                                  const pq_hybrid_kem_t **out, size_t max)
 {

@@ -227,6 +227,14 @@ size_t pq_registry_list_sigs(const pq_registry_t *reg,
                               const pq_sig_provider_t **out, size_t max);
 
 /**
+ * @brief Providers whose is_available() is false: for the built-ins, the
+ *        ones that failed their self test (run at registration)
+ * @param names  Output: provider names (static strings), KEMs first
+ * @return Number of names written
+ */
+size_t pq_registry_unavailable(const pq_registry_t *reg, const char **names, size_t max);
+
+/**
  * @brief Get all registered hybrid KEM pairs
  */
 size_t pq_registry_list_hybrids(const pq_registry_t *reg,

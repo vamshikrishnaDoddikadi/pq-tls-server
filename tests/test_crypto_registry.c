@@ -698,6 +698,23 @@ TEST(registry_rejects_invalid_providers)
     pq_registry_destroy(reg);
 }
 
+static bool no(void) { return false; }
+
+/* CB-11: providers that fail their self test are listed (the server logs
+ * them at ERROR and /api/algorithms shows them) */
+TEST(registry_unavailable)
+{
+    pq_registry_t *reg = pq_registry_create();
+    assert(pq_registry_register_builtins(reg) == PQ_SUCCESS);
+    const char *names[8];
+    assert(pq_registry_unavailable(reg, names, 8) == 0);
+    pq_kem_provider_t broken = { ok_name, ok_md, nop_kg, nop_enc, nop_dec, no, NULL };
+    assert(pq_registry_register_kem(reg, &broken) == PQ_SUCCESS);
+    assert(pq_registry_unavailable(reg, names, 8) == 1 && strcmp(names[0], "OK-KEM") == 0);
+    assert(pq_registry_unavailable(reg, names, 0) == 0);
+    pq_registry_destroy(reg);
+}
+
 TEST(registry_duplicate_registration)
 {
     pq_registry_t *reg = pq_registry_create();
@@ -975,6 +992,7 @@ int main(void)
     RUN(registry_to_json);
     RUN(registry_duplicate_registration);
     RUN(registry_rejects_invalid_providers);
+    RUN(registry_unavailable);
     RUN(hqc_plugin_descriptor);
 
     printf("\n[Plugin loader]\n");

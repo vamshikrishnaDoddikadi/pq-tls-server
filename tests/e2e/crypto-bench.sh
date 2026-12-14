@@ -2,6 +2,7 @@
 # =========================================================================
 # End-to-end tests of the crypto-agility promises against a running server:
 #   - /api/algorithms reports what TLS really offers (groups, require_pq)
+#     and the registry providers that failed their start-up self test
 #   - the negotiation audit log is fed by real TLS handshakes and readable
 #     only with authentication (/api/algorithms/negotiations)
 #   - `benchmark`, `agility` and bench_runner: machine-readable output,
@@ -9,7 +10,7 @@
 #   - the plugin loader refuses untrusted plugin files and paths (bench_runner -p)
 #
 # Usage: tests/e2e/crypto-bench.sh [path/to/pq-tls-server] [path/to/bench_runner]
-#   Ports: E2E_PORT (default 25640, uses PORT..PORT+3) and E2E_BACKEND_PORT
+#   Ports: E2E_PORT (default 25640, uses PORT..PORT+5) and E2E_BACKEND_PORT
 #   (default 25660).  bench_runner defaults to the server's directory; the
 #   loader checks also need <build>/test-plugins/good.so (built by CMake).
 #
@@ -262,6 +263,34 @@ PY
         'grep -q "^refused 1 True" "$WORK/neg-pq.txt"'
 else
     skip "--require-pq audit checks (no PQ-capable openssl CLI)"
+fi
+
+# --- start-up self tests (CB-11) ---------------------------------------------------
+echo "== start-up self tests"
+if command -v cc >/dev/null 2>&1; then
+    # A liboqs whose ML-DSA signing fails: the registry self tests must
+    # report it (ERROR log line, /api/algorithms), and TLS keeps working.
+    printf '%s\n' '#include <stddef.h>' '#include <stdint.h>' \
+        'int OQS_SIG_sign(void *s, uint8_t *g, size_t *l, const uint8_t *m, size_t n, const uint8_t *k)' \
+        '{ (void)s; (void)g; (void)l; (void)m; (void)n; (void)k; return -1; }' >"$WORK/failsign.c"
+    cc -shared -fPIC -o "$WORK/failsign.so" "$WORK/failsign.c"
+    write_conf "$WORK/st.conf" $((PORT + 4)) $((PORT + 5)) "X25519" false
+    LD_PRELOAD="$WORK/failsign.so" ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}verify_asan_link_order=0" \
+        "$BIN" --config "$WORK/st.conf" >"$WORK/st.log" 2>&1 &
+    ST_PID=$!
+    PIDS+=($ST_PID)
+    wait_port $((PORT + 5)) && wait_port $((PORT + 4))
+    check "failed provider self tests logged at ERROR" \
+        'grep -q "\[ERROR\].*self test failed for ML-DSA-44, ML-DSA-65, ML-DSA-87" "$WORK/st.log"'
+    curl -s "http://127.0.0.1:$((PORT + 5))/api/algorithms" >"$WORK/st.json"
+    check "/api/algorithms lists them in self_test_failures and as unavailable" \
+        'python3 -I -c "import json,sys; d=json.load(open(sys.argv[1])); a={p[\"name\"]: p[\"available\"] for p in d[\"sig_providers\"]}; sys.exit(d[\"self_test_failures\"] != [\"ML-DSA-44\", \"ML-DSA-65\", \"ML-DSA-87\"] or a.get(\"ML-DSA-65\") or not a.get(\"Ed25519\"))" "$WORK/st.json"'
+    check "TLS still works (the registry is not used by TLS)" 'handshake $((PORT + 4)) X25519'
+    kill "$ST_PID" 2>/dev/null
+    check "no self-test failure on the normal server" \
+        'python3 -I -c "import json,sys; sys.exit(json.load(open(sys.argv[1]))[\"self_test_failures\"] != [])" "$WORK/alg.json" && ! grep -q "self test failed" "$WORK/hybrid.log"'
+else
+    skip "start-up self test checks (no C compiler for the liboqs shim)"
 fi
 
 # --- benchmark subcommand ----------------------------------------------------------
