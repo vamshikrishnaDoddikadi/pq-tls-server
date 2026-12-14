@@ -390,9 +390,18 @@ From the fixers' notes; none of these is covered by a test that would fail:
 
 - There is no ThreadSanitizer job in CI. The management API's change lock
   is guarded only by a TSan run: without the lock the Release suites still
-  pass (the visible symptoms had other causes, fixed separately). No TSan run
-  was made on the merged final tree; on the management API branch the race
-  scenarios gave 0 reports.
+  pass (the visible symptoms had other causes, fixed separately). On the
+  management API branch the race scenarios gave 0 reports. A two-minute TSan
+  stress run of the final tree (PQ and classical TLS clients, SIGHUP every
+  0.3 s, concurrent saves of every API section, TLS reloads from the API,
+  metrics and stream clients) gave 7 reports, all of one kind: the reload's
+  `SSL_CTX_free()` of the previous context against earlier reads, by
+  connection threads that had already ended, of strings owned by that
+  context. Every connection holds its own reference to the context
+  (`SSL_new()` takes one); OpenSSL counts it with atomics inside the
+  uninstrumented library, which TSan cannot see. No report had both accesses
+  in project code, and the server answered TLS, `/metrics` and the API at the
+  end of the run and exited cleanly on SIGTERM.
 - Logins (PBKDF2, 600000 iterations, about 0.3 s) run under the same lock as
   configuration changes, so a login flood from many addresses against an
   exposed management port can slow saves. The port binds 127.0.0.1 by
