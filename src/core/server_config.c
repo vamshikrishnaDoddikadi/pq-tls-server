@@ -855,7 +855,7 @@ void pq_server_config_print(const pq_server_config_t *cfg) {
     printf("  Log level:    %d\n", cfg->log_level);
     printf("  JSON logging: %s\n", cfg->json_logging ? "yes" : "no");
     if (cfg->rate_limit_per_ip > 0)
-        printf("  Rate limit:   %d/s per IP (burst %d)\n",
+        printf("  Rate limit:   %d/s per IPv4 address or IPv6 /64 (burst %d)\n",
                cfg->rate_limit_per_ip, cfg->rate_limit_burst);
     if (cfg->acl_mode != PQ_ACL_MODE_DISABLED)
         printf("  ACL:          %s (%d entries)\n",

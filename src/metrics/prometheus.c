@@ -93,7 +93,7 @@ int pq_prometheus_format(const pq_conn_manager_t *mgr, char *buf, size_t len) {
         "# TYPE pqtls_acl_denied_total counter\n"
         "pqtls_acl_denied_total %ld\n"
         "\n"
-        "# HELP pqtls_rate_limited_total Connections refused by the per-IP rate limiter\n"
+        "# HELP pqtls_rate_limited_total Connections refused by the rate limiter (per IPv4 address or IPv6 /64)\n"
         "# TYPE pqtls_rate_limited_total counter\n"
         "pqtls_rate_limited_total %ld\n"
         "\n"

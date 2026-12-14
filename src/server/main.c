@@ -232,7 +232,8 @@ static void print_help(const char *prog) {
     printf("  -P, --pid-file FILE  Write the process id to FILE (for kill -HUP $(cat FILE))\n");
     printf("  -H, --health-port N  Dashboard/metrics HTTP port (0 = off)\n");
     printf("      --mgmt-bind ADDR Address of the dashboard/metrics port (default 127.0.0.1)\n");
-    printf("  -R, --rate-limit N   Max connections per second per IP\n");
+    printf("  -R, --rate-limit N   Max new connections per second per IPv4 address or\n");
+    printf("                       IPv6 /64\n");
     printf("  -S, --session-cache  TLS session cache size (default: 20000)\n");
     printf("  -V, --version        Show the version and exit\n");
     printf("  -h, --help           Show this help\n");
