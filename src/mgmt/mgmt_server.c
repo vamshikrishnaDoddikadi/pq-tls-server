@@ -46,11 +46,11 @@ static char g_config_path[2048] = {0};
 
 /* The dashboard builds some markup with inline event handlers, hence
  * 'unsafe-inline' for scripts; everything else is locked to this origin
- * (plus Google Fonts), and framing / plugins / foreign form targets are
- * refused. */
+ * (all assets, Chart.js included, are embedded; fonts are system fonts),
+ * and framing / plugins / foreign form targets are refused. */
 #define MGMT_CSP "default-src 'self'; script-src 'self' 'unsafe-inline'; " \
-                 "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " \
-                 "font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; " \
+                 "style-src 'self' 'unsafe-inline'; " \
+                 "font-src 'self'; img-src 'self' data:; " \
                  "connect-src 'self'; object-src 'none'; base-uri 'none'; " \
                  "form-action 'self'; frame-ancestors 'none'"
 
@@ -383,8 +383,11 @@ static void handle_request(int fd, pq_conn_manager_t *mgr, pq_server_config_t *c
             return;
         }
 
-        /* SPA fallback: serve index.html for unrecognized paths */
-        if (serve_static(fd, "/")) {
+        /* SPA fallback: serve index.html for unrecognized paths, but not
+         * for a missing file (last segment has an extension): HTML in place
+         * of a script or stylesheet only hides the error. */
+        const char *last = strrchr(clean_path, '/');
+        if (!strchr(last ? last : clean_path, '.') && serve_static(fd, "/")) {
             close(fd);
             return;
         }
