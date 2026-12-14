@@ -187,7 +187,7 @@ void pq_conn_manager_config_unlock(pq_conn_manager_t *mgr) {
 /* Providers                                                                */
 /* ======================================================================== */
 
-static void setup_oqs_provider_path(void) {
+void pq_setup_oqs_provider_path(void) {
     const char *existing = getenv("OPENSSL_MODULES");
     if (existing) {
         char check[PATH_MAX];
@@ -278,7 +278,7 @@ static int load_providers(pq_conn_manager_t *mgr) {
     }
 
     if (need_oqs) {
-        setup_oqs_provider_path();
+        pq_setup_oqs_provider_path();
         mgr->oqs_provider = OSSL_PROVIDER_load(NULL, "oqsprovider");
         ERR_clear_error();
         if (mgr->oqs_provider) {
@@ -1040,6 +1040,8 @@ static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
             atomic_fetch_add(&mgr->rejected_non_pq, 1);
             LOG_WARN(mgr, "Rejected %s:%u: no post-quantum key exchange offered (--require-pq)",
                      conn.client_addr, conn.client_port);
+            pq_registry_log_tls_handshake(mgr->crypto_registry, ssl, conn.client_addr,
+                                          conn.client_port, "none", false, false);   /* audit log */
         } else {
             LOG_INFO(mgr, "TLS handshake failed from %s:%u: %s",
                      conn.client_addr, conn.client_port, err_buf);
@@ -1368,16 +1370,25 @@ pq_conn_manager_t* pq_conn_manager_create(const pq_server_config_t *cfg) {
     }
     mgr->free_top = mgr->slot_count;
 
-    /* Crypto-agility registry */
+    /* Crypto-agility registry: catalogue for /api/algorithms, negotiation
+     * audit log, benchmarks.  TLS does not use its providers, so a failed
+     * provider self test is reported, not fatal. */
     mgr->crypto_registry = pq_registry_create();
     if (mgr->crypto_registry) {
         pq_registry_register_builtins(mgr->crypto_registry);
-        pq_crypto_policy_t pol = *pq_registry_get_policy(mgr->crypto_registry);
-        pol.allow_classical_only = !cfg->require_pq;    /* --require-pq */
-        pq_registry_set_policy(mgr->crypto_registry, &pol);
-        LOG_INFO(mgr, "Crypto-agility: registered %zu KEMs, %zu SIGs",
+        const char *bad[PQ_REGISTRY_MAX_KEM_PROVIDERS + PQ_REGISTRY_MAX_SIG_PROVIDERS];
+        size_t nbad = pq_registry_unavailable(mgr->crypto_registry, bad,
+                                              sizeof(bad) / sizeof(bad[0]));
+        char list[512] = "";
+        for (size_t i = 0, off = 0; i < nbad && off < sizeof(list); i++)
+            off += (size_t)snprintf(list + off, sizeof(list) - off, "%s%s", i ? ", " : "", bad[i]);
+        if (nbad)
+            LOG_ERROR(mgr, "Crypto-agility: start-up self test failed for %s; reported as "
+                      "unavailable in /api/algorithms and skipped by the registry benchmarks "
+                      "(TLS does not use these providers)", list);
+        LOG_INFO(mgr, "Crypto-agility: registered %zu KEMs, %zu SIGs, %zu failed the self test",
                  pq_registry_kem_count(mgr->crypto_registry),
-                 pq_registry_sig_count(mgr->crypto_registry));
+                 pq_registry_sig_count(mgr->crypto_registry), nbad);
     }
 
     if (load_providers(mgr) != 0) goto fail;

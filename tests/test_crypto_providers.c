@@ -132,7 +132,26 @@ static void test_sig_providers(void) {
         }
         free(pk); free(sk); free(sig);
     }
-    if (g_failures == before) PASS("signature providers (Ed25519 sign with sig_len=0 input)");
+
+    /* CB-01: Ed25519's sk is seed || public key.  Signing with a public half
+     * that does not belong to the seed gives the same R with a different S,
+     * which reveals the private scalar: sign() must refuse it. */
+    {
+        const pq_sig_provider_t *ed = pq_sig_provider_ed25519();
+        uint8_t pk[32], sk[64], pk2[32], sk2[64], bad[64], sig[64];
+        size_t sl = 0;
+        CHECK(ed->keygen(pk, sk) == PQ_SUCCESS && ed->keygen(pk2, sk2) == PQ_SUCCESS);
+        memcpy(bad, sk, 32);
+        memcpy(bad + 32, pk2, 32);
+        CHECK(ed->sign(bad, msg, sizeof(msg) - 1, sig, &sl) != PQ_SUCCESS);
+        memcpy(bad + 32, pk, 32);           /* one flipped bit of the right key */
+        bad[63] ^= 0x80;
+        CHECK(ed->sign(bad, msg, sizeof(msg) - 1, sig, &sl) != PQ_SUCCESS);
+        CHECK(ed->sign(sk, msg, sizeof(msg) - 1, sig, &sl) == PQ_SUCCESS);
+        CHECK(ed->verify(pk, msg, sizeof(msg) - 1, sig, sl) == PQ_SUCCESS);
+    }
+    if (g_failures == before)
+        PASS("signature providers (Ed25519 sign with sig_len=0 input, mismatched public half refused)");
 }
 
 /* ------------------------------------------------------------------------ */
@@ -375,6 +394,24 @@ static void test_combiners(void) {
     }
     l3 = 16;
     CHECK(kdf->combine(a, 32, b, 32, o3, &l3, NULL, 0) == PQ_ERR_BUFFER_TOO_SMALL);
+    {
+        /* CB-10 known answers, computed with Python's hmac/hashlib (RFC 5869):
+         * HKDF-SHA256(salt = none, IKM = I2OSP(32,2) || a || I2OSP(32,2) || b,
+         * info = "pq-tls-kdf-concat-v3" || I2OSP(len(ctx),2) || ctx, L = 32) */
+        static const char *want[2] = {
+            "3e0042e95cc3b50fb6a86f7a29251d5233316ee9f92ea868021822690cdac787",   /* ctx "" */
+            "b74b8452b3d375ed55e076446b22bf9ac31989344d8613ee4ad07dd9b4df5da6",   /* 00..1f */
+        };
+        uint8_t ctx[32], k[32];
+        char hex[65];
+        for (int i = 0; i < 32; i++) ctx[i] = (uint8_t)i;
+        for (int v = 0; v < 2; v++) {
+            size_t kl = sizeof(k);
+            CHECK(kdf->combine(a, 32, b, 32, k, &kl, v ? ctx : NULL, v ? 32 : 0) == PQ_SUCCESS);
+            pq_bytes_to_hex(k, 32, hex);
+            CHECK(kl == 32 && strcmp(hex, want[v]) == 0);
+        }
+    }
 
     /* XOR combiner is flagged as deprecated/insecure */
     CHECK(strstr(pq_combiner_xor()->name, "insecure") != NULL);
@@ -398,7 +435,7 @@ static void test_combiners(void) {
                                       label, PQ_XWING_LABEL_BYTES, out) != PQ_SUCCESS);
     }
 
-    if (g_failures == before) PASS("combiners (KDF-Concat transcript binding, X-Wing-style, XOR flagged)");
+    if (g_failures == before) PASS("combiners (KDF-Concat known answers + transcript binding, X-Wing-style, XOR flagged)");
 }
 
 /* ------------------------------------------------------------------------ */

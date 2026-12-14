@@ -2,14 +2,15 @@
 # =========================================================================
 # End-to-end tests of the crypto-agility promises against a running server:
 #   - /api/algorithms reports what TLS really offers (groups, require_pq)
+#     and the registry providers that failed their start-up self test
 #   - the negotiation audit log is fed by real TLS handshakes and readable
 #     only with authentication (/api/algorithms/negotiations)
 #   - `benchmark`, `agility` and bench_runner: machine-readable output,
 #     strict argument checking, failures reported with a non-zero exit
-#   - the plugin loader refuses untrusted plugin files (bench_runner -p)
+#   - the plugin loader refuses untrusted plugin files and paths (bench_runner -p)
 #
 # Usage: tests/e2e/crypto-bench.sh [path/to/pq-tls-server] [path/to/bench_runner]
-#   Ports: E2E_PORT (default 25640, uses PORT..PORT+3) and E2E_BACKEND_PORT
+#   Ports: E2E_PORT (default 25640, uses PORT..PORT+5) and E2E_BACKEND_PORT
 #   (default 25660).  bench_runner defaults to the server's directory; the
 #   loader checks also need <build>/test-plugins/good.so (built by CMake).
 #
@@ -227,12 +228,14 @@ for g in want:
     ok = (e["client"].startswith("127.0.0.1:") and e["protocol"] == "TLSv1.3"
           and e["accepted"] and e["cipher"].startswith("TLS_")
           and e["pq"] == ("MLKEM" in g) and e["hybrid"] == ("MLKEM" in g)
-          and e["time"].endswith("Z") and e["client_groups"] != "")
+          and e["time"].endswith("Z")
+          # the client offered only g: its name, not a hex code (CB-02)
+          and e["client_groups"].lower() == alias.get(g, g).lower())
     print("entry", g, "ok" if ok else "bad:" + json.dumps(e))
 print("returned", d["returned"], "recorded", d["recorded"], "capacity", d["capacity"])
 PY
 for g in "${GROUPS_DONE[@]}"; do
-    check "handshake with $g recorded (client, group, pq flag, cipher, protocol, time)" \
+    check "handshake with $g recorded (client, group, pq flag, cipher, protocol, time, offered group names)" \
         'grep -q "^entry $g ok" "$WORK/neg.txt"'
 done
 curl -s "${AUTH[@]}" "$API/api/algorithms/negotiations?limit=2" >"$WORK/neg2.json"
@@ -249,10 +252,49 @@ if [ "$HAVE_PQ" = 1 ]; then
         python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("token",""))' 2>/dev/null)
     sleep 0.3
     curl -s -H "Authorization: Bearer $PQ_TOKEN" "$PQ_API/api/algorithms/negotiations" >"$WORK/neg-pq.json"
-    check "--require-pq server logged only PQ negotiations" \
-        'python3 -I -c "import json,sys; e=json.load(open(sys.argv[1]))[\"entries\"]; sys.exit(not e or not all(x[\"pq\"] and x[\"accepted\"] for x in e))" "$WORK/neg-pq.json"'
+    py "$WORK/neg-pq.json" >"$WORK/neg-pq.txt" <<'PY'
+import json, sys
+e = json.load(open(sys.argv[1]))["entries"]
+acc = [x for x in e if x["accepted"]]
+ref = [x for x in e if not x["accepted"]]
+print("accepted_pq", bool(acc) and all(x["pq"] and x["group"] == "X25519MLKEM768" for x in acc))
+print("refused", len(ref), all(x["group"] == "none" and not x["pq"] and not x["hybrid"]
+                               and x["client_groups"] == "x25519"
+                               and x["client"].startswith("127.0.0.1:") for x in ref))
+PY
+    check "--require-pq server: accepted handshakes are all PQ" 'grep -q "^accepted_pq True" "$WORK/neg-pq.txt"'
+    check "--require-pq refusal recorded (accepted false, group none, client offered x25519) (E9)" \
+        'grep -q "^refused 1 True" "$WORK/neg-pq.txt"'
 else
     skip "--require-pq audit checks (no PQ-capable openssl CLI)"
+fi
+
+# --- start-up self tests (CB-11) ---------------------------------------------------
+echo "== start-up self tests"
+if command -v cc >/dev/null 2>&1; then
+    # A liboqs whose ML-DSA signing fails: the registry self tests must
+    # report it (ERROR log line, /api/algorithms), and TLS keeps working.
+    printf '%s\n' '#include <stddef.h>' '#include <stdint.h>' \
+        'int OQS_SIG_sign(void *s, uint8_t *g, size_t *l, const uint8_t *m, size_t n, const uint8_t *k)' \
+        '{ (void)s; (void)g; (void)l; (void)m; (void)n; (void)k; return -1; }' >"$WORK/failsign.c"
+    cc -shared -fPIC -o "$WORK/failsign.so" "$WORK/failsign.c"
+    write_conf "$WORK/st.conf" $((PORT + 4)) $((PORT + 5)) "X25519" false
+    LD_PRELOAD="$WORK/failsign.so" ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}verify_asan_link_order=0" \
+        "$BIN" --config "$WORK/st.conf" >"$WORK/st.log" 2>&1 &
+    ST_PID=$!
+    PIDS+=($ST_PID)
+    wait_port $((PORT + 5)) && wait_port $((PORT + 4))
+    check "failed provider self tests logged at ERROR" \
+        'grep -q "\[ERROR\].*self test failed for ML-DSA-44, ML-DSA-65, ML-DSA-87" "$WORK/st.log"'
+    curl -s "http://127.0.0.1:$((PORT + 5))/api/algorithms" >"$WORK/st.json"
+    check "/api/algorithms lists them in self_test_failures and as unavailable" \
+        'python3 -I -c "import json,sys; d=json.load(open(sys.argv[1])); a={p[\"name\"]: p[\"available\"] for p in d[\"sig_providers\"]}; sys.exit(d[\"self_test_failures\"] != [\"ML-DSA-44\", \"ML-DSA-65\", \"ML-DSA-87\"] or a.get(\"ML-DSA-65\") or not a.get(\"Ed25519\"))" "$WORK/st.json"'
+    check "TLS still works (the registry is not used by TLS)" 'handshake $((PORT + 4)) X25519'
+    kill "$ST_PID" 2>/dev/null
+    check "no self-test failure on the normal server" \
+        'python3 -I -c "import json,sys; sys.exit(json.load(open(sys.argv[1]))[\"self_test_failures\"] != [])" "$WORK/alg.json" && ! grep -q "self test failed" "$WORK/hybrid.log"'
+else
+    skip "start-up self test checks (no C compiler for the liboqs shim)"
 fi
 
 # --- benchmark subcommand ----------------------------------------------------------
@@ -274,6 +316,8 @@ print("plausible", all(0.1 < r["median_us"] < 100000 and r["min_us"] <= r["media
 print("impl", sorted({r["implementation"] for r in d["results"]}))
 print("kex", d["tls_key_exchange"])
 print("handshake", [r["algorithm"] for r in d["results"] if r["op"] == "handshake"])
+print("pqimpl", sorted({r["implementation"] for r in d["results"] if r["op"] != "handshake"
+                        and r["algorithm"] in ("ML-KEM-768", "X25519MLKEM768")}))
 PY
 for alg in X25519 P-256 ML-KEM-512 ML-KEM-768 ML-KEM-1024 X25519MLKEM768 SecP256r1MLKEM768 ML-DSA-44 ML-DSA-65 Ed25519; do
     check "benchmark covers $alg" 'grep -q "^alg $alg True" "$WORK/b.txt"'
@@ -283,6 +327,13 @@ check "results labelled with the implementation measured" 'grep -q "^impl \[.*op
 if grep -q "^kex OpenSSL native" "$WORK/b.txt"; then
     check "OpenSSL >= 3.5: ML-KEM measured with OpenSSL (what TLS uses)" \
         'python3 -I -c "import json,sys; r=[x for x in json.load(open(sys.argv[1]))[\"results\"] if x[\"algorithm\"]==\"ML-KEM-768\"]; sys.exit(not r or any(x[\"implementation\"]!=\"openssl\" for x in r))" "$WORK/b.json"'
+fi
+# CB-09/PKG-R5: whenever the server can negotiate PQ groups, the benchmark
+# (same binary, same provider discovery, oqs-provider on OpenSSL < 3.5)
+# times them through EVP and runs the PQ handshakes.
+if python3 -I -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1]))["tls"]["pq_available"])' "$WORK/alg.json"; then
+    check "PQ groups available to TLS: ML-KEM-768 / X25519MLKEM768 timed through OpenSSL EVP, provider named" \
+        'grep -qE "^pqimpl \[(.openssl.|.oqs-provider.)\]$" "$WORK/b.txt"'
     check "TLS 1.3 handshakes timed per group incl. X25519MLKEM768" 'grep -q "^handshake .*X25519MLKEM768" "$WORK/b.txt"'
 fi
 
@@ -293,9 +344,28 @@ check "CSV: header on line 1, rectangular" \
 "$BIN" benchmark --iterations 10 --handshakes 0 --impl all --format csv >"$WORK/ball.csv" 2>/dev/null; rc=$?
 check "--impl all reports liboqs (registry) and OpenSSL rows" \
     '[ $rc -eq 0 ] && grep -q ",registry:liboqs$" "$WORK/ball.csv" && grep -q ",openssl$" "$WORK/ball.csv"'
-"$BIN" benchmark --iterations 10 --handshakes 0 >"$WORK/b.tab" 2>/dev/null
-check "warm-up: first row's median below 3x its minimum (10 iterations)" \
-    'awk "/ keygen /{ exit !(\$4 < 3*\$8) }" "$WORK/b.tab"'
+# CB-06: warm-up iterations must be discarded.  A shim makes the first
+# three EVP_PKEY_generate() calls the benchmark makes take 30 ms (the X25519
+# probe and its first iteration: a cold start that cannot be missed).  With
+# --iterations 10 the default warm-up (5) must drop them; --warmup 0 shows
+# that the check can see them.
+if command -v cc >/dev/null 2>&1; then
+    printf '%s\n' '#define _GNU_SOURCE' '#include <dlfcn.h>' '#include <unistd.h>' \
+        'int EVP_PKEY_generate(void *c, void **k) {' \
+        '    static int calls; int (*real)(void *, void **) = (int (*)(void *, void **))dlsym(RTLD_NEXT, "EVP_PKEY_generate");' \
+        '    if (calls++ < 3) usleep(30000);' '    return real(c, k); }' >"$WORK/slowgen.c"
+    cc -shared -fPIC -o "$WORK/slowgen.so" "$WORK/slowgen.c" -ldl
+    slow_max() {   # ARGS... -> max_us of the X25519 keygen row
+        LD_PRELOAD="$WORK/slowgen.so" ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}verify_asan_link_order=0" \
+            "$BIN" benchmark --impl openssl --iterations 10 --handshakes 0 --format json "$@" 2>/dev/null |
+            python3 -I -c 'import json,sys; print([r["max_us"] for r in json.load(sys.stdin)["results"] if r["operation"]=="X25519 keygen"][0])' 2>/dev/null
+    }
+    m_warm=$(slow_max); m_cold=$(slow_max --warmup 0)
+    check "warm-up discards a cold start (max ${m_warm:-?} us; without warm-up ${m_cold:-?} us)" \
+        'python3 -I -c "import sys; w,c=float(sys.argv[1]),float(sys.argv[2]); sys.exit(not (w < 10000 and c >= 25000))" "${m_warm:-1e9}" "${m_cold:-0}"'
+else
+    skip "warm-up check (no C compiler for the shim)"
+fi
 
 echo "== argument validation"
 for a in 0 -5 abc 10abc 4294967297 1e3 ""; do
@@ -340,15 +410,26 @@ if [ -x "$RUNNER" ]; then
         mkdir -p "$WORK/plugins"
         chmod 0755 "$WORK/plugins"
         cp "$PLUGIN_SRC" "$WORK/plugins/toy.so" && chmod 0644 "$WORK/plugins/toy.so"
-        "$RUNNER" -n 3 -w 0 -r 1 -p "$WORK/plugins" -a TOY-KEM-1 >"$WORK/o" 2>&1; rc=$?
+        "$RUNNER" -n 3 -w 0 -r 1 -p "$WORK/plugins/toy.so" -a TOY-KEM-1 >"$WORK/o" 2>&1; rc=$?
         check "trusted plugin loads and is benchmarked" '[ $rc -eq 0 ] && grep -q "Loaded 1 plugins" "$WORK/o" && grep -q "TOY-KEM-1" "$WORK/o"'
-        chmod 0666 "$WORK/plugins/toy.so"
-        "$RUNNER" -n 3 -w 0 -r 1 -p "$WORK/plugins" -a TOY-KEM-1 >"$WORK/o" 2>&1; rc=$?
-        check "world-writable plugin refused" '[ $rc -ne 0 ] && grep -q "Loaded 0 plugins" "$WORK/o" && grep -q "world-writable" "$WORK/o"'
-        chmod 0644 "$WORK/plugins/toy.so"; chmod 0777 "$WORK/plugins"
         "$RUNNER" -n 3 -w 0 -r 1 -p "$WORK/plugins" >"$WORK/o" 2>&1; rc=$?
-        check "world-writable plugin directory refused" '[ $rc -ne 0 ] && grep -q "refusing plugin directory" "$WORK/o"'
+        check "a directory is refused (only named plugin files load)" '[ $rc -ne 0 ] && ! grep -q "Loaded" "$WORK/o"'
+        chmod 0666 "$WORK/plugins/toy.so"
+        "$RUNNER" -n 3 -w 0 -r 1 -p "$WORK/plugins/toy.so" -a TOY-KEM-1 >"$WORK/o" 2>&1; rc=$?
+        check "world-writable plugin refused" '[ $rc -ne 0 ] && ! grep -q "Loaded" "$WORK/o" && grep -q "world-writable" "$WORK/o"'
+        chmod 0644 "$WORK/plugins/toy.so"; chmod 0777 "$WORK/plugins"
+        "$RUNNER" -n 3 -w 0 -r 1 -p "$WORK/plugins/toy.so" >"$WORK/o" 2>&1; rc=$?
+        check "plugin in a world-writable directory refused" '[ $rc -ne 0 ] && grep -q "writable by other users" "$WORK/o"'
         chmod 0755 "$WORK/plugins"
+        # CB-04: a group-writable directory on the way (here holding a
+        # symbolic link) lets other users redirect the load
+        mkdir -p "$WORK/gw/sub" && chmod 0775 "$WORK/gw"
+        cp "$WORK/plugins/toy.so" "$WORK/gw/sub/toy.so"
+        "$RUNNER" -n 3 -w 0 -r 1 -p "$WORK/gw/sub/toy.so" >"$WORK/o" 2>&1; rc=$?
+        check "plugin below a group-writable ancestor refused" '[ $rc -ne 0 ] && grep -q "directory $WORK/gw is writable by other users" "$WORK/o"'
+        ln -s "$WORK/plugins" "$WORK/gw/link"
+        "$RUNNER" -n 3 -w 0 -r 1 -p "$WORK/gw/link/toy.so" >"$WORK/o" 2>&1; rc=$?
+        check "symbolic link in a group-writable directory refused" '[ $rc -ne 0 ] && grep -q "directory $WORK/gw is writable by other users" "$WORK/o"'
     else
         skip "plugin loader checks ($PLUGIN_SRC not built)"
     fi

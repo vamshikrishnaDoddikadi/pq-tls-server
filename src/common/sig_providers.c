@@ -13,9 +13,11 @@
  * uninitialised).
  *
  * Ed25519 is implemented here directly on EVP (not through pq_sig.c): its
- * secret key is seed || public key (64 bytes), so sign() imports the key
- * pair without recomputing the public key and times only the signature,
- * as a TLS server holding its key does.
+ * secret key is seed || public key (64 bytes).  sign() imports the seed,
+ * lets OpenSSL derive the public key and refuses a stored public half that
+ * does not match it (signing under a wrong public key leaks the private
+ * scalar), so a registry Ed25519 signature costs one key derivation more
+ * than a TLS server holding its EVP_PKEY.
  *
  * is_available() runs pq_sig_self_test() once per algorithm (pthread_once,
  * so it is thread-safe and cheap after the first call): it checks that the
@@ -28,7 +30,6 @@
 #include "pq_sig.h"
 #include "pq_errors.h"
 
-#include <openssl/core_names.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <pthread.h>
@@ -185,19 +186,18 @@ static int ed25519_sign(const uint8_t *sk, const uint8_t *msg, size_t msg_len,
                         uint8_t *sig, size_t *sig_len)
 {
     if (!sk || !sig || !sig_len || (!msg && msg_len)) return PQ_ERR_NULL_POINTER;
-    EVP_PKEY *k = NULL;
-    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name(NULL, "ED25519", NULL);
-    OSSL_PARAM params[] = {
-        OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_PRIV_KEY, (void *)sk, 32),
-        OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_PUB_KEY, (void *)(sk + 32), ED25519_PK),
-        OSSL_PARAM_construct_end(),
-    };
+    /* Import only the seed (OpenSSL derives the public key A) and refuse a
+     * stored public half that differs: A is hashed into the challenge while
+     * R depends only on seed and message, so signing one message under two
+     * values of A would reveal the private scalar. */
+    EVP_PKEY *k = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, sk, 32);
     EVP_MD_CTX *md = NULL;
-    size_t len = ED25519_SIG;
+    uint8_t pk[ED25519_PK];
+    size_t pl = sizeof(pk), len = ED25519_SIG;
     int rc = PQ_ERR_SIGNATURE_FAILED;
 
-    if (!ctx || EVP_PKEY_fromdata_init(ctx) <= 0 ||
-        EVP_PKEY_fromdata(ctx, &k, EVP_PKEY_KEYPAIR, params) <= 0)
+    if (!k || EVP_PKEY_get_raw_public_key(k, pk, &pl) != 1 || pl != ED25519_PK ||
+        CRYPTO_memcmp(pk, sk + 32, ED25519_PK) != 0)
         goto done;
     md = EVP_MD_CTX_new();
     if (md && EVP_DigestSignInit(md, NULL, NULL, NULL, k) == 1 &&
@@ -209,7 +209,6 @@ static int ed25519_sign(const uint8_t *sk, const uint8_t *msg, size_t msg_len,
 done:
     EVP_MD_CTX_free(md);
     EVP_PKEY_free(k);
-    EVP_PKEY_CTX_free(ctx);
     return rc;
 }
 

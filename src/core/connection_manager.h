@@ -204,6 +204,10 @@ void pq_conn_manager_destroy(pq_conn_manager_t *mgr);
  */
 int pq_conn_manager_metrics_json(pq_conn_manager_t *mgr, char *buf, size_t len);
 
+/** Point OPENSSL_MODULES at an oqsprovider.so (unless it already does):
+ *  next to the binary's build tree, then the system module directories. */
+void pq_setup_oqs_provider_path(void);
+
 /** Copy the TLS groups currently offered to clients into buf. */
 void pq_conn_manager_tls_groups(pq_conn_manager_t *mgr, char *buf, size_t len);
 

@@ -53,13 +53,15 @@ static int g_failures = 0;
 
 #define PASS(name) printf("PASS: %s\n", name)
 
-static const int g_aeads[] = { HPKE_AEAD_AES128GCM, HPKE_AEAD_AES256GCM, HPKE_AEAD_CHACHAPOLY };
-
 /* ------------------------------------------------------------------------ */
 /* HPKE X25519 vs OSSL_HPKE                                                 */
 /* ------------------------------------------------------------------------ */
 
 #if OPENSSL_VERSION_NUMBER >= 0x30200000L
+/* Only used under >= 3.2 guards (3.5 implies 3.2): unused on 3.0/3.1, where
+ * -Wunused-const-variable with -Werror would fail the build. */
+static const int g_aeads[] = { HPKE_AEAD_AES128GCM, HPKE_AEAD_AES256GCM, HPKE_AEAD_CHACHAPOLY };
+
 static void test_hpke_vs_openssl(void) {
     int before = g_failures;
     for (int a = 0; a < 3; a++) {

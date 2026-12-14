@@ -21,9 +21,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -628,6 +631,73 @@ TEST(negotiation_log_copies_and_wraps)
     pq_registry_destroy(reg);
 }
 
+/* CB-10: handshake threads write the log while API requests read it.
+ * Each entry carries its writer and sequence number in three fields; a
+ * torn copy (reader not holding the lock) mixes them, and within one
+ * snapshot a writer's entries must come oldest first. */
+#define RING_WRITERS 16
+#define RING_PER_WRITER 20000
+static pq_registry_t *g_ring;
+static atomic_int g_ring_stop, g_ring_bad;
+
+static void *ring_writer(void *arg)
+{
+    long id = (long)arg;
+    pq_negotiation_log_entry_t e;
+    for (int i = 0; i < RING_PER_WRITER; i++) {
+        memset(&e, 0, sizeof(e));
+        snprintf(e.client, sizeof(e.client), "w%ld:%d", id, i);
+        snprintf(e.group, sizeof(e.group), "w%ld:%d", id, i);
+        snprintf(e.cipher, sizeof(e.cipher), "w%ld:%d", id, i);
+        e.nist_level = (int)(id % 6);
+        pq_registry_log_negotiation(g_ring, &e);
+    }
+    return NULL;
+}
+
+static void *ring_reader(void *arg)
+{
+    (void)arg;
+    pq_negotiation_log_entry_t *out = malloc(sizeof(*out) * PQ_REGISTRY_NEGOTIATION_LOG_SIZE);
+    assert(out);
+    while (!atomic_load(&g_ring_stop)) {
+        int last[RING_WRITERS];
+        for (int w = 0; w < RING_WRITERS; w++) last[w] = -1;
+        size_t n = pq_registry_get_negotiation_log(g_ring, out, PQ_REGISTRY_NEGOTIATION_LOG_SIZE);
+        for (size_t i = 0; i < n; i++) {
+            long w;
+            int seq;
+            if (sscanf(out[i].client, "w%ld:%d", &w, &seq) != 2 || w < 0 || w >= RING_WRITERS ||
+                strcmp(out[i].client, out[i].group) != 0 || strcmp(out[i].client, out[i].cipher) != 0 ||
+                out[i].nist_level != (int)(w % 6) || seq <= last[w]) {
+                atomic_fetch_add(&g_ring_bad, 1);
+                break;
+            }
+            last[w] = seq;
+        }
+    }
+    free(out);
+    return NULL;
+}
+
+TEST(negotiation_log_concurrent)
+{
+    g_ring = pq_registry_create();
+    atomic_store(&g_ring_stop, 0);
+    atomic_store(&g_ring_bad, 0);
+    pthread_t w[RING_WRITERS], r[4];
+    for (long i = 0; i < 4; i++) assert(pthread_create(&r[i], NULL, ring_reader, NULL) == 0);
+    for (long i = 0; i < RING_WRITERS; i++) assert(pthread_create(&w[i], NULL, ring_writer, (void *)i) == 0);
+    for (int i = 0; i < RING_WRITERS; i++) pthread_join(w[i], NULL);
+    atomic_store(&g_ring_stop, 1);
+    for (int i = 0; i < 4; i++) pthread_join(r[i], NULL);
+    assert(atomic_load(&g_ring_bad) == 0);
+    assert(pq_registry_negotiation_total(g_ring) == (uint64_t)RING_WRITERS * RING_PER_WRITER);
+    pq_negotiation_log_entry_t one;
+    assert(pq_registry_get_negotiation_log(g_ring, &one, 1) == 1);
+    pq_registry_destroy(g_ring);
+}
+
 TEST(registry_to_json)
 {
     pq_registry_t *reg = pq_registry_create();
@@ -694,6 +764,23 @@ TEST(registry_rejects_invalid_providers)
 
     pq_hybrid_kem_t h = { .label = "lab\"el", .tls_group = "" };
     assert(pq_registry_register_hybrid(reg, &h) == PQ_ERR_INVALID_PARAMETER);
+    pq_registry_destroy(reg);
+}
+
+static bool no(void) { return false; }
+
+/* CB-11: providers that fail their self test are listed (the server logs
+ * them at ERROR and /api/algorithms shows them) */
+TEST(registry_unavailable)
+{
+    pq_registry_t *reg = pq_registry_create();
+    assert(pq_registry_register_builtins(reg) == PQ_SUCCESS);
+    const char *names[8];
+    assert(pq_registry_unavailable(reg, names, 8) == 0);
+    pq_kem_provider_t broken = { ok_name, ok_md, nop_kg, nop_enc, nop_dec, no, NULL };
+    assert(pq_registry_register_kem(reg, &broken) == PQ_SUCCESS);
+    assert(pq_registry_unavailable(reg, names, 8) == 1 && strcmp(names[0], "OK-KEM") == 0);
+    assert(pq_registry_unavailable(reg, names, 0) == 0);
     pq_registry_destroy(reg);
 }
 
@@ -791,7 +878,6 @@ TEST(plugin_loader)
 
     /* 1. Relative paths would go through the dynamic linker's search path */
     assert(pq_registry_load_plugin(reg, "good.so") == PQ_ERR_INVALID_PARAMETER);
-    assert(pq_registry_load_plugins(reg, "plugins") < 0);
 
     /* 2. A valid plugin from a trusted directory loads and works */
     assert(load_variant(reg, "good") == PQ_SUCCESS);
@@ -825,25 +911,79 @@ TEST(plugin_loader)
     copy_plugin("good", path, 0644);
     clear_markers();
     assert(pq_registry_load_plugin(reg, path) == PQ_ERR_UNTRUSTED_FILE);
-    assert(pq_registry_load_plugins(reg, wdir) == -PQ_ERR_UNTRUSTED_FILE);
+    assert(chmod(wdir, 01777) == 0);    /* sticky is fine on the way, not for the plugin's dir */
+    assert(pq_registry_load_plugin(reg, path) == PQ_ERR_UNTRUSTED_FILE);
     assert(!exists(g_marker));
     unlink(path);
     rmdir(wdir);
 
-    /* 4. Directory scan: symbolic links and non-files are skipped */
-    char sdir[PATH_MAX + 16], link[PATH_MAX + 64], target[PATH_MAX + 64];
-    snprintf(sdir, sizeof(sdir), "%s/scan", g_tmp);
-    assert(mkdir(sdir, 0755) == 0);
-    snprintf(target, sizeof(target), "%s/target.so", g_tmp);
-    copy_plugin("good", target, 0644);
-    snprintf(link, sizeof(link), "%s/link.so", sdir);
-    assert(symlink(target, link) == 0);
-    snprintf(path, sizeof(path), "%s/dir.so", sdir);
-    assert(mkdir(path, 0755) == 0);
+    /* 4. CB-04/CB-05: every directory entry the path lookup passes, symbolic
+     * links included, must be owned by root/euid in a directory others cannot
+     * write (unless sticky).  gw/ is group-writable and not sticky. */
+    char gw[PATH_MAX + 16], sub[PATH_MAX + 32], link[PATH_MAX + 64], target[PATH_MAX + 64];
+    snprintf(gw, sizeof(gw), "%s/gw", g_tmp);
+    assert(mkdir(gw, 0700) == 0 && chmod(gw, 0775) == 0);
+    snprintf(sub, sizeof(sub), "%s/plugins", gw);
+    assert(mkdir(sub, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/good.so", sub);           /* gw/plugins/good.so */
+    copy_plugin("good", path, 0644);
     clear_markers();
-    assert(pq_registry_load_plugins(reg, sdir) == 0);
+    assert(pq_registry_load_plugin(reg, path) == PQ_ERR_UNTRUSTED_FILE);   /* ancestor */
     assert(!exists(g_marker));
-    unlink(link); rmdir(path); unlink(target);
+
+    snprintf(target, sizeof(target), "%s/target.so", g_tmp);   /* trusted file */
+    copy_plugin("good", target, 0644);
+    snprintf(link, sizeof(link), "%s/link.so", gw);            /* link in gw/ */
+    assert(symlink(target, link) == 0);
+    assert(pq_registry_load_plugin(reg, link) == PQ_ERR_UNTRUSTED_FILE);
+    unlink(link);
+    snprintf(link, sizeof(link), "%s/ldir", gw);               /* gw/ldir -> g_tmp */
+    assert(symlink(g_tmp, link) == 0);
+    snprintf(path, sizeof(path), "%s/ldir/target.so", gw);
+    assert(pq_registry_load_plugin(reg, path) == PQ_ERR_UNTRUSTED_FILE);
+    unlink(link);
+    assert(!exists(g_marker));
+
+    /* a link in a trusted directory to a file under gw/ is refused too ... */
+    snprintf(link, sizeof(link), "%s/via.so", g_tmp);
+    snprintf(path, sizeof(path), "%s/good.so", sub);
+    assert(symlink(path, link) == 0);
+    assert(pq_registry_load_plugin(reg, link) == PQ_ERR_UNTRUSTED_FILE);
+    assert(!exists(g_marker));
+    unlink(link);
+    /* ... while a link to a trusted file loads (relative link, fresh registry) */
+    assert(symlink("target.so", link) == 0);
+    {
+        pq_registry_t *r2 = pq_registry_create();
+        assert(pq_registry_load_plugin(r2, link) == PQ_SUCCESS);
+        assert(pq_registry_find_kem(r2, "TOY-KEM-1") != NULL);
+        pq_registry_destroy(r2);
+    }
+    unlink(link); unlink(target); unlink(path); rmdir(sub); rmdir(gw);
+
+    /* A directory is not a plugin (only explicitly named files load) */
+    assert(pq_registry_load_plugin(reg, g_tmp) == PQ_ERR_INVALID_PARAMETER);
+
+    /* Owner check: /proc/<pid> is owned by the process's uid.  A directory
+     * owned by another user is refused before the (missing) file is looked
+     * up, which would otherwise fail with "not available". */
+    {
+        DIR *pd = opendir("/proc");
+        struct dirent *de;
+        int tested = 0;
+        while (pd && !tested && (de = readdir(pd)) != NULL) {
+            struct stat ps;
+            char pp[300];
+            if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
+            snprintf(pp, sizeof(pp), "/proc/%s", de->d_name);
+            if (lstat(pp, &ps) != 0 || ps.st_uid == 0 || ps.st_uid == geteuid()) continue;
+            snprintf(pp, sizeof(pp), "/proc/%s/none.so", de->d_name);
+            assert(pq_registry_load_plugin(reg, pp) == PQ_ERR_UNTRUSTED_FILE);
+            tested = 1;
+        }
+        if (pd) closedir(pd);
+        if (!tested) printf("(owner check untested: no directory of another uid) ");
+    }
 
     /* 5. Invalid plugins are refused and leave the registry unchanged */
     size_t kems1 = pq_registry_kem_count(reg);
@@ -863,28 +1003,7 @@ TEST(plugin_loader)
     assert(pq_registry_to_json(reg, json, sizeof(json)) > 0);
     char groups[512];
     assert(pq_registry_generate_groups_string(reg, groups, sizeof(groups)) > 0);
-
-    /* 6. load_plugins() counts only the plugins that registered something */
     pq_registry_destroy(reg);
-    reg = pq_registry_create();
-    pq_registry_register_builtins(reg);
-    char mdir[PATH_MAX + 16];
-    snprintf(mdir, sizeof(mdir), "%s/mixed", g_tmp);
-    assert(mkdir(mdir, 0755) == 0);
-    const char *mix[] = { "good", "dup", "noabi", "nullmeta" };
-    for (size_t i = 0; i < 4; i++) {
-        snprintf(path, sizeof(path), "%s/%s.so", mdir, mix[i]);
-        copy_plugin(mix[i], path, 0644);
-    }
-    assert(pq_registry_load_plugins(reg, mdir) == 1);
-    assert(pq_registry_plugin_count(reg) == 1);
-    assert(pq_registry_find_kem(reg, "TOY-KEM-1") != NULL);
-    pq_registry_destroy(reg);
-    for (size_t i = 0; i < 4; i++) {
-        snprintf(path, sizeof(path), "%s/%s.so", mdir, mix[i]);
-        unlink(path);
-    }
-    rmdir(mdir);
 
     /* cleanup */
     const char *v[] = { "good", "noabi", "badabi", "noinit", "badcount", "nullfn",
@@ -894,7 +1013,6 @@ TEST(plugin_loader)
         unlink(path);
     }
     clear_markers();
-    rmdir(sdir);
     assert(rmdir(g_tmp) == 0);
     unsetenv("PQ_TEST_PLUGIN_MARKER");
     unsetenv("PQ_TEST_PLUGIN_INIT_MARKER");
@@ -940,9 +1058,11 @@ int main(void)
     RUN(registry_policy);
     RUN(registry_negotiation_log);
     RUN(negotiation_log_copies_and_wraps);
+    RUN(negotiation_log_concurrent);
     RUN(registry_to_json);
     RUN(registry_duplicate_registration);
     RUN(registry_rejects_invalid_providers);
+    RUN(registry_unavailable);
     RUN(hqc_plugin_descriptor);
 
     printf("\n[Plugin loader]\n");

@@ -1826,7 +1826,6 @@ void mgmt_api_algorithms(mgmt_api_ctx_t *ctx) {
     jb_object_start(&jb);
     jb_key_bool(&jb, "require_pq", require_pq);
     jb_key_bool(&jb, "allow_classical", !require_pq);
-    jb_key_int(&jb, "min_nist_level", pol->min_nist_level);
     jb_key_bool(&jb, "log_negotiation", pol->log_negotiation);
     jb_object_end(&jb);
 
@@ -1837,6 +1836,14 @@ void mgmt_api_algorithms(mgmt_api_ctx_t *ctx) {
     jb_key_int(&jb, "capacity", PQ_REGISTRY_NEGOTIATION_LOG_SIZE);
     jb_key_int(&jb, "recorded", (long)pq_registry_negotiation_total(reg));
     jb_object_end(&jb);
+
+    /* Providers that failed their start-up self test (logged at ERROR) */
+    const char *bad[PQ_REGISTRY_MAX_KEM_PROVIDERS + PQ_REGISTRY_MAX_SIG_PROVIDERS];
+    size_t nbad = pq_registry_unavailable(reg, bad, sizeof(bad) / sizeof(bad[0]));
+    jb_key(&jb, "self_test_failures");
+    jb_array_start(&jb);
+    for (size_t i = 0; i < nbad; i++) jb_val_str(&jb, bad[i]);
+    jb_array_end(&jb);
 
     jb_key_str(&jb, "scope", "kem_providers, sig_providers and hybrid_kems are the "
                "crypto-agility registry: a library used by the benchmarks. TLS key "
