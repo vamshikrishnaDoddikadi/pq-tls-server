@@ -241,6 +241,7 @@ add_executable(pq-tls-tests
     tests/test_master_worker.c   # #includes src/core/master_worker.c itself
     tests/test_crypto_hpke.c      # links pq_common (see below)
     tests/test_crypto_providers.c # links pq_common (see below)
+    tests/test_crypto_xcheck.c    # cross-checks against OpenSSL (>= 3.2 / 3.5)
     tests/test_server_config.c
     tests/test_ocsp_staple.c
     tests/test_mgmt_auth.c        # #includes src/mgmt/mgmt_auth.c and json_helpers.c
@@ -300,6 +301,35 @@ set_target_properties(pq-tls-registry-tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 add_test(NAME pq-tls-registry-tests COMMAND pq-tls-registry-tests)
+
+# Plugins for the loader tests (tests/plugins/test_plugin.c, one per variant)
+set(PQ_TEST_PLUGIN_VARIANTS good noabi badabi noinit dup badcount nullfn nullmeta badname)
+foreach(variant ${PQ_TEST_PLUGIN_VARIANTS})
+    add_library(pqtest_plugin_${variant} MODULE tests/plugins/test_plugin.c)
+    target_include_directories(pqtest_plugin_${variant} PRIVATE ${CMAKE_SOURCE_DIR}/src/common)
+    target_compile_definitions(pqtest_plugin_${variant} PRIVATE PLUGIN_VARIANT_${variant})
+    set_target_properties(pqtest_plugin_${variant} PROPERTIES
+        PREFIX "" OUTPUT_NAME ${variant}
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test-plugins")
+    add_dependencies(pq-tls-registry-tests pqtest_plugin_${variant})
+endforeach()
+target_compile_definitions(pq-tls-registry-tests PRIVATE
+    PQ_TEST_PLUGIN_DIR="${CMAKE_BINARY_DIR}/test-plugins")
+
+# Standalone registry benchmark runner (crypto-agility benchmarks, -p plugins)
+add_executable(bench_runner
+    src/benchmark/bench_runner.c
+    src/benchmark/bench_agility.c
+)
+target_include_directories(bench_runner PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/common
+    ${CMAKE_SOURCE_DIR}/src/benchmark
+    ${OQS_INCLUDE_DIR}
+)
+target_link_libraries(bench_runner PRIVATE pq_common Threads::Threads)
+set_target_properties(bench_runner PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
 
 # =========================================================================
 # Install

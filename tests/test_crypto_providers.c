@@ -224,11 +224,15 @@ static void test_classical_kems(void) {
     kem_roundtrip(pq_kem_provider_x25519());
     kem_roundtrip(pq_kem_provider_p256());   /* decapsulate used to be unsupported */
 
+    kem_roundtrip(pq_kem_provider_p384());
+
     /* P-256: invalid / off-curve ephemeral key is rejected */
     {
         const pq_kem_provider_t *p = pq_kem_provider_p256();
-        uint8_t pk[65], sk[32], ct[65], ss[32];
+        uint8_t pk[65], sk[32 + 65], ct[65], ss[32];
+        CHECK(p->metadata()->sk_size == sizeof(sk));
         CHECK(p->keygen(pk, sk) == PQ_SUCCESS);
+        CHECK(memcmp(sk + 32, pk, 65) == 0);       /* sk = d || public point */
         CHECK(p->encapsulate(pk, ct, ss) == PQ_SUCCESS);
         ct[40] ^= 0x01;
         CHECK(p->decapsulate(sk, ct, ss) != PQ_SUCCESS);
@@ -248,12 +252,13 @@ static void test_classical_kems(void) {
     /* X25519: all-zero (low-order) peer key is rejected */
     {
         const pq_kem_provider_t *p = pq_kem_provider_x25519();
-        uint8_t pk[32], sk[32], zero[32] = { 0 }, ss[32], ct[32];
+        uint8_t pk[32], sk[64], zero[32] = { 0 }, ss[32], ct[32];
+        CHECK(p->metadata()->sk_size == sizeof(sk));
         CHECK(p->keygen(pk, sk) == PQ_SUCCESS);
         CHECK(p->decapsulate(sk, zero, ss) != PQ_SUCCESS);
         CHECK(p->encapsulate(zero, ct, ss) != PQ_SUCCESS);
     }
-    if (g_failures == before) PASS("classical KEM providers (X25519, P-256 incl. decaps + validation)");
+    if (g_failures == before) PASS("classical KEM providers (X25519, P-256, P-384 incl. decaps + validation)");
 }
 
 /* ------------------------------------------------------------------------ */

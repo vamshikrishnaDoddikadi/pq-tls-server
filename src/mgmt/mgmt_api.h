@@ -60,5 +60,6 @@ void mgmt_api_logs_stream(mgmt_api_ctx_t *ctx);
 void mgmt_api_logs_recent(mgmt_api_ctx_t *ctx);
 
 void mgmt_api_algorithms(mgmt_api_ctx_t *ctx);
+void mgmt_api_algorithms_negotiations(mgmt_api_ctx_t *ctx);
 
 #endif /* PQ_MGMT_API_H */

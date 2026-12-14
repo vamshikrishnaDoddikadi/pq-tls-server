@@ -236,12 +236,15 @@ static const pq_kem_provider_t *hqc_kem_list[] = {
 static const pq_plugin_descriptor_t hqc_plugin_desc = {
     .api_version    = PQ_PLUGIN_API_VERSION,
     .plugin_name    = "hqc-provider",
-    .plugin_version = "1.1.0",
+    .plugin_version = "1.2.0",
     .kem_providers  = hqc_kem_list,
     .kem_count      = 3,
     .sig_providers  = NULL,
     .sig_count      = 0,
 };
+
+/* Read by the loader before pq_plugin_init() is called */
+const int pq_plugin_api_version = PQ_PLUGIN_API_VERSION;
 
 const pq_plugin_descriptor_t *pq_plugin_init(void)
 {

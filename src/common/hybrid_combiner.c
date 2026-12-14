@@ -132,23 +132,25 @@ int pq_combiner_transcript_hash(const uint8_t *ct_c, size_t ct_c_len,
  *
  * out = HKDF-SHA256(salt = "",
  *                   ikm  = I2OSP(|c_ss|,2) || c_ss || I2OSP(|pq_ss|,2) || pq_ss,
- *                   info = "pq-tls-kdf-concat-v2" || context,
+ *                   info = "pq-tls-kdf-concat-v3" || I2OSP(|context|,2) || context,
  *                   L    = 32)
  *
- * The explicit length framing makes the IKM encoding injective even though
- * the interface accepts variable-length shared secrets.
+ * The explicit length framing makes both the IKM and the info encoding
+ * injective: an empty context and any non-empty context give different
+ * keys (v2 replaced an empty context by a fixed string, so "" and that
+ * string collided).
  * ======================================================================== */
 
 #define KDF_CONCAT_OUTPUT_SIZE 32
 #define KDF_CONCAT_MAX_SS      0xFFFFu
+#define KDF_CONCAT_MAX_CONTEXT 0xFFFFu
 
 static int kdf_concat_combine(const uint8_t *classical_ss, size_t classical_ss_len,
                                const uint8_t *pq_ss, size_t pq_ss_len,
                                uint8_t *out, size_t *out_len,
                                const uint8_t *context, size_t context_len)
 {
-    static const uint8_t info_label[] = "pq-tls-kdf-concat-v2";
-    static const uint8_t default_ctx[] = "pq-tls-hybrid-v1";
+    static const uint8_t info_label[] = "pq-tls-kdf-concat-v3";
 
     if (!classical_ss || !pq_ss || !out || !out_len)
         return PQ_ERR_NULL_POINTER;
@@ -159,19 +161,14 @@ static int kdf_concat_combine(const uint8_t *classical_ss, size_t classical_ss_l
         return PQ_ERR_BUFFER_TOO_SMALL;
     if (context_len > 0 && !context)
         return PQ_ERR_NULL_POINTER;
-
-    if (context_len == 0) {
-        context = default_ctx;
-        context_len = sizeof(default_ctx) - 1;
-    }
+    if (context_len > KDF_CONCAT_MAX_CONTEXT)
+        return PQ_ERR_INVALID_PARAMETER;
 
     const size_t info_label_len = sizeof(info_label) - 1;
-    if (context_len > SIZE_MAX - info_label_len)
-        return PQ_ERR_INVALID_PARAMETER;
 
     /* IKM = I2OSP(len,2) || classical_ss || I2OSP(len,2) || pq_ss */
     size_t ikm_len = 2 + classical_ss_len + 2 + pq_ss_len;
-    size_t info_len = info_label_len + context_len;
+    size_t info_len = info_label_len + 2 + context_len;
     uint8_t *ikm = OPENSSL_malloc(ikm_len);
     uint8_t *info = OPENSSL_malloc(info_len);
     EVP_KDF *kdf = NULL;
@@ -193,8 +190,10 @@ static int kdf_concat_combine(const uint8_t *classical_ss, size_t classical_ss_l
     memcpy(ikm + off, pq_ss, pq_ss_len);
 
     memcpy(info, info_label, info_label_len);
-    memcpy(info + info_label_len, context, context_len);
-
+    info[info_label_len] = (uint8_t)(context_len >> 8);
+    info[info_label_len + 1] = (uint8_t)context_len;
+    if (context_len)
+        memcpy(info + info_label_len + 2, context, context_len);
     kdf = EVP_KDF_fetch(NULL, "HKDF", NULL);
     if (!kdf) goto done;
     kctx = EVP_KDF_CTX_new(kdf);
@@ -293,4 +292,87 @@ static const pq_hybrid_combiner_t xor_combiner = {
 const pq_hybrid_combiner_t *pq_combiner_xor(void)
 {
     return &xor_combiner;
+}
+
+/* ========================================================================
+ * TLS 1.3 hybrid groups: plain concatenation (draft-ietf-tls-ecdhe-mlkem)
+ *
+ * X25519MLKEM768:                    shared secret = ss_ML-KEM || ss_X25519
+ * SecP256r1MLKEM768, SecP384r1MLKEM1024: shared secret = ss_ECDH || ss_ML-KEM
+ *
+ * This is what OpenSSL computes for those groups; the TLS 1.3 key schedule
+ * then binds the transcript, so no KDF is applied here.  The context is
+ * ignored.
+ * ======================================================================== */
+
+#define TLS_CONCAT_MAX_SS 128u
+
+static int tls_concat(int pq_first,
+                      const uint8_t *classical_ss, size_t classical_ss_len,
+                      const uint8_t *pq_ss, size_t pq_ss_len,
+                      uint8_t *out, size_t *out_len)
+{
+    if (!classical_ss || !pq_ss || !out || !out_len)
+        return PQ_ERR_NULL_POINTER;
+    if (classical_ss_len == 0 || pq_ss_len == 0 ||
+        classical_ss_len > TLS_CONCAT_MAX_SS || pq_ss_len > TLS_CONCAT_MAX_SS)
+        return PQ_ERR_INVALID_PARAMETER;
+    if (*out_len < classical_ss_len + pq_ss_len)
+        return PQ_ERR_BUFFER_TOO_SMALL;
+
+    const uint8_t *a = pq_first ? pq_ss : classical_ss;
+    size_t a_len = pq_first ? pq_ss_len : classical_ss_len;
+    const uint8_t *b = pq_first ? classical_ss : pq_ss;
+    size_t b_len = pq_first ? classical_ss_len : pq_ss_len;
+    memcpy(out, a, a_len);
+    memcpy(out + a_len, b, b_len);
+    *out_len = a_len + b_len;
+    return PQ_SUCCESS;
+}
+
+static int tls_concat_pq_first(const uint8_t *classical_ss, size_t classical_ss_len,
+                               const uint8_t *pq_ss, size_t pq_ss_len,
+                               uint8_t *out, size_t *out_len,
+                               const uint8_t *context, size_t context_len)
+{
+    (void)context; (void)context_len;
+    return tls_concat(1, classical_ss, classical_ss_len, pq_ss, pq_ss_len, out, out_len);
+}
+
+static int tls_concat_classical_first(const uint8_t *classical_ss, size_t classical_ss_len,
+                                      const uint8_t *pq_ss, size_t pq_ss_len,
+                                      uint8_t *out, size_t *out_len,
+                                      const uint8_t *context, size_t context_len)
+{
+    (void)context; (void)context_len;
+    return tls_concat(0, classical_ss, classical_ss_len, pq_ss, pq_ss_len, out, out_len);
+}
+
+static size_t tls_concat_output_size(size_t classical_ss_len, size_t pq_ss_len)
+{
+    return classical_ss_len + pq_ss_len;
+}
+
+static const pq_hybrid_combiner_t tls_concat_pq_first_combiner = {
+    .method      = PQ_COMBINER_TLS_CONCAT_PQ_FIRST,
+    .name        = "TLS 1.3 concatenation (ML-KEM ss || ECDH ss)",
+    .combine     = tls_concat_pq_first,
+    .output_size = tls_concat_output_size,
+};
+
+static const pq_hybrid_combiner_t tls_concat_classical_first_combiner = {
+    .method      = PQ_COMBINER_TLS_CONCAT_CLASSICAL_FIRST,
+    .name        = "TLS 1.3 concatenation (ECDH ss || ML-KEM ss)",
+    .combine     = tls_concat_classical_first,
+    .output_size = tls_concat_output_size,
+};
+
+const pq_hybrid_combiner_t *pq_combiner_tls_concat_pq_first(void)
+{
+    return &tls_concat_pq_first_combiner;
+}
+
+const pq_hybrid_combiner_t *pq_combiner_tls_concat_classical_first(void)
+{
+    return &tls_concat_classical_first_combiner;
 }

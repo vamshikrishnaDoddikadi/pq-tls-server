@@ -98,6 +98,9 @@ extern "C" {
 /** @brief Configuration saving failed */
 #define PQ_ERR_CONFIG_SAVE_FAILED 4002
 
+/** @brief File or directory is not trusted (owner or permissions) */
+#define PQ_ERR_UNTRUSTED_FILE 4003
+
 /* ========================================================================
  * Algorithm Error Codes (5000-5099)
  * ======================================================================== */

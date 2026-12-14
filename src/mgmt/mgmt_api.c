@@ -12,10 +12,12 @@
 #include "mgmt_server.h"
 #include "../security/rate_limiter.h"
 #include "../security/acl.h"
+#include "../core/tls_policy.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <time.h>
 #include <errno.h>
@@ -1587,25 +1589,202 @@ void mgmt_api_logs_recent(mgmt_api_ctx_t *ctx) {
 /* Crypto-agility endpoints                                                  */
 /* ======================================================================== */
 
+/* Split a TLS group list ("a:b/c:?d") into bare group names. */
+static size_t split_groups(const char *list, char names[][64], size_t max) {
+    size_t n = 0;
+    const char *p = list ? list : "";
+    while (*p && n < max) {
+        while (*p == ':' || *p == '/' || *p == ' ') p++;
+        while (*p == '?' || *p == '*') p++;
+        size_t len = strcspn(p, ":/ ");
+        if (len > 0 && len < 64) {
+            memcpy(names[n], p, len);
+            names[n][len] = '\0';
+            int dup = 0;
+            for (size_t i = 0; i < n; i++)
+                if (strcasecmp(names[i], names[n]) == 0) dup = 1;
+            if (!dup) n++;
+        }
+        p += len;
+    }
+    return n;
+}
+
+static void group_json(json_builder_t *jb, const pq_registry_t *reg,
+                       const char *name, int offered) {
+    const pq_hybrid_kem_t *h = pq_registry_describe_group(reg, name);
+    jb_object_start(jb);
+    jb_key_str(jb, "name", name);
+    jb_key_bool(jb, "offered", offered);
+    jb_key_bool(jb, "pq", pq_tls_group_is_pq(name));
+    jb_key_bool(jb, "hybrid", h ? (h->classical && h->pq) : 0);
+    if (h) {
+        jb_key_int(jb, "nist_level", h->pq ? h->nist_level : 0);
+        jb_key_str(jb, "description", h->label ? h->label : "");
+    }
+    jb_object_end(jb);
+}
+
 void mgmt_api_algorithms(mgmt_api_ctx_t *ctx) {
-    /* /api/algorithms — public endpoint showing available algorithms */
+    /* /api/algorithms — public: the registry catalogue plus what TLS really
+     * offers (the TLS key exchange is done by OpenSSL, not the registry). */
     pq_registry_t *reg = ctx->mgr ? ctx->mgr->crypto_registry : NULL;
     if (!reg) {
-        send_http(ctx->client_fd, "503 Service Unavailable",
-                  "application/json",
-                  "{\"error\":\"crypto registry not initialized\"}", 0);
+        send_error(ctx->client_fd, "503 Service Unavailable", "crypto registry not initialized");
         return;
     }
 
-    char buf[8192];
-    int len = pq_registry_to_json(reg, buf, sizeof(buf));
-    if (len <= 0) {
-        send_http(ctx->client_fd, "500 Internal Server Error",
-                  "application/json",
-                  "{\"error\":\"failed to serialize registry\"}", 0);
+    const size_t cap = 65536;
+    char *buf = malloc(cap), *extra = malloc(cap);
+    if (!buf || !extra) {
+        free(buf); free(extra);
+        send_error(ctx->client_fd, "500 Internal Server Error", "out of memory");
         return;
     }
-    send_http(ctx->client_fd, "200 OK", "application/json", buf, (size_t)len);
+
+    char offered[PQ_MAX_GROUPS], configured[PQ_MAX_GROUPS];
+    pq_conn_manager_tls_groups(ctx->mgr, offered, sizeof(offered));
+    pq_conn_manager_config_rdlock(ctx->mgr);
+    snprintf(configured, sizeof(configured), "%s", ctx->config->tls_groups);
+    int require_pq = ctx->config->require_pq;
+    pq_conn_manager_config_unlock(ctx->mgr);
+    const pq_crypto_policy_t *pol = pq_registry_get_policy(reg);
+
+    const char *kex = ctx->mgr->oqs_provider ? "oqs-provider (liboqs) via OpenSSL"
+                    : OpenSSL_version_num() >= 0x30500000L ? "OpenSSL native ML-KEM"
+                    : "OpenSSL default provider (no post-quantum groups)";
+
+    json_builder_t jb;
+    jb_init(&jb, extra, cap);
+    jb_object_start(&jb);
+    jb_key(&jb, "tls");
+    jb_object_start(&jb);
+    jb_key_str(&jb, "key_exchange", kex);   /* no version string: public endpoint */
+    jb_key_str(&jb, "configured_groups", configured);
+    jb_key_str(&jb, "offered_groups", offered);
+    jb_key_bool(&jb, "require_pq", require_pq);
+    jb_key_bool(&jb, "pq_available", atomic_load(&ctx->mgr->pq_available));
+    jb_key(&jb, "groups");
+    jb_array_start(&jb);
+    char off_names[64][64], cfg_names[64][64];
+    size_t n_off = split_groups(offered, off_names, 64);
+    size_t n_cfg = split_groups(configured, cfg_names, 64);
+    for (size_t i = 0; i < n_off; i++) group_json(&jb, reg, off_names[i], 1);
+    for (size_t i = 0; i < n_cfg; i++) {
+        int seen = 0;
+        for (size_t k = 0; k < n_off; k++)
+            if (strcasecmp(cfg_names[i], off_names[k]) == 0) seen = 1;
+        if (!seen) group_json(&jb, reg, cfg_names[i], 0);   /* configured, not usable */
+    }
+    jb_array_end(&jb);
+    jb_object_end(&jb);
+
+    jb_key(&jb, "policy");
+    jb_object_start(&jb);
+    jb_key_bool(&jb, "require_pq", require_pq);
+    jb_key_bool(&jb, "allow_classical", !require_pq);
+    jb_key_int(&jb, "min_nist_level", pol->min_nist_level);
+    jb_key_bool(&jb, "log_negotiation", pol->log_negotiation);
+    jb_object_end(&jb);
+
+    jb_key(&jb, "negotiation_log");
+    jb_object_start(&jb);
+    jb_key_str(&jb, "endpoint", "/api/algorithms/negotiations");
+    jb_key_bool(&jb, "authentication_required", 1);
+    jb_key_int(&jb, "capacity", PQ_REGISTRY_NEGOTIATION_LOG_SIZE);
+    jb_key_int(&jb, "recorded", (long)pq_registry_negotiation_total(reg));
+    jb_object_end(&jb);
+
+    jb_key_str(&jb, "scope", "kem_providers, sig_providers and hybrid_kems are the "
+               "crypto-agility registry: a library used by the benchmarks. TLS key "
+               "exchange is performed by OpenSSL; see tls.");
+    jb_object_end(&jb);
+    jb_finish(&jb);
+
+    buf[0] = '{';
+    int len = jb.error ? -1 : pq_registry_catalogue_json(reg, buf + 1, cap - 2);
+    size_t elen = strlen(extra);
+    if (len <= 0 || (size_t)len + 2 + elen >= cap) {
+        free(buf); free(extra);
+        send_error(ctx->client_fd, "500 Internal Server Error", "failed to serialize registry");
+        return;
+    }
+    size_t off = 1 + (size_t)len;
+    buf[off++] = ',';
+    memcpy(buf + off, extra + 1, elen);   /* skip the '{' of the second object */
+    off += elen - 1;
+    send_http(ctx->client_fd, "200 OK", "application/json", buf, off);
+    free(buf); free(extra);
+}
+
+/* /api/algorithms/negotiations[?limit=N] — authenticated: the most recent
+ * TLS negotiations recorded by the handshake path, oldest first. */
+void mgmt_api_algorithms_negotiations(mgmt_api_ctx_t *ctx) {
+    if (!require_auth(ctx)) return;
+    pq_registry_t *reg = ctx->mgr ? ctx->mgr->crypto_registry : NULL;
+    if (!reg) {
+        send_error(ctx->client_fd, "503 Service Unavailable", "crypto registry not initialized");
+        return;
+    }
+
+    long limit = 100;
+    const char *q = strchr(ctx->path, '?');
+    const char *lp = q ? strstr(q, "limit=") : NULL;
+    if (lp) {
+        char *end = NULL;
+        limit = strtol(lp + 6, &end, 10);
+        if (end == lp + 6 || (*end && *end != '&') || limit < 1 ||
+            limit > PQ_REGISTRY_NEGOTIATION_LOG_SIZE) {
+            send_error(ctx->client_fd, "400 Bad Request", "limit must be 1..1024");
+            return;
+        }
+    }
+
+    pq_negotiation_log_entry_t *e = calloc((size_t)limit, sizeof(*e));
+    size_t cap = 512 + (size_t)limit * 1024;
+    char *buf = malloc(cap);
+    if (!e || !buf) {
+        free(e); free(buf);
+        send_error(ctx->client_fd, "500 Internal Server Error", "out of memory");
+        return;
+    }
+    size_t n = pq_registry_get_negotiation_log(reg, e, (size_t)limit);
+
+    json_builder_t jb;
+    jb_init(&jb, buf, cap);
+    jb_object_start(&jb);
+    jb_key_int(&jb, "capacity", PQ_REGISTRY_NEGOTIATION_LOG_SIZE);
+    jb_key_int(&jb, "recorded", (long)pq_registry_negotiation_total(reg));
+    jb_key_int(&jb, "returned", (long)n);
+    jb_key(&jb, "entries");
+    jb_array_start(&jb);
+    for (size_t i = 0; i < n; i++) {
+        char when[40];
+        time_t secs = (time_t)(e[i].timestamp_us / 1000000ULL);
+        struct tm tm;
+        gmtime_r(&secs, &tm);
+        size_t w = strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%S", &tm);
+        snprintf(when + w, sizeof(when) - w, ".%03uZ",
+                 (unsigned)((e[i].timestamp_us / 1000ULL) % 1000ULL));
+        jb_object_start(&jb);
+        jb_key_str(&jb, "time", when);
+        jb_key_str(&jb, "client", e[i].client);
+        jb_key_str(&jb, "group", e[i].group);
+        jb_key_bool(&jb, "pq", e[i].is_pq);
+        jb_key_bool(&jb, "hybrid", e[i].is_hybrid);
+        jb_key_int(&jb, "nist_level", e[i].nist_level);
+        jb_key_str(&jb, "cipher", e[i].cipher);
+        jb_key_str(&jb, "protocol", e[i].protocol);
+        jb_key_str(&jb, "client_groups", e[i].client_groups);
+        jb_key_bool(&jb, "accepted", e[i].accepted);
+        jb_object_end(&jb);
+    }
+    jb_array_end(&jb);
+    jb_object_end(&jb);
+    size_t len = jb_finish(&jb);
+    if (jb.error) send_error(ctx->client_fd, "500 Internal Server Error", "response too large");
+    else send_http(ctx->client_fd, "200 OK", "application/json", buf, len);
+    free(e); free(buf);
 }
 
 /* ======================================================================== */
@@ -1719,6 +1898,10 @@ int mgmt_api_dispatch(mgmt_api_ctx_t *ctx) {
     /* Crypto-agility endpoints */
     if (strcmp(p, "/api/algorithms") == 0 && strcmp(m, "GET") == 0) {
         mgmt_api_algorithms(ctx); return 1;
+    }
+    if ((strcmp(p, "/api/algorithms/negotiations") == 0 ||
+         strncmp(p, "/api/algorithms/negotiations?", 29) == 0) && strcmp(m, "GET") == 0) {
+        mgmt_api_algorithms_negotiations(ctx); return 1;
     }
 
     return 0; /* Not handled */

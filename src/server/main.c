@@ -12,6 +12,7 @@
 #include "../common/crypto_registry.h"
 #include "../common/hybrid_combiner.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -197,8 +198,8 @@ static void print_banner(void) {
 
 static void print_help(const char *prog) {
     printf("Usage: %s [OPTIONS]\n", prog);
-    printf("       %s benchmark [--iterations N] [--format table|json|csv]\n", prog);
-    printf("       %s agility [-n N] [-w N] [-o file.csv] [-j file.json] [-v]\n\n", prog);
+    printf("       %s benchmark [--iterations N] [--format table|json|csv] [--impl ...]\n", prog);
+    printf("       %s agility [-n N] [-w N] [-r N] [-o file.csv] [-j file.json] [-v]\n\n", prog);
     printf("Options:\n");
     printf("  -f, --config FILE    Configuration file (INI format); -b and -T given on the\n");
     printf("                       command line replace the file's backends / proxies\n");
@@ -236,10 +237,11 @@ static void print_help(const char *prog) {
     printf("  -V, --version        Show the version and exit\n");
     printf("  -h, --help           Show this help\n");
     printf("\nBenchmark:\n");
-    printf("  %s benchmark [--iterations 1000] [--format table]\n", prog);
-    printf("  Runs PQ algorithm benchmarks (ML-KEM, ML-DSA, Ed25519)\n\n");
-    printf("  %s agility [-n 1000] [-w 100] [-o results.csv] [-j results.json]\n", prog);
-    printf("  Crypto-agility benchmark across ALL registry providers incl. hybrids\n");
+    printf("  %s benchmark [--iterations 1000] [--format table|json|csv]\n", prog);
+    printf("  Times what TLS uses: key exchange per group, signatures, TLS 1.3 handshakes\n");
+    printf("  (%s benchmark --help for all options)\n\n", prog);
+    printf("  %s agility [-n 1000] [-w 100] [-r 3] [-o results.csv] [-j results.json]\n", prog);
+    printf("  Benchmarks every crypto-agility registry provider (KEMs, hybrids, signatures)\n");
     printf("\nSignals:\n");
     printf("  SIGHUP   Re-read the [tls] settings of the config file and the certificate,\n");
     printf("           key, CA and OCSP files without dropping connections\n");
@@ -262,36 +264,74 @@ static void print_help(const char *prog) {
 /* Agility benchmark subcommand (registry-wide, includes hybrids)            */
 /* ======================================================================== */
 
+static void agility_usage(FILE *out, const char *prog) {
+    fprintf(out,
+        "Usage: %s agility [-n N] [-w N] [-r N] [-c CPU] [-o file.csv] [-j file.json] [-v]\n"
+        "  Benchmarks every crypto-agility registry provider (KEMs, hybrids,\n"
+        "  signatures).  The registry uses liboqs for ML-KEM/ML-DSA; on OpenSSL >= 3.5\n"
+        "  TLS uses OpenSSL's own ML-KEM instead (see the 'benchmark' subcommand).\n"
+        "  -n, --iterations N  measured iterations per run (default 1000)\n"
+        "  -w, --warmup N      discarded iterations before each run (default 100)\n"
+        "  -r, --repeats N     independent runs; reports the spread of their medians (default 3)\n"
+        "  -c, --cpu N         pin to CPU core N\n"
+        "  -o FILE / -j FILE   export CSV / JSON\n"
+        "  -v, --verbose       progress on stderr\n", prog);
+}
+
 static int run_agility(int argc, char **argv) {
     pq_bench_config_t cfg;
     pq_bench_config_default(&cfg);
-    char csv_file[512] = {0};
-    char json_file[512] = {0};
+    const char *csv_file = NULL, *json_file = NULL;
 
     for (int i = 2; i < argc; i++) {
-        if ((strcmp(argv[i], "-n") == 0 || strcmp(argv[i], "--iterations") == 0)
-            && i + 1 < argc) {
-            { long v = strtol(argv[++i], NULL, 10); if (v > 0) cfg.iterations = (int)v; }
-            if (cfg.iterations <= 0) cfg.iterations = 1000;
-        }
-        else if ((strcmp(argv[i], "-w") == 0 || strcmp(argv[i], "--warmup") == 0)
-            && i + 1 < argc) {
-            { long v = strtol(argv[++i], NULL, 10); if (v >= 0) cfg.warmup_iterations = (int)v; }
-        }
-        else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
+        const char *a = argv[i];
+        int *target = NULL;
+        long lo = 0, hi = PQ_BENCH_MAX_ITERATIONS;
+        if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
+            agility_usage(stdout, argv[0]);
+            return 0;
+        } else if (strcmp(a, "-v") == 0 || strcmp(a, "--verbose") == 0) {
             cfg.verbose = 1;
+            continue;
+        } else if (strcmp(a, "-n") == 0 || strcmp(a, "--iterations") == 0) {
+            target = &cfg.iterations; lo = 1;
+        } else if (strcmp(a, "-w") == 0 || strcmp(a, "--warmup") == 0) {
+            target = &cfg.warmup_iterations;
+        } else if (strcmp(a, "-r") == 0 || strcmp(a, "--repeats") == 0) {
+            target = &cfg.repeats; lo = 1; hi = 100;
+        } else if (strcmp(a, "-c") == 0 || strcmp(a, "--cpu") == 0) {
+            target = &cfg.cpu_pin; hi = 4095;
+        } else if (strcmp(a, "-o") == 0 || strcmp(a, "-j") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                fprintf(stderr, "agility: %s needs a file name\n", a);
+                return 2;
+            }
+            if (a[1] == 'o') csv_file = argv[++i]; else json_file = argv[++i];
+            continue;
+        } else {
+            fprintf(stderr, "agility: unknown option '%s'\n", a);
+            agility_usage(stderr, argv[0]);
+            return 2;
         }
-        else if ((strcmp(argv[i], "-o") == 0) && i + 1 < argc) {
-            snprintf(csv_file, sizeof(csv_file), "%s", argv[++i]);
+        if (i + 1 >= argc || pq_bench_parse_int(argv[i + 1], lo, hi, target) != 0) {
+            fprintf(stderr, "agility: %s needs an integer in %ld..%ld\n", a, lo, hi);
+            return 2;
         }
-        else if ((strcmp(argv[i], "-j") == 0) && i + 1 < argc) {
-            snprintf(json_file, sizeof(json_file), "%s", argv[++i]);
-        }
+        i++;
+    }
+    if (!pq_bench_config_valid(&cfg)) {
+        fprintf(stderr, "agility: iterations x repeats must not exceed %d\n",
+                PQ_BENCH_MAX_ITERATIONS);
+        return 2;
+    }
+    if (cfg.cpu_pin >= 0 && pq_bench_pin_cpu(cfg.cpu_pin) != 0) {
+        fprintf(stderr, "agility: cannot pin to CPU %d: %s\n", cfg.cpu_pin, strerror(errno));
+        return 1;
     }
 
-    print_banner();
+    fprintf(stderr, "PQ-TLS Server v%s crypto-agility benchmark (%s, liboqs %s)\n",
+            PQ_TLS_SERVER_VERSION, OpenSSL_version(OPENSSL_VERSION), OQS_version());
 
-    /* Initialize registry and load builtins + any plugins */
     pq_registry_t *reg = pq_registry_create();
     if (!reg) {
         fprintf(stderr, "Failed to create algorithm registry\n");
@@ -299,80 +339,151 @@ static int run_agility(int argc, char **argv) {
     }
     pq_registry_register_builtins(reg);
 
-    /* Allocate result arrays */
     pq_kem_bench_result_t *kem_results =
         calloc(PQ_REGISTRY_MAX_KEM_PROVIDERS, sizeof(pq_kem_bench_result_t));
     pq_hybrid_bench_result_t *hybrid_results =
         calloc(PQ_REGISTRY_MAX_HYBRID_KEMS, sizeof(pq_hybrid_bench_result_t));
-
-    if (!kem_results || !hybrid_results) {
+    pq_sig_bench_result_t *sig_results =
+        calloc(PQ_REGISTRY_MAX_SIG_PROVIDERS, sizeof(pq_sig_bench_result_t));
+    if (!kem_results || !hybrid_results || !sig_results) {
         fprintf(stderr, "Out of memory\n");
         pq_registry_destroy(reg);
-        free(kem_results);
-        free(hybrid_results);
+        free(kem_results); free(hybrid_results); free(sig_results);
         return 1;
     }
 
-    printf("\n=== Crypto-Agility Benchmark Suite ===\n");
-    printf("Iterations: %d  Warmup: %d\n\n", cfg.iterations, cfg.warmup_iterations);
+    char gov[64];
+    printf("=== Crypto-Agility Registry Benchmark ===\n");
+    printf("Iterations: %d  Warmup: %d  Runs: %d  CPU governor: %s%s\n",
+           cfg.iterations, cfg.warmup_iterations, cfg.repeats,
+           pq_bench_cpu_governor(gov, sizeof(gov)), cfg.cpu_pin >= 0 ? "  (pinned)" : "");
+    printf("Times are medians in microseconds; spread%% = range of the per-run medians.\n"
+           "Implementations: ML-KEM/ML-DSA via liboqs, X25519/P-256/P-384/Ed25519 via OpenSSL.\n");
 
-    /* Benchmark all KEM providers */
+    pq_bench_reset_failures();
     size_t kem_count = pq_bench_all_kems(reg, &cfg, kem_results, PQ_REGISTRY_MAX_KEM_PROVIDERS);
-    if (kem_count > 0) {
-        pq_bench_print_kem_results(kem_results, kem_count);
-    } else {
-        printf("No KEM providers found in registry.\n");
-    }
-
-    /* Benchmark all hybrid KEM pairs */
+    if (kem_count > 0) pq_bench_print_kem_results(kem_results, kem_count);
     size_t hybrid_count = pq_bench_all_hybrids(reg, &cfg, hybrid_results,
                                                 PQ_REGISTRY_MAX_HYBRID_KEMS);
-    if (hybrid_count > 0) {
-        printf("\n");
-        pq_bench_print_hybrid_results(hybrid_results, hybrid_count);
-    } else {
-        printf("\nNo hybrid KEM pairs found.\n");
+    if (hybrid_count > 0) pq_bench_print_hybrid_results(hybrid_results, hybrid_count);
+    size_t sig_count = pq_bench_all_sigs(reg, &cfg, sig_results, PQ_REGISTRY_MAX_SIG_PROVIDERS);
+    if (sig_count > 0) pq_bench_print_sig_results(sig_results, sig_count);
+
+    int rc = 0;
+    if (pq_bench_failures() > 0) {
+        fprintf(stderr, "agility: %d benchmark(s) failed\n", pq_bench_failures());
+        rc = 1;
+    }
+    if (kem_count + hybrid_count + sig_count == 0) {
+        fprintf(stderr, "agility: nothing was benchmarked\n");
+        rc = 1;
     }
 
-    /* Export if requested */
-    if (csv_file[0]) {
-        if (pq_bench_export_csv(csv_file, kem_results, kem_count,
-                                hybrid_results, hybrid_count) == 0) {
-            printf("\nResults exported to: %s\n", csv_file);
+    pq_bench_results_t res = { kem_results, kem_count, hybrid_results, hybrid_count,
+                               sig_results, sig_count, &cfg };
+    if (rc == 0 && csv_file) {
+        if (pq_bench_export_csv(csv_file, &res) == 0) {
+            fprintf(stderr, "Results exported to: %s\n", csv_file);
+        } else {
+            fprintf(stderr, "agility: cannot write %s: %s\n", csv_file, strerror(errno));
+            rc = 1;
         }
     }
-    if (json_file[0]) {
-        if (pq_bench_export_json(json_file, kem_results, kem_count,
-                                 hybrid_results, hybrid_count) == 0) {
-            printf("Results exported to: %s\n", json_file);
+    if (rc == 0 && json_file) {
+        if (pq_bench_export_json(json_file, &res) == 0) {
+            fprintf(stderr, "Results exported to: %s\n", json_file);
+        } else {
+            fprintf(stderr, "agility: cannot write %s: %s\n", json_file, strerror(errno));
+            rc = 1;
         }
     }
 
     free(kem_results);
     free(hybrid_results);
+    free(sig_results);
     pq_registry_destroy(reg);
-    return 0;
+    return rc;
+}
+
+static void benchmark_usage(FILE *out, const char *prog) {
+    fprintf(out,
+        "Usage: %s benchmark [--iterations N] [--warmup N] [--handshakes N]\n"
+        "                    [--format table|json|csv] [--impl auto|openssl|liboqs|all]\n"
+        "  Times the cryptography TLS uses: key exchange per TLS group, certificate\n"
+        "  signatures and full TLS 1.3 handshakes.  Results go to stdout, progress to\n"
+        "  stderr.\n"
+        "  -n, --iterations N  measured iterations per operation (default 1000)\n"
+        "  -w, --warmup N      discarded iterations per algorithm\n"
+        "                      (default 10%% of --iterations, 5..100)\n"
+        "      --handshakes N  TLS handshakes per group (default 200, 0 = none)\n"
+        "      --format F      table (default), json or csv\n"
+        "      --impl I        auto (what TLS uses here, default), openssl, liboqs, all\n",
+        prog);
 }
 
 static int run_benchmark(int argc, char **argv) {
-    int iterations = 1000;
-    pq_bench_format_t format = PQ_BENCH_FORMAT_TABLE;
+    pq_bench_options_t o = {
+        .iterations = 1000, .warmup = -1, .handshakes = 200,
+        .format = PQ_BENCH_FORMAT_TABLE, .impl = PQ_BENCH_IMPL_AUTO,
+        .version = PQ_TLS_SERVER_VERSION,
+    };
 
     for (int i = 2; i < argc; i++) {
-        if ((strcmp(argv[i], "--iterations") == 0 || strcmp(argv[i], "-n") == 0)
-            && i + 1 < argc) {
-            { long v = strtol(argv[++i], NULL, 10); if (v > 0) iterations = (int)v; }
-            if (iterations <= 0) iterations = 1000;
+        const char *a = argv[i];
+        const char *v = i + 1 < argc ? argv[i + 1] : NULL;
+        if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
+            benchmark_usage(stdout, argv[0]);
+            return 0;
         }
-        else if ((strcmp(argv[i], "--format") == 0) && i + 1 < argc) {
+        int *target = NULL;
+        long lo = 0;
+        if (strcmp(a, "--iterations") == 0 || strcmp(a, "-n") == 0) { target = &o.iterations; lo = 1; }
+        else if (strcmp(a, "--warmup") == 0 || strcmp(a, "-w") == 0) target = &o.warmup;
+        else if (strcmp(a, "--handshakes") == 0) target = &o.handshakes;
+        if (target) {
+            if (!v || pq_bench_parse_int(v, lo, PQ_BENCH_MAX_ITERATIONS, target) != 0) {
+                fprintf(stderr, "benchmark: %s needs an integer in %ld..%d\n", a, lo,
+                        PQ_BENCH_MAX_ITERATIONS);
+                return 2;
+            }
             i++;
-            if (strcmp(argv[i], "json") == 0) format = PQ_BENCH_FORMAT_JSON;
-            else if (strcmp(argv[i], "csv") == 0) format = PQ_BENCH_FORMAT_CSV;
+        } else if (strcmp(a, "--format") == 0) {
+            if (v && strcmp(v, "table") == 0) o.format = PQ_BENCH_FORMAT_TABLE;
+            else if (v && strcmp(v, "json") == 0) o.format = PQ_BENCH_FORMAT_JSON;
+            else if (v && strcmp(v, "csv") == 0) o.format = PQ_BENCH_FORMAT_CSV;
+            else {
+                fprintf(stderr, "benchmark: --format must be table, json or csv\n");
+                return 2;
+            }
+            i++;
+        } else if (strcmp(a, "--impl") == 0) {
+            if (v && strcmp(v, "auto") == 0) o.impl = PQ_BENCH_IMPL_AUTO;
+            else if (v && strcmp(v, "openssl") == 0) o.impl = PQ_BENCH_IMPL_OPENSSL;
+            else if (v && strcmp(v, "liboqs") == 0) o.impl = PQ_BENCH_IMPL_LIBOQS;
+            else if (v && strcmp(v, "all") == 0) o.impl = PQ_BENCH_IMPL_ALL;
+            else {
+                fprintf(stderr, "benchmark: --impl must be auto, openssl, liboqs or all\n");
+                return 2;
+            }
+            i++;
+        } else {
+            fprintf(stderr, "benchmark: unknown option '%s'\n", a);
+            benchmark_usage(stderr, argv[0]);
+            return 2;
         }
     }
+    if (o.warmup < 0) {
+        o.warmup = o.iterations / 10;
+        if (o.warmup < 5) o.warmup = 5;
+        if (o.warmup > 100) o.warmup = 100;
+    }
 
-    print_banner();
-    return pq_bench_run(iterations, format);
+    /* Banner and progress on stderr: stdout carries only the results */
+    fprintf(stderr, "PQ-TLS Server v%s benchmark: %s, liboqs %s\n"
+                    "Iterations: %d  Warm-up: %d  Handshakes per group: %d\n",
+            PQ_TLS_SERVER_VERSION, OpenSSL_version(OPENSSL_VERSION), OQS_version(),
+            o.iterations, o.warmup, o.handshakes);
+    return pq_bench_run(&o);
 }
 
 /* ======================================================================== */
