@@ -6,11 +6,15 @@
 replicaCount: 1
 
 # Docker image configuration
+# The CI workflow publishes vamshikrishna/pq-tls-server:<version> for every
+# v<version> release tag. To run an image you built yourself:
+#   docker build -t registry.example.com/pq-tls-server:dev . && docker push ...
+#   --set image.repository=registry.example.com/pq-tls-server --set image.tag=dev
 image:
   repository: vamshikrishna/pq-tls-server
   pullPolicy: IfNotPresent
-  # Overrides the image tag whose default is the chart appVersion.
-  tag: "latest"
+  # Overrides the image tag; empty = the chart appVersion.
+  tag: ""
 
 # Pull secrets for the Docker image
 imagePullSecrets: []
@@ -32,12 +36,14 @@ podAnnotations: {}
 # Pod-level labels
 podLabels: {}
 
-# Pod security context
+# Pod security context (meets the "restricted" Pod Security Standard)
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 10001
   runAsGroup: 10001
   fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
 
 # Container security context
 securityContext:
@@ -62,7 +68,10 @@ service:
   # Annotations for the management service
   mgmtAnnotations: {}
 
-# Ingress configuration for the management dashboard
+# Ingress for the management dashboard (admin UI, login, first-run setup,
+# REST API). The dashboard speaks plain HTTP, so the chart refuses to render
+# an ingress without a `tls` section unless allowInsecureHttp is set.
+# Logins are per pod: with more than one replica use session affinity.
 ingress:
   enabled: false
   className: ""
@@ -72,6 +81,11 @@ ingress:
       paths:
         - path: /
           pathType: ImplementationSpecific
+  tls: []
+  # - secretName: pq-tls-dashboard-tls
+  #   hosts:
+  #     - chart-example.local
+  allowInsecureHttp: false
 
 # Resource limits and requests
 resources:
@@ -82,13 +96,17 @@ resources:
     cpu: 500m
     memory: 256Mi
 
-# Liveness and readiness probe configuration
+# Liveness and readiness probes: GET /health on the management port (the
+# chart always enables it; see server.mgmtPort). A TCP probe of the TLS port
+# would be logged and counted as a failed TLS handshake.
 livenessProbe:
   httpGet:
     path: /health
     port: mgmt
   initialDelaySeconds: 10
   periodSeconds: 30
+  timeoutSeconds: 5
+  failureThreshold: 3
 
 readinessProbe:
   httpGet:
@@ -96,6 +114,8 @@ readinessProbe:
     port: mgmt
   initialDelaySeconds: 5
   periodSeconds: 15
+  timeoutSeconds: 5
+  failureThreshold: 3
 
 # Horizontal Pod Autoscaler configuration
 autoscaling:
@@ -122,13 +142,21 @@ volumeMounts: []
 
 # --- PQ-TLS Server Configuration ---
 
-# TLS certificate and key
-# If not set, the chart generates a self-signed certificate on first startup
+# TLS certificate and key. Sources, in order: existingTlsSecret (below),
+# tls.cert + tls.key, or a self-signed certificate the chart generates when
+# tls.selfSigned is true (kept across upgrades; for trying the chart out,
+# clients will not trust it). With none of them the chart refuses to render.
+# The server reloads certificates on SIGHUP only: after rotating the Secret
+# (e.g. cert-manager) restart the pods (kubectl rollout restart).
 tls:
   # PEM-encoded certificate
   cert: ""
   # PEM-encoded private key
   key: ""
+  selfSigned: true
+  # Extra DNS names for the self-signed certificate (the Service names are
+  # always included)
+  selfSignedDnsNames: []
   # Path (inside the container) of a DER OCSP response to staple. Mount it
   # with volumes/volumeMounts and keep it fresh, e.g. from a sidecar (a
   # replaced file is picked up within ~10 s); the cert must then include the
@@ -139,7 +167,8 @@ tls:
 server:
   # TLS listen port (internal, mapped via service)
   port: 8443
-  # Management/metrics port
+  # Management/metrics/health port. Bound to 0.0.0.0 inside the pod so the
+  # probes, the mgmt Service and the ServiceMonitor can reach it.
   mgmtPort: 9090
   # Acceptor threads (0 = auto); each connection gets its own thread
   workers: 0
@@ -161,7 +190,7 @@ trustedProxies: []
 # Must exceed server.drainTimeoutMs (seconds)
 terminationGracePeriodSeconds: 30
 
-# Backend servers to proxy traffic to
+# Backend servers to proxy traffic to (at least one is required)
 backends: []
 # - address: "backend-service:8080"
 #   weight: 1
@@ -175,8 +204,11 @@ backendTls:
   clientKey: ""
   verify: true
 
-# TLS key exchange groups, in preference order (unsupported ones are skipped)
-groups: "X25519MLKEM768:SecP256r1MLKEM768:X25519:P-256"
+# TLS key exchange groups, in preference order (unsupported ones are
+# skipped). '/' separates preference tuples: the post-quantum hybrids are
+# preferred over the classical fallbacks even if a client only sent a key
+# share for a classical group.
+groups: "X25519MLKEM768:SecP256r1MLKEM768/X25519:P-256"
 
 # Refuse clients that cannot negotiate post-quantum key exchange
 requirePq: false

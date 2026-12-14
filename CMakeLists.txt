@@ -80,6 +80,18 @@ endif()
 
 message(STATUS "OpenSSL: ${OPENSSL_VERSION}")
 
+# A liboqs outside the compiler's default library directories (normally the
+# vendored build) is installed next to the server, in <prefix>/lib, and the
+# installed binary finds it there through RUNPATH $ORIGIN/../lib. Both must
+# be set before the targets are created.
+get_filename_component(OQS_LIBRARY_DIR "${OQS_LIBRARY}" DIRECTORY)
+get_filename_component(OQS_LIBRARY_DIR "${OQS_LIBRARY_DIR}" REALPATH)
+set(PQ_BUNDLE_LIBOQS OFF)
+if(OQS_LIBRARY MATCHES "\\.so" AND NOT OQS_LIBRARY_DIR IN_LIST CMAKE_C_IMPLICIT_LINK_DIRECTORIES)
+    set(PQ_BUNDLE_LIBOQS ON)
+endif()
+set(CMAKE_INSTALL_RPATH "$ORIGIN/../lib")
+
 # =========================================================================
 # Source Files
 # =========================================================================
@@ -232,10 +244,6 @@ set_target_properties(pq-tls-server PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
-# RPATH for finding vendored liboqs at runtime
-set(CMAKE_INSTALL_RPATH "$ORIGIN/../lib")
-set(CMAKE_BUILD_RPATH "${CMAKE_SOURCE_DIR}/vendor/liboqs/lib")
-
 # =========================================================================
 # Build — Test Suite
 # =========================================================================
@@ -351,16 +359,33 @@ set_target_properties(bench_runner PROPERTIES
 # Install
 # =========================================================================
 
+# Components: runtime (server + bundled liboqs), devel (crypto library and
+# headers), config (/etc/pq-tls-server/pq-tls-server.conf; overwritten by a
+# plain `cmake --install`, scripts/install.sh keeps an existing one).
 install(TARGETS pq-tls-server
     RUNTIME DESTINATION bin
+    COMPONENT runtime
 )
+
+if(PQ_BUNDLE_LIBOQS)
+    install(DIRECTORY ${OQS_LIBRARY_DIR}/
+        DESTINATION lib
+        COMPONENT runtime
+        USE_SOURCE_PERMISSIONS
+        FILES_MATCHING PATTERN "liboqs.so*"
+        PATTERN "cmake" EXCLUDE
+        PATTERN "pkgconfig" EXCLUDE
+    )
+endif()
 
 install(TARGETS pq_common
     ARCHIVE DESTINATION lib
+    COMPONENT devel
 )
 
 install(DIRECTORY src/common/
     DESTINATION include/pq-tls
+    COMPONENT devel
     FILES_MATCHING PATTERN "*.h"
 )
 

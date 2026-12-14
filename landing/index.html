@@ -231,7 +231,7 @@
     <div class="links">
       <a href="#features">Features</a>
       <a href="https://github.com/vamshikrishnaDoddikadi/pq-tls-server" target="_blank">GitHub</a>
-      <a href="https://github.com/vamshikrishnaDoddikadi/pq-tls-server/blob/main/INSTALL.md" target="_blank">Docs</a>
+      <a href="https://github.com/vamshikrishnaDoddikadi/pq-tls-server/blob/master/INSTALL.md" target="_blank">Docs</a>
       <a href="#pricing" class="btn">Enterprise</a>
     </div>
   </nav>
@@ -245,7 +245,7 @@
       <p>A single-binary TLS termination proxy with NIST-standard ML-KEM-768 key exchange. Drop-in quantum resistance for any HTTP service.</p>
       <div class="cta-group">
         <a href="https://github.com/vamshikrishnaDoddikadi/pq-tls-server" class="cta-primary">GitHub →</a>
-        <a href="https://github.com/vamshikrishnaDoddikadi/pq-tls-server/blob/main/INSTALL.md" class="cta-secondary">Install Guide</a>
+        <a href="https://github.com/vamshikrishnaDoddikadi/pq-tls-server/blob/master/INSTALL.md" class="cta-secondary">Install Guide</a>
       </div>
       <div class="badge-group">
         <img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT">
@@ -298,12 +298,14 @@
     <div class="container">
       <h2>Get Started in 60 Seconds</h2>
       <div class="code-block">
-        <span class="comment"># Run PQ-TLS Server with Docker</span><br>
-        docker run -d \ <br>
-        &nbsp;&nbsp;-p 8443:8443 -p 9090:9090 \ <br>
+        <span class="comment"># Build the image and make a test certificate</span><br>
+        git clone https://github.com/vamshikrishnaDoddikadi/pq-tls-server.git &amp;&amp; cd pq-tls-server<br>
+        docker build -t pq-tls-server . &amp;&amp; scripts/gen-certs.sh<br><br>
+        <span class="comment"># Run it in front of your app</span><br>
+        docker run -d --user "$(id -u):$(id -g)" \ <br>
+        &nbsp;&nbsp;-p 8443:8443 -p 127.0.0.1:9090:9090 \ <br>
         &nbsp;&nbsp;-v ./certs:/etc/pq-tls-server/certs:ro \ <br>
-        &nbsp;&nbsp;vamshikrishna/pq-tls-server \ <br>
-        &nbsp;&nbsp;--backend your-app:8080 --health-port 9090<br><br>
+        &nbsp;&nbsp;pq-tls-server --backend your-app:8080<br><br>
         <span class="comment"># Test with curl</span><br>
         curl --cacert certs/ca.crt https://localhost:8443/ <br><br>
         <span class="comment"># Open dashboard at http://localhost:9090</span>

@@ -2,7 +2,7 @@
 # =========================================================================
 # Build the pinned post-quantum dependencies into vendor/.
 #
-#   scripts/build-deps.sh                 liboqs + oqs-provider + Chart.js
+#   scripts/build-deps.sh                 liboqs + oqs-provider
 #   scripts/build-deps.sh --no-provider   skip oqs-provider (OpenSSL >= 3.5)
 #
 # Environment:
@@ -50,10 +50,12 @@ clone_pinned() {
 }
 
 stamp_ok() { [ -f "$1/.pinned" ] && [ "$(cat "$1/.pinned")" = "$2" ]; }
+# liboqs is rebuilt when the commit or the algorithm list changes.
+OQS_STAMP="$LIBOQS_COMMIT $LIBOQS_ALGS"
 
 # ---- liboqs ---------------------------------------------------------------
 OQS_PREFIX="$VENDOR_DIR/liboqs"
-if stamp_ok "$OQS_PREFIX" "$LIBOQS_COMMIT"; then
+if stamp_ok "$OQS_PREFIX" "$OQS_STAMP"; then
     log "liboqs $LIBOQS_VERSION already built"
 else
     log "Building liboqs $LIBOQS_VERSION"
@@ -67,7 +69,7 @@ else
         -DOQS_MINIMAL_BUILD="$LIBOQS_ALGS" \
         "${CMAKE_OPENSSL[@]}" >/dev/null
     ninja -C "$WORK/liboqs/build" -j "$JOBS" install >/dev/null
-    echo "$LIBOQS_COMMIT" >"$OQS_PREFIX/.pinned"
+    echo "$OQS_STAMP" >"$OQS_PREFIX/.pinned"
 fi
 
 # ---- oqs-provider ---------------------------------------------------------
@@ -89,20 +91,6 @@ if [ "$WITH_PROVIDER" = 1 ]; then
         [ -f "$PROV_DIR/build/lib/oqsprovider.so" ] || { echo "oqsprovider.so not built" >&2; exit 1; }
         echo "$OQS_PROVIDER_COMMIT" >"$PROV_DIR/.pinned"
     fi
-fi
-
-# ---- Chart.js (dashboard) -------------------------------------------------
-CHART_JS="$ROOT/src/mgmt/static/vendor/chart.min.js"
-if [ -s "$CHART_JS" ] && head -c 64 "$CHART_JS" | grep -q "Chart.js v$CHARTJS_VERSION" 2>/dev/null; then
-    log "Chart.js $CHARTJS_VERSION already present"
-else
-    log "Fetching Chart.js $CHARTJS_VERSION"
-    curl -fsSL -o "$WORK/chartjs.tgz" \
-        "https://registry.npmjs.org/chart.js/-/chart.js-$CHARTJS_VERSION.tgz"
-    echo "$CHARTJS_TARBALL_SHA256  $WORK/chartjs.tgz" | sha256sum -c --quiet -
-    tar -xzf "$WORK/chartjs.tgz" -C "$WORK" package/dist/chart.umd.js
-    mkdir -p "$(dirname "$CHART_JS")"
-    cp "$WORK/package/dist/chart.umd.js" "$CHART_JS"
 fi
 
 log "Dependencies ready in $VENDOR_DIR"

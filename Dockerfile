@@ -9,15 +9,20 @@
 # Build:
 #   docker build -t pq-tls-server .
 #
-# Run:
-#   docker run -p 8443:8443 \
+# Run (certificates from scripts/gen-certs.sh in ./certs; --user lets the
+# container read the 0600 key; host.docker.internal needs --add-host on
+# Linux):
+#   docker run --user "$(id -u):$(id -g)" \
+#     --add-host=host.docker.internal:host-gateway \
+#     -p 8443:8443 -p 127.0.0.1:9090:9090 \
 #     -v ./certs:/etc/pq-tls-server/certs:ro \
-#     pq-tls-server --config /etc/pq-tls-server/pq-tls-server.conf \
-#                   --backend host.docker.internal:8080
+#     pq-tls-server --backend host.docker.internal:8080
+#
+# The image configuration is deploy/docker/pq-tls-server.conf.
 # =========================================================================
 
 # --- Stage 1: build ------------------------------------------------------
-FROM debian:trixie-slim AS builder
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS builder
 
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -32,7 +37,11 @@ COPY scripts/deps.env scripts/build-deps.sh scripts/
 RUN VENDOR_DIR=/opt/pq-tls/vendor scripts/build-deps.sh --no-provider
 
 COPY . .
-RUN bash tools/embed_assets.sh \
+# The dashboard's Chart.js is committed; refuse a modified copy.
+RUN . scripts/deps.env \
+    && f=src/mgmt/static/vendor/chart.min.js \
+    && if [ -e "$f" ]; then echo "$CHARTJS_SHA256  $f" | sha256sum -c -; fi \
+    && bash tools/embed_assets.sh \
     && cmake -S . -B build -GNinja -DCMAKE_BUILD_TYPE=Release \
         -DOQS_INCLUDE_DIR=/opt/pq-tls/vendor/liboqs/include \
         -DOQS_LIBRARY=/opt/pq-tls/vendor/liboqs/lib/liboqs.so \
@@ -41,7 +50,7 @@ RUN bash tools/embed_assets.sh \
     && LD_LIBRARY_PATH=/opt/pq-tls/vendor/liboqs/lib tests/e2e/e2e.sh build/bin/pq-tls-server
 
 # --- Stage 2: runtime ----------------------------------------------------
-FROM debian:trixie-slim
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -52,7 +61,7 @@ COPY --from=builder /opt/pq-tls/vendor/liboqs/lib/ /app/vendor/liboqs/lib/
 RUN echo "/app/vendor/liboqs/lib" > /etc/ld.so.conf.d/pq-tls.conf && ldconfig
 
 COPY --from=builder /src/build/bin/pq-tls-server /app/bin/pq-tls-server
-COPY etc/pq-tls-server.conf /etc/pq-tls-server/pq-tls-server.conf
+COPY deploy/docker/pq-tls-server.conf /etc/pq-tls-server/pq-tls-server.conf
 
 # Fixed numeric UID/GID so Kubernetes runAsNonRoot can verify it.
 RUN groupadd --system --gid 10001 pq-tls \
@@ -67,11 +76,15 @@ LABEL org.opencontainers.image.title="pq-tls-server" \
       org.opencontainers.image.licenses="MIT"
 
 EXPOSE 8443 9090
+# Relative paths in the configuration (e.g. [mgmt] cert_store) resolve here.
+WORKDIR /etc/pq-tls-server
 USER 10001:10001
 
-# The TLS listener accepts TCP connections.
+# GET /health on the management port ([health] port in the image config).
+# (A bare TCP connect to 8443 would be logged and counted as a failed TLS
+# handshake every interval.)
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/8443' || exit 1
+    CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9090 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && read -r s c _ <&3 && [ \"$c\" = 200 ]"]
 
 # SIGTERM triggers a graceful drain (drain_timeout, default 10 s).
 STOPSIGNAL SIGTERM

@@ -154,7 +154,8 @@ hud_info() { echo -e "  ${C}[INFO]${RS} $1"; }
 
 progress_bar() {
     local cur="$1" total="$2" label="${3:-}"
-    local w=40 pct=0 filled=0 empty=$w
+    local w=40
+    local pct=0 filled=0 empty=$w
     if (( total > 0 )); then
         pct=$(( cur * 100 / total ))
         filled=$(( cur * w / total ))
@@ -192,14 +193,13 @@ fire_request() {
     # Capture -w output separately — do NOT use || echo fallback.
     local raw
     raw=$(curl -sk -o /dev/null \
-        -w '%{http_code} %{time_total} %{ssl_version}/%{ssl_cipher}' \
+        -w '%{http_code} %{time_total}' \
         --connect-timeout "$timeout" --max-time "$((timeout + 5))" \
         "$url" 2>/dev/null) || true
 
-    local code time_s ssl_info
+    local code time_s
     code=$(echo "$raw" | awk '{print $1}')
     time_s=$(echo "$raw" | awk '{print $2}')
-    ssl_info=$(echo "$raw" | awk '{print $3}')
 
     # Fallbacks for empty values
     [[ -z "$code" ]]   && code="000"
@@ -226,16 +226,11 @@ fire_request() {
         atomic_max "$RESULTS_DIR/latency_max" "$latency_ms"
     fi
 
-    # PQ detection from cipher string
-    if echo "$ssl_info" | grep -qi "mlkem\|kyber\|X25519MLKEM"; then
-        atomic_add "$RESULTS_DIR/total_pq" 1
-    else
-        atomic_add "$RESULTS_DIR/total_classical" 1
-    fi
+    # PQ vs classical is counted by the server (/api/stats), see phase_report.
 
     if [[ "$VERBOSE" == "true" ]]; then
         if [[ "$code" =~ ^[23] ]]; then
-            echo -e "    ${DM}${tag}${RS} ${G}${code}${RS} ${DM}${latency_ms}ms ${ssl_info}${RS}"
+            echo -e "    ${DM}${tag}${RS} ${G}${code}${RS} ${DM}${latency_ms}ms${RS}"
         else
             echo -e "    ${DM}${tag}${RS} ${R}${code}${RS} ${DM}${latency_ms}ms${RS}"
         fi
@@ -343,7 +338,7 @@ phase_recon() {
         hud_fail "Cannot reach ${TLS_URL}  (HTTP ${code})"
         echo ""
         echo -e "  ${Y}The server must be running FIRST.${RS}"
-        echo -e "  ${W}  Terminal 1:  bash /mnt/c/Users/vamsh/Desktop/pq-tls-server/scripts/build-and-run.sh${RS}"
+        echo -e "  ${W}  Terminal 1:  scripts/build-and-run.sh${RS}"
         echo -e "  ${DM}  Wait for \"PQ-TLS Server is LIVE!\" then re-run this test in Terminal 2.${RS}"
         echo ""
         echo -e "  ${DM}All WSL2 distros share 127.0.0.1 — no port-forwarding needed.${RS}"
@@ -360,13 +355,20 @@ phase_recon() {
         hud_warn "Management API not reachable — server-side deltas will be empty"
     fi
 
-    # ---- TLS cipher probe ----
+    # ---- TLS handshake probe (curl -w has no cipher/group variables) ----
     hud_info "Probing TLS handshake..."
-    local cipher_info
-    cipher_info=$(curl -sk -o /dev/null \
-        -w '%{ssl_version} | %{ssl_cipher}' \
-        --connect-timeout 5 "${TLS_URL}/" 2>/dev/null) || true
-    hud_line "Negotiated" "${cipher_info:-unknown}" "$G"
+    local hs proto cipher group
+    if command -v openssl >/dev/null; then
+        hs=$(echo | timeout 8 openssl s_client -connect "${TARGET}:${PORT}" \
+            -servername "${TARGET}" 2>&1) || true
+        proto=$(sed -n 's/^New, \(TLSv[0-9.]*\), Cipher is \(.*\)$/\1/p' <<<"$hs" | head -1)
+        cipher=$(sed -n 's/^New, TLSv[0-9.]*, Cipher is \(.*\)$/\1/p' <<<"$hs" | head -1)
+        group=$(sed -n -e 's/^Negotiated TLS1.3 group: //p' \
+            -e 's/^\(Server\|Peer\) Temp Key: \([^,]*\).*/\2/p' <<<"$hs" | head -1)
+        hud_line "Negotiated" "${proto:-?} | ${cipher:-?} | ${group:-?}" "$G"
+    else
+        hud_line "Negotiated" "unknown (openssl CLI not found)" "$Y"
+    fi
 
     # ---- Baseline snapshot ----
     snapshot_stats "baseline"
@@ -578,8 +580,16 @@ phase_report() {
     local total_sent; total_sent=$(cat "$RESULTS_DIR/total_sent")
     local total_ok;   total_ok=$(cat "$RESULTS_DIR/total_ok")
     local total_fail; total_fail=$(cat "$RESULTS_DIR/total_fail")
-    local total_pq;   total_pq=$(cat "$RESULTS_DIR/total_pq")
-    local total_cl;   total_cl=$(cat "$RESULTS_DIR/total_classical")
+    # Handshake counts come from the server (/api/stats delta since recon);
+    # curl cannot report the negotiated group.
+    local total_pq=0 total_cl=0
+    snapshot_stats "report"
+    if [[ -s "$RESULTS_DIR/snap_baseline.json" && -s "$RESULTS_DIR/snap_report.json" ]]; then
+        local bj aj
+        bj=$(cat "$RESULTS_DIR/snap_baseline.json"); aj=$(cat "$RESULTS_DIR/snap_report.json")
+        total_pq=$(( $(json_int "$aj" pq_negotiations) - $(json_int "$bj" pq_negotiations) ))
+        total_cl=$(( $(json_int "$aj" classical_negotiations) - $(json_int "$bj" classical_negotiations) ))
+    fi
 
     # Latency percentiles
     local lat_min lat_max lat_avg p50 p95 p99

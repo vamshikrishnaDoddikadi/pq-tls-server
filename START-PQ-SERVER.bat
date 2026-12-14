@@ -6,5 +6,6 @@ echo    Building liboqs + PQ-TLS Server in WSL
 echo    This may take a few minutes first time
 echo   ========================================
 echo.
-wsl bash /mnt/c/Users/vamsh/Desktop/pq-tls-server/scripts/build-and-run.sh
+rem Runs scripts/build-and-run.sh from the folder this file is in.
+wsl --cd "%~dp0." bash scripts/build-and-run.sh
 pause

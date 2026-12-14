@@ -43,7 +43,7 @@ if [ ! -f build/bin/pq-tls-server ]; then
 fi
 
 # 2) Start backend
-echo -e "${GREEN}[demo] Starting HTTP backend on :8080...${NC}"
+echo -e "${GREEN}[demo] Starting HTTP backend on 127.0.0.1:8080...${NC}"
 python3 examples/backend/backend.py &
 BACKEND_PID=$!
 sleep 1
@@ -54,18 +54,12 @@ if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
     exit 1
 fi
 
-# 3) Start PQ-TLS server
-echo -e "${GREEN}[demo] Starting PQ-TLS server on :8443...${NC}"
-OPENSSL_MODULES="$PROJECT_DIR/vendor/oqs-provider/build/lib" \
-LD_LIBRARY_PATH="vendor/openssl/lib:vendor/liboqs/lib:${LD_LIBRARY_PATH:-}" \
-    ./build/bin/pq-tls-server \
-    --cert examples/certs/server-cert.pem \
-    --key  examples/certs/server-key.pem \
-    --backend 127.0.0.1:8080 \
-    --health-port 9090 \
-    --workers 2 \
-    --rate-limit 100 \
-    --verbose &
+# 3) Start PQ-TLS server (examples/demo.conf: 127.0.0.1 only, dashboard on
+#    127.0.0.1:9090; the committed demo certificate's key is public)
+echo -e "${GREEN}[demo] Starting PQ-TLS server on 127.0.0.1:8443...${NC}"
+OPENSSL_MODULES="${OPENSSL_MODULES:-$PROJECT_DIR/vendor/oqs-provider/build/lib}" \
+LD_LIBRARY_PATH="vendor/liboqs/lib:${LD_LIBRARY_PATH:-}" \
+    ./build/bin/pq-tls-server --config examples/demo.conf &
 SERVER_PID=$!
 sleep 2
 

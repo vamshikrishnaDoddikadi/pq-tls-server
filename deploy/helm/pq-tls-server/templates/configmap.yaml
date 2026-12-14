@@ -56,7 +56,10 @@ data:
     [health]
     port = {{ .Values.server.mgmtPort }}
 
-    {{- if gt .Values.rateLimit.perIp 0 }}
+    [mgmt]
+    bind = 0.0.0.0
+
+    {{- if gt (int .Values.rateLimit.perIp) 0 }}
     [rate_limit]
     per_ip = {{ .Values.rateLimit.perIp }}
     burst = {{ .Values.rateLimit.burst }}
