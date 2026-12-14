@@ -1591,7 +1591,7 @@ void mgmt_api_logs_recent(mgmt_api_ctx_t *ctx) {
         if (lines_param) {
             char *endptr = NULL;
             long ctmp = strtol(lines_param + 6, &endptr, 10);
-            if (*endptr == '\0' && ctmp > 0) {
+            if ((*endptr == '\0' || *endptr == '&') && ctmp > 0) {
                 count = (int)ctmp;
             }
         }
@@ -1599,10 +1599,18 @@ void mgmt_api_logs_recent(mgmt_api_ctx_t *ctx) {
     if (count <= 0) count = 100;
     if (count > LOG_RING_SIZE) count = LOG_RING_SIZE;
 
-    char buf[65536];
-    int n = log_streamer_recent(buf, sizeof(buf), count);
-    (void)n;
-    send_http(ctx->client_fd, "200 OK", "application/json", buf, strlen(buf));
+    /* Room for the worst case (every character escaped as \uXXXX), so the
+     * whole ring always fits: log_streamer_recent() returns "[]" when the
+     * buffer is too small. */
+    size_t cap = (size_t)count * (6 * (LOG_LINE_MAX + 48) + 64) + 16;
+    char *buf = malloc(cap);
+    if (!buf) {
+        send_error(ctx->client_fd, "503 Service Unavailable", "Out of memory");
+        return;
+    }
+    int n = log_streamer_recent(buf, cap, count);
+    send_http(ctx->client_fd, "200 OK", "application/json", buf, n > 0 ? (size_t)n : 0);
+    free(buf);
 }
 
 /* ======================================================================== */
