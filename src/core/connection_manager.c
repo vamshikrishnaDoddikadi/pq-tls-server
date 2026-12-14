@@ -789,6 +789,37 @@ static void set_io_timeout(int fd, int timeout_ms) {
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
+/**
+ * SSL_accept bounded by an absolute deadline. SO_RCVTIMEO only bounds each
+ * read, so a client trickling its ClientHello one byte at a time could hold
+ * a connection slot indefinitely.
+ * @return 1 on success, 0 on a handshake error, -1 when the deadline passed.
+ */
+static int accept_with_deadline(SSL *ssl, int fd, int timeout_ms) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+        return SSL_accept(ssl) == 1 ? 1 : 0;
+    struct timespec t0, now;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int rc;
+    for (;;) {
+        int r = SSL_accept(ssl);
+        if (r == 1) { rc = 1; break; }
+        int e = SSL_get_error(ssl, r);
+        if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) { rc = 0; break; }
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long left = timeout_ms - ((now.tv_sec - t0.tv_sec) * 1000L +
+                                  (now.tv_nsec - t0.tv_nsec) / 1000000L);
+        if (left <= 0) { rc = -1; break; }
+        struct pollfd pfd = { .fd = fd, .events = e == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT };
+        int pr = poll(&pfd, 1, (int)left);
+        if (pr == 0) { rc = -1; break; }
+        if (pr < 0 && errno != EINTR) { rc = 0; break; }
+    }
+    fcntl(fd, F_SETFL, flags);
+    return rc;
+}
+
 static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
                               const struct sockaddr_storage *peer, int slot) {
     pq_connection_t conn;
@@ -857,14 +888,16 @@ static void handle_connection(pq_conn_manager_t *mgr, int client_fd,
 
     struct timespec hs_start, hs_end;
     clock_gettime(CLOCK_MONOTONIC, &hs_start);
-    if (SSL_accept(ssl) != 1) {
+    int hs = accept_with_deadline(ssl, client_fd, hs_timeout);
+    if (hs != 1) {
         unsigned long err = ERR_peek_last_error();
-        char err_buf[256] = "connection closed or timed out";
-        if (err) ERR_error_string_n(err, err_buf, sizeof(err_buf));
+        char err_buf[256] = "connection closed";
+        if (hs < 0) snprintf(err_buf, sizeof(err_buf), "not completed within %d ms", hs_timeout);
+        else if (err) ERR_error_string_n(err, err_buf, sizeof(err_buf));
         ERR_clear_error();
+        atomic_fetch_add(&mgr->total_handshake_failures, 1);
         LOG_INFO(mgr, "TLS handshake failed from %s:%u: %s",
                  conn.client_addr, conn.client_port, err_buf);
-        atomic_fetch_add(&mgr->total_handshake_failures, 1);
         goto cleanup;
     }
     clock_gettime(CLOCK_MONOTONIC, &hs_end);

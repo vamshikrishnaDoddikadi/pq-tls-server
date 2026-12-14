@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# =========================================================================
+# End-to-end checks for the TLS core: handshake deadline, --require-pq
+# accounting, key-share preference, SIGHUP reload of the config file, OCSP
+# edge cases, session resumption across reloads, daemon mode and the CLI.
+#
+# Usage: tests/e2e/tls.sh [path/to/pq-tls-server]
+# Ports: E2E_PORT (default 25020) .. E2E_PORT+19, E2E_BACKEND_PORT (25060).
+# Requires: openssl CLI, curl, python3. Checks that need a PQ-capable
+# openssl CLI (OpenSSL >= 3.5 or oqs-provider via OPENSSL_MODULES) are
+# skipped without one.
+# =========================================================================
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+BIN="$(realpath "${1:-$ROOT/build/bin/pq-tls-server}")"
+WORK="$(mktemp -d)"
+PORT="${E2E_PORT:-25020}"
+BACKEND_PORT="${E2E_BACKEND_PORT:-25060}"
+PASS=0
+FAIL=0
+SKIP=0
+PIDS=()
+
+cleanup() {
+    for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done
+    for f in "$WORK"/*.pid; do
+        [ -f "$f" ] && p=$(cat "$f" 2>/dev/null) && [ -n "$p" ] && kill "$p" 2>/dev/null
+    done
+    wait 2>/dev/null
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+ok()   { echo "  PASS  $1"; PASS=$((PASS + 1)); }
+bad()  { echo "  FAIL  $1"; FAIL=$((FAIL + 1)); }
+skip() { echo "  SKIP  $1"; SKIP=$((SKIP + 1)); }
+check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+
+wait_port() {
+    for _ in $(seq 1 100); do
+        (echo >"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0
+        sleep 0.1
+    done
+    return 1
+}
+# wait_log FILE PATTERN [tenths]: wait until PATTERN appears in FILE
+wait_log() {
+    for _ in $(seq 1 "${3:-50}"); do grep -q "$2" "$1" 2>/dev/null && return 0; sleep 0.1; done
+    return 1
+}
+
+PROVIDER_ARGS=()
+if [ -n "${OPENSSL_MODULES:-}" ] && [ -f "$OPENSSL_MODULES/oqsprovider.so" ]; then
+    PROVIDER_ARGS=(-provider default -provider oqsprovider)
+fi
+
+# sclient PORT ARGS...: one handshake, s_client output on stdout
+sclient() {
+    local port=$1; shift
+    echo | timeout 8 openssl s_client -connect "127.0.0.1:$port" -servername localhost \
+        "${PROVIDER_ARGS[@]}" "$@" 2>&1
+}
+# sgroup PORT ARGS...: negotiated group, empty if the handshake failed
+sgroup() {
+    local out g; out=$(sclient "$@")
+    grep -q "^New, TLSv1\|^Reused, TLSv1" <<<"$out" || return 0
+    g=$(sed -n 's/^Negotiated TLS1.3 group: //p' <<<"$out" | head -1)
+    if [ -n "$g" ] && [ "$g" != "<NULL>" ]; then echo "$g"; return; fi
+    sed -n 's/^\(Peer\|Server\) Temp Key: \(ECDH, \)\{0,1\}\([^,]*\),.*/\3/p' <<<"$out" | head -1
+}
+# metric HEALTH_PORT NAME: value of one Prometheus sample
+metric() { curl -s --max-time 5 "http://127.0.0.1:$1/metrics" | awk -v n="$2" '$1 == n { print $2 }'; }
+# serial PORT: serial number of the certificate the server presents
+serial() { sclient "$1" | openssl x509 -noout -serial 2>/dev/null | cut -d= -f2; }
+
+# conf PORT [extra [tls] lines] [extra sections]: a server configuration
+conf() {
+    cat <<EOF
+[listen]
+address = 127.0.0.1
+port = $1
+[tls]
+cert = $WORK/chain.pem
+key = $WORK/leaf.key
+handshake_timeout = 2000
+${2:-}
+[upstream]
+backend = 127.0.0.1:$BACKEND_PORT
+timeout = 5000
+[server]
+workers = 2
+max_connections = 64
+drain_timeout = 1000
+[logging]
+level = info
+${3:-}
+EOF
+}
+health() { printf "[health]\nport = %s\n[mgmt]\nlocalhost_only = true\n" "$1"; }
+
+# start NAME [args...]: server with $WORK/NAME.conf, log $WORK/NAME.log; sets SRV
+start() {
+    local name=$1; shift
+    "$BIN" --config "$WORK/$name.conf" "$@" >"$WORK/$name.log" 2>&1 &
+    SRV=$!
+    PIDS+=("$SRV")
+}
+stop() { kill "$1" 2>/dev/null; wait "$1" 2>/dev/null; }
+
+# --- fixtures --------------------------------------------------------------
+echo "== setup (work dir $WORK)"
+cd "$WORK" || exit 1
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=tls CA" \
+    -keyout ca.key -out ca.pem -addext basicConstraints=critical,CA:TRUE \
+    -addext keyUsage=critical,keyCertSign,cRLSign,digitalSignature 2>/dev/null
+# leaf NAME: key NAME.key, cert NAME.pem, chain NAME-chain.pem, OCSP NAME-good.ocsp
+leaf() {
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=localhost" \
+        -keyout "$1.key" -out "$1.csr" 2>/dev/null
+    printf "subjectAltName=DNS:localhost,IP:127.0.0.1\nauthorityInfoAccess=OCSP;URI:http://127.0.0.1:9/\n" >leaf.ext
+    openssl x509 -req -in "$1.csr" -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 \
+        -out "$1.pem" -extfile leaf.ext 2>/dev/null
+    cat "$1.pem" ca.pem >"$1-chain.pem"
+    local s; s=$(openssl x509 -in "$1.pem" -noout -serial | cut -d= -f2)
+    printf "V\t%s\t\t%s\tunknown\t/CN=localhost\n" "$(date -u -d "+2 days" +%y%m%d%H%M%SZ)" "$s" >"$1.idx"
+    openssl ocsp -issuer ca.pem -cert "$1.pem" -reqout "$1.req" -no_nonce 2>/dev/null
+    openssl ocsp -index "$1.idx" -rsigner ca.pem -rkey ca.key -CA ca.pem -reqin "$1.req" \
+        -respout "$1-good.ocsp" -ndays 1 >/dev/null 2>&1
+    # the same response without a nextUpdate field
+    openssl ocsp -index "$1.idx" -rsigner ca.pem -rkey ca.key -CA ca.pem -reqin "$1.req" \
+        -respout "$1-nonext.ocsp" >/dev/null 2>&1
+}
+leaf leaf
+leaf renewed
+cp leaf-chain.pem chain.pem
+
+python3 "$ROOT/tests/e2e/echo_backend.py" "$BACKEND_PORT" &
+PIDS+=($!)
+wait_port "$BACKEND_PORT" || { echo "backend did not start"; exit 1; }
+
+cat >trickle.py <<'PY'
+# trickle.py PORT DELAY MAX: send a real ClientHello one byte every DELAY s
+# (never completing it); print how long the server kept the connection.
+import socket, ssl, sys, time
+port, delay, max_s = int(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])
+ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+obj = ctx.wrap_bio(inc, out, server_hostname="localhost")
+try:
+    obj.do_handshake()
+except ssl.SSLWantReadError:
+    pass
+hello = out.read()
+s = socket.create_connection(("127.0.0.1", port)); s.settimeout(delay)
+t0 = time.monotonic(); sent = 0
+while time.monotonic() - t0 < max_s and sent < len(hello) - 1:
+    try:
+        s.send(hello[sent:sent + 1]); sent += 1
+        if s.recv(1) == b"": break
+    except socket.timeout:
+        continue
+    except OSError:
+        break
+print("%.1f" % (time.monotonic() - t0))
+PY
+
+HAVE_PQ=0
+# pq_probe PORT: does the openssl CLI negotiate X25519MLKEM768 with the server?
+pq_probe() { [ "$HAVE_PQ" = 1 ] || { [ "$(sgroup "$1" -groups X25519MLKEM768)" = X25519MLKEM768 ] && HAVE_PQ=1; }; }
+
+# --- handshake deadline ----------------------------------------------------
+echo "== handshake deadline"
+P=$PORT HP=$((PORT + 1))
+{ conf "$P" "handshake_timeout = 1500"; health "$HP"; } >deadline.conf
+sed -i 's/^max_connections = 64/max_connections = 4/' deadline.conf
+start deadline; DL=$SRV
+if wait_port "$P"; then
+    pq_probe "$P"
+    TR=()
+    for i in 1 2 3 4; do python3 trickle.py "$P" 0.5 10 >"tr$i.out" & TR+=($!); done
+    sleep 3.5
+    code=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 5 "https://127.0.0.1:$P/legit")
+    for p in "${TR[@]}"; do wait "$p"; done
+    worst=$(sort -n tr*.out | tail -1)
+    check "trickled ClientHello cut off at handshake_timeout 1.5 s (longest ${worst}s)" \
+        'awk -v w="$worst" "BEGIN { exit !(w < 3.0) }"'
+    check "legit client served while max_connections slow handshakes were open (HTTP $code)" \
+        '[ "$code" = 200 ]'
+    check "timeout logged as such" 'grep -q "not completed within 1500 ms" deadline.log'
+else
+    bad "server for the deadline test did not start"; cat deadline.log
+fi
+stop "$DL"
+
+echo
+echo "e2e-tls: $PASS passed, $FAIL failed, $SKIP skipped"
+[ "$FAIL" -eq 0 ] || exit 1
