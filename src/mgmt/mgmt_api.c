@@ -153,6 +153,42 @@ static int valid_sni(const char *s) {
     return 1;
 }
 
+/* Backend host: an IP address, a DNS name (letters, digits, '-', '_', '.')
+ * or unix:/absolute/path. Nothing that the config file syntax would read
+ * differently (';' options, "tls://" prefixes, spaces, '#'). */
+static int valid_backend_host(const char *h) {
+    if (strncmp(h, "unix:", 5) == 0) {
+        if (h[5] != '/') return 0;
+        for (const char *p = h + 5; *p; p++)
+            if ((unsigned char)*p <= ' ' || *p == ';' || *p == 0x7f) return 0;
+        return 1;
+    }
+    unsigned char a[16];
+    if (inet_pton(AF_INET, h, a) == 1 || inet_pton(AF_INET6, h, a) == 1) return 1;
+    size_t n = strlen(h);
+    if (n == 0 || n > 253 || h[0] == '.' || h[0] == '-') return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = h[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '-' || c == '.' || c == '_'))
+            return 0;
+    }
+    return 1;
+}
+
+/* The backend, written as the config file spells it and parsed back by the
+ * config loader, must come out unchanged: what is applied now is what the
+ * server loads after a restart. */
+static int backend_round_trips(const pq_upstream_t *u) {
+    char spec[1024];
+    pq_upstream_t back;
+    return pq_config_format_backend(u, spec, sizeof(spec)) == 0 &&
+           pq_server_config_parse_backend(spec, &back) == 0 &&
+           strcmp(back.host, u->host) == 0 && back.port == u->port &&
+           back.weight == u->weight && back.use_tls == u->use_tls &&
+           strcmp(back.sni, u->sni) == 0;
+}
+
 /* TLS group lists: names, separators and OpenSSL 3.5 list syntax only. */
 static int valid_groups(const char *s) {
     for (; *s; s++) {
@@ -744,6 +780,7 @@ void mgmt_api_config_put_upstreams(mgmt_api_ctx_t *ctx) {
      * replaced atomically (under the config lock) only if every entry is valid. */
     pq_upstream_t list[PQ_MAX_UPSTREAMS];
     int count = 0, have_list = 0, bad = 0;
+    char bad_host[256] = "";
     json_parser_t jp;
     jp_init(&jp, ctx->body, ctx->body_len);
 
@@ -796,7 +833,8 @@ void mgmt_api_config_put_upstreams(mgmt_api_ctx_t *ctx) {
                     }
 
                     int is_unix = strncmp(u->host, "unix:", 5) == 0;
-                    if (!u->host[0] || !valid_text(u->host) || (is_unix && u->use_tls) ||
+                    snprintf(bad_host, sizeof(bad_host), "%s", u->host);
+                    if (!valid_backend_host(u->host) || (is_unix && u->use_tls) ||
                         !valid_sni(u->sni) || (u->sni[0] && !u->use_tls) ||
                         weight < 1 || weight > 100 ||
                         (!is_unix && (port < 1 || port > 65535))) {
@@ -805,6 +843,11 @@ void mgmt_api_config_put_upstreams(mgmt_api_ctx_t *ctx) {
                     }
                     u->port = is_unix ? 0 : (uint16_t)port;
                     u->weight = (int)weight;
+                    if (!backend_round_trips(u)) {
+                        bad = 2;
+                        break;
+                    }
+                    bad_host[0] = '\0';
                     count++;
                 }
                 break;
@@ -824,10 +867,18 @@ void mgmt_api_config_put_upstreams(mgmt_api_ctx_t *ctx) {
         }
     }
 
+    if (bad == 2) {
+        send_error_fmt(ctx->client_fd, "400 Bad Request",
+                       "Invalid backend '%s': the configuration file cannot hold it as entered "
+                       "(unix: backends take no weight)", bad_host);
+        return;
+    }
     if (bad || (have_list && count == 0)) {
-        send_error(ctx->client_fd, "400 Bad Request",
-                   "Invalid backends: each needs a host, a port 1-65535 (unless unix:) "
-                   "and weight 1-100; sni must be a DNS name and needs use_tls");
+        send_error_fmt(ctx->client_fd, "400 Bad Request",
+                       "Invalid backend%s%s%s: each needs a host (an IP address, a DNS name or "
+                       "unix:/path), a port 1-65535 (unless unix:) and weight 1-100; sni must be "
+                       "a DNS name and needs use_tls", bad_host[0] ? " '" : "s", bad_host,
+                       bad_host[0] ? "'" : "");
         return;
     }
 
