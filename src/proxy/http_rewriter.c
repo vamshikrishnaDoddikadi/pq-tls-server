@@ -932,6 +932,40 @@ static void chunk_size_line(pq_http_rewriter_t *rw, const unsigned char *l, size
     }
 }
 
+/* Chunks whose framing lies entirely in d[i..len) are skipped in place: with
+ * one-byte chunks a line copy per chunk cost ~6x the CPU. Anything else
+ * (extensions, BWS, a split line) is left to the line parser. Returns the
+ * new position. */
+static size_t skip_chunks(pq_http_rewriter_t *rw, const unsigned char *d, size_t len, size_t i) {
+    if (rw->rs == RS_CHUNK_CRLF) {
+        if (len - i < 2 || d[i] != '\r' || d[i + 1] != '\n') return i;
+        i += 2;
+        rw->rs = RS_CHUNK_SIZE;
+    }
+    while (i < len) {
+        uint64_t size = 0;
+        size_t k = i;
+        int hv;
+        while (k < len && k - i < 16 && (hv = hexval(d[k])) >= 0) {
+            size = (size << 4) | (uint64_t)hv;
+            k++;
+        }
+        if (k == i || len - k < 2 || d[k] != '\r' || d[k + 1] != '\n') break;
+        i = k + 2;
+        if (size == 0) {
+            rw->rs = RS_TRAILER;
+            break;
+        }
+        if (len - i < 2 || size > len - i - 2 || d[i + size] != '\r' || d[i + size + 1] != '\n') {
+            rw->rs_remaining = size;
+            rw->rs = RS_CHUNK_DATA;
+            break;
+        }
+        i += (size_t)size + 2;                          /* the whole chunk is here */
+    }
+    return i;
+}
+
 int pq_http_rewriter_on_response(pq_http_rewriter_t *rw, const unsigned char *data,
                                  size_t len, pq_rw_emit_fn emit, void *ctx) {
     if (!rw) return PQ_RW_OK;
@@ -951,6 +985,14 @@ int pq_http_rewriter_on_response(pq_http_rewriter_t *rw, const unsigned char *da
                 else rw->rs = RS_CHUNK_CRLF;
             }
             continue;
+        }
+
+        if ((st == RS_CHUNK_SIZE || st == RS_CHUNK_CRLF) && rw->rline_len == 0 && !rw->rline_over) {
+            size_t j = skip_chunks(rw, data, len, i);
+            if (j != i) {
+                i = j;
+                continue;
+            }
         }
 
         /* Line states: collect one LF-terminated line (CR stripped). */

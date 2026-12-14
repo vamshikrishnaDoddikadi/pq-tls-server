@@ -369,6 +369,41 @@ TEST(test_head_timer_state) {
     PASS("test_head_timer_state");
 }
 
+TEST(test_tiny_chunk_responses) {
+    /* PRX-R10: chunk framing read in place gives the same result as
+     * byte-by-byte delivery, including the fallbacks. */
+    static const char *const ok[] = {
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "1\r\na\r\n1\r\nb\r\n2;x=y\r\ncd\r\n000a\r\n0123456789\r\n0\r\nT: 1\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "1 \r\na\r\n0\r\n\r\n",
+    };
+    static const char *const lost[] = {
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "00000000000000001\r\na\r\n0\r\n\r\n",      /* 17 hex digits */
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nab\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nz\r\n",
+    };
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t t = 0; t < 2 + 3; t++) {
+            const char *r = t < 2 ? ok[t] : lost[t - 2];
+            memset(&g_a, 0, sizeof(g_a));
+            pq_http_rewriter_t *rw = pq_http_rewriter_new(INJ);
+            ASSERT(feed_all(rw, &g_a, "GET / HTTP/1.1\r\nHost: a\r\n\r\n") == 0);
+            if (pass == 0) {
+                ASSERT(respond(rw, &g_a, r) == 0);
+            } else {
+                for (size_t k = 0; r[k]; k++)
+                    ASSERT(pq_http_rewriter_on_response(rw, (const unsigned char *)r + k, 1,
+                                                        sink_emit, &g_a) == 0);
+            }
+            ASSERT(pq_http_rewriter_unanswered(rw) == (t < 2 ? 0 : -1));
+            pq_http_rewriter_free(rw);
+        }
+    }
+    PASS("test_tiny_chunk_responses");
+}
+
 TEST(test_response_tracking) {
     memset(&g_a, 0, sizeof(g_a));
     pq_http_rewriter_t *rw = pq_http_rewriter_new(INJ);
@@ -719,6 +754,7 @@ int run_http_rewriter_tests(void) {
     test_transfer_coding_params_rejected();
     test_h2c_upgrade_stripped();
     test_head_timer_state();
+    test_tiny_chunk_responses();
     test_response_tracking();
     test_connect_pipelined_not_tunnelled();
     test_upgrade_accepted();
