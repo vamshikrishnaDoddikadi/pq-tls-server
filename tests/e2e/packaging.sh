@@ -237,6 +237,22 @@ if want install-cmake; then
         check "installed binary finds liboqs without LD_LIBRARY_PATH" \
             '! env -u LD_LIBRARY_PATH ldd "$IB" | grep -q "not found"'
         check "installed binary runs (--help)" 'env -u LD_LIBRARY_PATH "$IB" --help >/dev/null 2>&1'
+        # A liboqs in a directory with other content (e.g. /usr/local/lib):
+        # only its library files are bundled.
+        oqs_inc=$(sed -n 's/^OQS_INCLUDE_DIR:PATH=//p' "$BDIR/CMakeCache.txt")
+        if [ -n "$oqs_dir" ] && [ -n "$oqs_inc" ]; then
+            mkdir -p fakelib/lib/python3/site-packages/x fakelib/lib/cmake/liboqs
+            cp -P "$oqs_dir"/liboqs.so* fakelib/lib/
+            cmake -S "$ROOT" -B fakelib/b -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+                -DOQS_LIBRARY="$WORK/fakelib/lib/liboqs.so" \
+                -DOQS_INCLUDE_DIR="$oqs_inc" >fakelib/cmake.log 2>&1 &&
+                mkdir -p fakelib/b/bin && cp "$BIN" fakelib/b/bin/ &&
+                DESTDIR="$WORK/dest2" cmake --install fakelib/b --prefix /opt/pqt --component runtime \
+                    >fakelib/inst.log 2>&1
+            check "bundles only the liboqs files, not the directory tree around them" \
+                'ls "$WORK"/dest2/opt/pqt/lib/liboqs.so.* >/dev/null 2>&1 &&
+                 [ -z "$(find "$WORK/dest2/opt/pqt/lib" -mindepth 1 -type d)" ]'
+        fi
     else
         missing "cmake --install (no CMake build dir next to $BIN)"
     fi

@@ -372,14 +372,9 @@ install(TARGETS pq-tls-server
 )
 
 if(PQ_BUNDLE_LIBOQS)
-    install(DIRECTORY ${OQS_LIBRARY_DIR}/
-        DESTINATION lib
-        COMPONENT runtime
-        USE_SOURCE_PERMISSIONS
-        FILES_MATCHING PATTERN "liboqs.so*"
-        PATTERN "cmake" EXCLUDE
-        PATTERN "pkgconfig" EXCLUDE
-    )
+    # Only the library files (symlinks stay symlinks), not the directory tree.
+    file(GLOB PQ_OQS_LIBS "${OQS_LIBRARY_DIR}/liboqs.so*")
+    install(FILES ${PQ_OQS_LIBS} DESTINATION lib COMPONENT runtime)
 endif()
 
 install(TARGETS pq_common
