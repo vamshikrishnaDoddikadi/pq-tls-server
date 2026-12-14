@@ -5,7 +5,7 @@
 # edge cases, session resumption across reloads, daemon mode and the CLI.
 #
 # Usage: tests/e2e/tls.sh [path/to/pq-tls-server]
-# Ports: E2E_PORT (default 25020) .. E2E_PORT+14, E2E_BACKEND_PORT (25060);
+# Ports: E2E_PORT (default 25020) .. E2E_PORT+21, E2E_BACKEND_PORT (25060);
 # all servers bind 127.0.0.1.
 # Requires: openssl CLI, curl, python3. Checks that need a PQ-capable
 # openssl CLI (OpenSSL >= 3.5 or oqs-provider via OPENSSL_MODULES) are
@@ -466,6 +466,17 @@ check "daemon whose startup fails: exit 1, the error on stderr, no pid file" \
 kill "$dpid" 2>/dev/null
 for _ in $(seq 1 50); do [ -e daemon.pid ] || break; sleep 0.1; done
 check "pid file removed when the daemon stops" '[ ! -e daemon.pid ] && [ -z "$(port_pid "$P")" ]'
+
+# In the foreground (systemd Type=simple) a pid file that cannot be written
+# only warns, as before pid files were written outside daemon mode.
+P=$((PORT + 20))
+conf "$P" "" "[server]
+pid_file = $WORK/no-such-dir/pq.pid" >pidfg.conf
+start pidfg; PF=$SRV
+check "foreground with an unwritable pid_file: starts, with a warning" \
+    'wait_port "$P" && grep -q "Cannot open pid file .*no-such-dir/pq.pid" pidfg.log &&
+     grep -q "Continuing without a pid file" pidfg.log'
+stop "$PF"
 
 # --- configuration file ----------------------------------------------------
 echo "== configuration file"

@@ -663,15 +663,18 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Pid file once the certificates are loaded and the port is bound */
+    /* Pid file once the certificates are loaded and the port is bound. Only
+     * a daemon's explicit one is required: in the foreground (systemd
+     * Type=simple) nothing needs it, and older versions ignored it there. */
     const char *pid_file = config.pid_file[0] ? config.pid_file
                          : config.daemonize ? DEFAULT_DAEMON_PID_FILE : NULL;
     if (pid_file && write_pid_file(pid_file) != 0) {
-        if (config.pid_file[0]) {               /* asked for explicitly: fatal */
+        if (config.daemonize && config.pid_file[0]) {
             pq_conn_manager_destroy(g_manager);
             return 1;
         }
-        fprintf(stderr, "Continuing without a pid file (set one with --pid-file)\n");
+        fprintf(stderr, "Continuing without a pid file%s\n",
+                config.daemonize ? " (set one with --pid-file)" : "");
     }
     g_manager->on_ready = daemon_ready;
 
