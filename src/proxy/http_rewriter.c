@@ -22,6 +22,8 @@
 #define PQ_RW_MAX_LINE 4096  /* chunk-size line or single trailer line */
 #define PQ_RW_MAX_XFF_LINES 16   /* X-Forwarded-For field lines per request */
 #define PQ_RW_MAX_XFF_HOPS  64   /* chain elements examined for X-Real-IP */
+#define PQ_RW_MAX_INFLIGHT 256   /* unanswered requests whose responses are followed */
+#define PQ_RW_MAX_RLINE    1024  /* kept prefix of one response line */
 
 typedef enum {
     ST_HEAD,         /* accumulating a request head                 */
@@ -35,10 +37,24 @@ typedef enum {
     ST_ERROR
 } rw_state_t;
 
+/* Response side: where the backend's byte stream is. */
+typedef enum {
+    RS_STATUS,       /* expecting a status line (a response boundary)  */
+    RS_HEADERS,      /* reading response header fields                 */
+    RS_BODY,         /* Content-Length body                            */
+    RS_CHUNK_SIZE,
+    RS_CHUNK_DATA,
+    RS_CHUNK_CRLF,
+    RS_TRAILER,
+    RS_CLOSE,        /* body ends when the backend closes              */
+    RS_TUNNEL,       /* after 101 / CONNECT 2xx: opaque                */
+    RS_LOST          /* cannot be followed: boundaries unknown         */
+} rs_state_t;
+
 struct pq_http_rewriter {
     rw_state_t    st;
     int           err;
-    int           first;            /* no request seen yet */
+    int           head_begun;       /* bytes of the next request head (or empty lines) seen */
     unsigned long requests;
 
     unsigned char head[PQ_RW_MAX_HEAD];
@@ -52,10 +68,19 @@ struct pq_http_rewriter {
 
     int           await_after_body; /* request asked for Upgrade/CONNECT */
     int           await_connect;    /* 1 = CONNECT (2xx), 0 = Upgrade (101) */
-    unsigned char status[12];
-    size_t        status_len;
     unsigned char *pending;         /* client bytes received during ST_AWAIT */
     size_t        pending_len;
+
+    /* Response tracking (pq_http_rewriter_on_response) */
+    rs_state_t    rs;
+    unsigned long responses;        /* complete final responses */
+    unsigned char req_head[PQ_RW_MAX_INFLIGHT]; /* request n was HEAD, at n % MAX */
+    int           rs_code;
+    int           rs_cl_seen, rs_te, rs_chunked;
+    uint64_t      rs_cl, rs_remaining;
+    unsigned char rline[PQ_RW_MAX_RLINE];
+    size_t        rline_len;
+    int           rline_over;       /* the line was longer than rline */
 
     char          inject[PQ_RW_MAX_INJECT];
     size_t        inject_len;
@@ -87,6 +112,8 @@ static int is_field_char(unsigned char c) {
 
 static int is_ows(unsigned char c) { return c == ' ' || c == '\t'; }
 
+static int is_digit(unsigned char c) { return c >= '0' && c <= '9'; }
+
 static int hexval(unsigned char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -94,19 +121,29 @@ static int hexval(unsigned char c) {
     return -1;
 }
 
-/* Case-insensitive name comparison that also treats '_' as '-', because
- * CGI/WSGI-style backends map both to '_' ("X_Forwarded_For" would otherwise
- * smuggle a spoofed HTTP_X_FORWARDED_FOR past the filter). */
-static int name_eq(const unsigned char *name, size_t len, const char *lit) {
+static int name_cmp(const unsigned char *name, size_t len, const char *lit, int us) {
     size_t n = strlen(lit);
     if (len != n) return 0;
     for (size_t i = 0; i < n; i++) {
         unsigned char a = name[i], b = (unsigned char)lit[i];
-        if (a == '_') a = '-';
+        if (us && a == '_') a = '-';
         if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
         if (a != b) return 0;
     }
     return 1;
+}
+
+/* Exact, case-insensitive name comparison (what every backend does). */
+static int name_is(const unsigned char *name, size_t len, const char *lit) {
+    return name_cmp(name, len, lit, 0);
+}
+
+/* Case-insensitive comparison that also treats '_' as '-', because
+ * CGI/WSGI-style backends map both to '_' ("X_Forwarded_For" would otherwise
+ * smuggle a spoofed HTTP_X_FORWARDED_FOR past the filter). Never used for
+ * framing: backends do not read 'Content_Length' as Content-Length. */
+static int name_eq(const unsigned char *name, size_t len, const char *lit) {
+    return name_cmp(name, len, lit, 1);
 }
 
 /* Headers the proxy owns. */
@@ -154,11 +191,13 @@ static int emit_or_fail(pq_http_rewriter_t *rw, pq_rw_emit_fn emit, void *ctx,
 static void finish_request(pq_http_rewriter_t *rw) {
     rw->head_len = 0;
     rw->line_len = 0;
-    if (rw->await_after_body) {
+    /* Wait for the Upgrade/CONNECT answer, unless the responses cannot be
+     * followed: then no tunnel is ever opened and parsing simply goes on. */
+    if (rw->await_after_body && rw->rs != RS_LOST) {
         rw->await_after_body = 0;
-        rw->status_len = 0;
         rw->st = ST_AWAIT;
     } else {
+        rw->await_after_body = 0;
         rw->st = ST_HEAD;
     }
 }
@@ -199,6 +238,19 @@ static int next_list_elem(const unsigned char *v, size_t len, size_t *pos,
         if (e > s) { *tok = v + s; *tok_len = e - s; return 1; }
     }
     return 0;
+}
+
+/* Every element of a comma-separated list is a bare token (empty elements
+ * allowed): no parameters, quotes or inner whitespace. */
+static int is_token_list(const unsigned char *v, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        while (i < len && (is_ows(v[i]) || v[i] == ',')) i++;
+        while (i < len && is_tchar(v[i])) i++;
+        while (i < len && is_ows(v[i])) i++;
+        if (i < len && v[i] != ',') return 0;
+    }
+    return 1;
 }
 
 /* Replace anything outside visible ASCII so a value can never inject
@@ -301,6 +353,7 @@ static int process_head(pq_http_rewriter_t *rw, pq_rw_emit_fn emit, void *ctx) {
     size_t n = rw->head_len;                 /* ends with CRLF CRLF */
     unsigned char *o = rw->out;
     size_t olen = 0;
+    rw->head_begun = 0;
 
     /* ---- request-line: method SP request-target SP HTTP-version ---- */
     const unsigned char *lf = memchr(h, '\n', n);
@@ -320,24 +373,19 @@ static int process_head(pq_http_rewriter_t *rw, pq_rw_emit_fn emit, void *ctx) {
     const unsigned char *ver = h + i + 1;
     size_t ver_len = rl_len - i - 1;
 
+    /* Only HTTP/1.x: the h2c prior-knowledge preface ("PRI * HTTP/2.0")
+     * would carry requests this rewriter cannot see. */
     int v11;
     if (ver_len == 8 && memcmp(ver, "HTTP/1.1", 8) == 0) {
         v11 = 1;
     } else if (ver_len == 8 && memcmp(ver, "HTTP/1.0", 8) == 0) {
         v11 = 0;
-    } else if (rw->first && ver_len == 8 && memcmp(ver, "HTTP/2.0", 8) == 0 &&
-               method_len == 3 && memcmp(h, "PRI", 3) == 0 &&
-               target_len == 1 && h[t0] == '*') {
-        /* h2c prior-knowledge preface: relay the connection untouched */
-        rw->first = 0;
-        rw->st = ST_PASSTHROUGH;
-        return emit_or_fail(rw, emit, ctx, h, n);
     } else {
         return fail(rw, PQ_RW_BAD_REQUEST);
     }
-    rw->first = 0;
 
     int is_connect = (method_len == 7 && memcmp(h, "CONNECT", 7) == 0);
+    int is_head    = (method_len == 4 && memcmp(h, "HEAD", 4) == 0);
 
     OUT_APPEND(h, rl_len + 2);
 
@@ -367,8 +415,13 @@ static int process_head(pq_http_rewriter_t *rw, pq_rw_emit_fn emit, void *ctx) {
         if (mk != MH_NONE) {
             /* Client-supplied values are dropped, unless the peer is a
              * trusted proxy whose forwarding headers are kept and extended.
-             * X-Real-IP and X-PQ-* are always set by this proxy alone. */
-            if (!rw->peer_trusted || mk == MH_REAL_IP || mk == MH_PQ) continue;
+             * X-Real-IP and X-PQ-* are always set by this proxy alone, and
+             * '_' spellings are always dropped: a load balancer maintains
+             * only the real names and passes "X_Forwarded_For" through
+             * from its client. */
+            if (!rw->peer_trusted || mk == MH_REAL_IP || mk == MH_PQ ||
+                memchr(line, '_', nlen))
+                continue;
             if (mk == MH_XFF) {
                 if (vlen == 0) continue;
                 if (nxff >= PQ_RW_MAX_XFF_LINES) return fail(rw, PQ_RW_BAD_REQUEST);
@@ -382,9 +435,9 @@ static int process_head(pq_http_rewriter_t *rw, pq_rw_emit_fn emit, void *ctx) {
             continue;
         }
 
-        if (name_eq(line, nlen, "host")) {
+        if (name_is(line, nlen, "host")) {
             host_count++;
-        } else if (name_eq(line, nlen, "content-length")) {
+        } else if (name_is(line, nlen, "content-length")) {
             if (vlen == 0 || vlen > 19) return fail(rw, PQ_RW_BAD_REQUEST);
             uint64_t v = 0;
             for (size_t k = 0; k < vlen; k++) {
@@ -397,7 +450,9 @@ static int process_head(pq_http_rewriter_t *rw, pq_rw_emit_fn emit, void *ctx) {
             }
             has_cl = 1;
             cl = v;
-        } else if (name_eq(line, nlen, "transfer-encoding")) {
+        } else if (name_is(line, nlen, "transfer-encoding")) {
+            /* "chunked" takes no parameters; codings are bare tokens */
+            if (!is_token_list(val, vlen)) return fail(rw, PQ_RW_BAD_REQUEST);
             has_te = 1;
             size_t p = 0;
             const unsigned char *tok;
@@ -406,9 +461,35 @@ static int process_head(pq_http_rewriter_t *rw, pq_rw_emit_fn emit, void *ctx) {
                 last_chunked = (tlen == 7 && strncasecmp((const char *)tok, "chunked", 7) == 0);
                 if (last_chunked) chunked_count++;
             }
-        } else if (name_eq(line, nlen, "upgrade")) {
-            has_upgrade = 1;
-        } else if (name_eq(line, nlen, "connection")) {
+        } else if (name_eq(line, nlen, "content-length") ||
+                   name_eq(line, nlen, "transfer-encoding")) {
+            /* "Content_Length": framing for some backends, an unrelated
+             * header for others (request smuggling either way). */
+            return fail(rw, PQ_RW_BAD_REQUEST);
+        } else if (name_eq(line, nlen, "http2-settings")) {
+            continue;                                   /* h2c upgrade only */
+        } else if (name_is(line, nlen, "upgrade")) {
+            /* h2c is cleartext HTTP/2 (RFC 7540 §3.2): after its 101 the
+             * requests could no longer be rewritten. Other protocols stay. */
+            size_t start = olen;
+            OUT_APPEND("Upgrade: ", 9);
+            size_t first_tok = olen;
+            size_t p = 0;
+            const unsigned char *tok;
+            size_t tlen;
+            while (next_list_elem(val, vlen, &p, &tok, &tlen)) {
+                if (tlen == 3 && strncasecmp((const char *)tok, "h2c", 3) == 0) continue;
+                if (olen > first_tok) OUT_APPEND(", ", 2);
+                OUT_APPEND(tok, tlen);
+            }
+            if (olen == first_tok) {
+                olen = start;
+            } else {
+                OUT_APPEND("\r\n", 2);
+                has_upgrade = 1;
+            }
+            continue;
+        } else if (name_is(line, nlen, "connection")) {
             /* Drop connection options that name proxy-owned headers, so an
              * intermediary cannot be told to strip them as hop-by-hop. */
             size_t start = olen;
@@ -418,8 +499,9 @@ static int process_head(pq_http_rewriter_t *rw, pq_rw_emit_fn emit, void *ctx) {
             const unsigned char *tok;
             size_t tlen;
             while (next_list_elem(val, vlen, &p, &tok, &tlen)) {
-                if (is_managed_header(tok, tlen)) continue;
-                if (name_eq(tok, tlen, "upgrade")) conn_upgrade = 1;
+                if (is_managed_header(tok, tlen) || name_eq(tok, tlen, "http2-settings"))
+                    continue;
+                if (name_is(tok, tlen, "upgrade")) conn_upgrade = 1;
                 if (olen > first_tok) OUT_APPEND(",", 1);
                 OUT_APPEND(tok, tlen);
             }
@@ -467,6 +549,10 @@ static int process_head(pq_http_rewriter_t *rw, pq_rw_emit_fn emit, void *ctx) {
 
     int rc = emit_or_fail(rw, emit, ctx, o, olen);
     if (rc != PQ_RW_OK) return rc;
+    /* Remember what the response must look like (HEAD: no body). */
+    if (rw->rs != RS_TUNNEL && rw->requests - rw->responses >= PQ_RW_MAX_INFLIGHT)
+        rw->rs = RS_LOST;
+    rw->req_head[rw->requests % PQ_RW_MAX_INFLIGHT] = (unsigned char)is_head;
     rw->requests++;
 
     rw->await_after_body = is_connect || (has_upgrade && conn_upgrade);
@@ -570,7 +656,7 @@ pq_http_rewriter_t *pq_http_rewriter_new(const char *inject) {
     pq_http_rewriter_t *rw = calloc(1, sizeof(*rw));
     if (!rw) return NULL;
     rw->st = ST_HEAD;
-    rw->first = 1;
+    rw->rs = RS_STATUS;
     if (ilen) memcpy(rw->inject, inject, ilen);
     rw->inject_len = ilen;
     return rw;
@@ -629,14 +715,14 @@ int pq_http_rewriter_feed(pq_http_rewriter_t *rw, const unsigned char *in,
 
         case ST_HEAD: {
             if (rw->head_len == 0) {
+                rw->head_begun = 1;          /* empty lines count for the head timer */
                 /* RFC 9112 §2.2: ignore empty lines before a request-line */
                 while (i < len && (in[i] == '\r' || in[i] == '\n')) i++;
                 if (i == len) return PQ_RW_OK;
-                /* Not HTTP at all (binary protocol): relay untouched. */
-                if (rw->first && !is_tchar(in[i])) {
-                    rw->st = ST_PASSTHROUGH;
-                    continue;
-                }
+                /* A request-line starts with a method token. Anything else
+                 * (leading whitespace, a binary protocol) is not HTTP/1.x
+                 * and must not reach the backend unrewritten. */
+                if (!is_tchar(in[i])) return fail(rw, PQ_RW_BAD_REQUEST);
             }
             size_t old = rw->head_len;
             size_t room = PQ_RW_MAX_HEAD - old;
@@ -718,26 +804,13 @@ int pq_http_rewriter_feed(pq_http_rewriter_t *rw, const unsigned char *in,
     return PQ_RW_OK;
 }
 
-int pq_http_rewriter_on_response(pq_http_rewriter_t *rw, const unsigned char *data,
-                                 size_t len, pq_rw_emit_fn emit, void *ctx) {
-    if (!rw || rw->st != ST_AWAIT) return PQ_RW_OK;
+/* ======================================================================== */
+/* Response tracking                                                        */
+/* ======================================================================== */
 
-    size_t need = sizeof(rw->status) - rw->status_len;
-    size_t take = len < need ? len : need;
-    memcpy(rw->status + rw->status_len, data, take);
-    rw->status_len += take;
-    if (rw->status_len < sizeof(rw->status)) return PQ_RW_OK;
-
-    /* "HTTP/1.x NNN" */
-    const unsigned char *s = rw->status;
-    int code = -1;
-    if (memcmp(s, "HTTP/1.", 7) == 0 && s[8] == ' ' &&
-        s[9] >= '0' && s[9] <= '9' && s[10] >= '0' && s[10] <= '9' &&
-        s[11] >= '0' && s[11] <= '9') {
-        code = (s[9] - '0') * 100 + (s[10] - '0') * 10 + (s[11] - '0');
-    }
-    int tunnel = rw->await_connect ? (code >= 200 && code < 300) : (code == 101);
-
+/* The response to the pending Upgrade/CONNECT request is known: open the
+ * tunnel, or resume parsing the client bytes held back meanwhile. */
+static int settle_await(pq_http_rewriter_t *rw, int tunnel, pq_rw_emit_fn emit, void *ctx) {
     unsigned char *pend = rw->pending;
     size_t pend_len = rw->pending_len;
     rw->pending = NULL;
@@ -746,6 +819,7 @@ int pq_http_rewriter_on_response(pq_http_rewriter_t *rw, const unsigned char *da
     int rc = PQ_RW_OK;
     if (tunnel) {
         rw->st = ST_PASSTHROUGH;
+        rw->rs = RS_TUNNEL;
         if (pend_len) rc = emit_or_fail(rw, emit, ctx, pend, pend_len);
     } else {
         rw->st = ST_HEAD;
@@ -756,8 +830,179 @@ int pq_http_rewriter_on_response(pq_http_rewriter_t *rw, const unsigned char *da
     return rc;
 }
 
+static void response_done(pq_http_rewriter_t *rw) {
+    rw->responses++;
+    rw->rs = RS_STATUS;
+}
+
+static void status_line(pq_http_rewriter_t *rw, const unsigned char *l, size_t n) {
+    if (n == 0) return;                                 /* stray empty line */
+    if (rw->responses >= rw->requests ||                /* nobody asked */
+        n < 12 || memcmp(l, "HTTP/1.", 7) != 0 || (l[7] != '0' && l[7] != '1') ||
+        l[8] != ' ' || !is_digit(l[9]) || !is_digit(l[10]) || !is_digit(l[11]) ||
+        (n > 12 && l[12] != ' ')) {
+        rw->rs = RS_LOST;
+        return;
+    }
+    rw->rs_code = (l[9] - '0') * 100 + (l[10] - '0') * 10 + (l[11] - '0');
+    rw->rs_cl_seen = rw->rs_te = rw->rs_chunked = 0;
+    rw->rs_cl = 0;
+    rw->rs = RS_HEADERS;
+}
+
+static void header_line(pq_http_rewriter_t *rw, const unsigned char *l, size_t n) {
+    if (is_ows(l[0])) return;                           /* obs-fold continuation */
+    const unsigned char *colon = memchr(l, ':', n);
+    if (!colon) { rw->rs = RS_LOST; return; }
+    size_t nl = (size_t)(colon - l), a = nl + 1, b = n;
+    while (a < b && is_ows(l[a])) a++;
+    while (b > a && is_ows(l[b - 1])) b--;
+
+    if (name_is(l, nl, "content-length")) {
+        uint64_t v = 0;
+        if (rw->rline_over || a == b || b - a > 19) { rw->rs = RS_LOST; return; }
+        for (size_t k = a; k < b; k++) {
+            if (l[k] < '0' || l[k] > '9') { rw->rs = RS_LOST; return; }
+            v = v * 10 + (uint64_t)(l[k] - '0');
+        }
+        if (rw->rs_cl_seen && v != rw->rs_cl) { rw->rs = RS_LOST; return; }
+        rw->rs_cl_seen = 1;
+        rw->rs_cl = v;
+    } else if (name_is(l, nl, "transfer-encoding")) {
+        if (rw->rline_over) { rw->rs = RS_LOST; return; }
+        size_t p = 0;
+        const unsigned char *tok;
+        size_t tlen;
+        rw->rs_te = 1;
+        while (next_list_elem(l + a, b - a, &p, &tok, &tlen))
+            rw->rs_chunked = (tlen == 7 && strncasecmp((const char *)tok, "chunked", 7) == 0);
+    }
+}
+
+/* End of a response head (RFC 9112 §6.3). */
+static int end_of_head(pq_http_rewriter_t *rw, pq_rw_emit_fn emit, void *ctx) {
+    int code = rw->rs_code;
+    int awaited = rw->st == ST_AWAIT && rw->responses + 1 == rw->requests;
+    int tunnel = awaited && (rw->await_connect ? (code >= 200 && code < 300) : code == 101);
+
+    if (tunnel) {
+        rw->responses++;
+        return settle_await(rw, 1, emit, ctx);
+    }
+    if (code == 101) {                       /* switched without being asked */
+        rw->rs = RS_LOST;
+        return awaited ? settle_await(rw, 0, emit, ctx) : PQ_RW_OK;
+    }
+    if (code < 200) {                        /* interim; the final response follows */
+        rw->rs = RS_STATUS;
+        return PQ_RW_OK;
+    }
+    if (rw->req_head[rw->responses % PQ_RW_MAX_INFLIGHT] || code == 204 || code == 304) {
+        response_done(rw);
+    } else if (rw->rs_te) {
+        rw->rs = rw->rs_chunked ? RS_CHUNK_SIZE : RS_CLOSE;
+    } else if (rw->rs_cl_seen) {
+        if (rw->rs_cl == 0) {
+            response_done(rw);
+        } else {
+            rw->rs_remaining = rw->rs_cl;
+            rw->rs = RS_BODY;
+        }
+    } else {
+        rw->rs = RS_CLOSE;
+    }
+    return awaited ? settle_await(rw, 0, emit, ctx) : PQ_RW_OK;
+}
+
+static void chunk_size_line(pq_http_rewriter_t *rw, const unsigned char *l, size_t n) {
+    uint64_t size = 0;
+    size_t k = 0;
+    int hv;
+    while (k < n && (hv = hexval(l[k])) >= 0) {
+        if (k >= 16) { rw->rs = RS_LOST; return; }
+        size = (size << 4) | (uint64_t)hv;
+        k++;
+    }
+    if (k == 0 || (k < n && l[k] != ';' && !is_ows(l[k]))) { rw->rs = RS_LOST; return; }
+    if (size == 0) {
+        rw->rs = RS_TRAILER;
+    } else {
+        rw->rs_remaining = size;
+        rw->rs = RS_CHUNK_DATA;
+    }
+}
+
+int pq_http_rewriter_on_response(pq_http_rewriter_t *rw, const unsigned char *data,
+                                 size_t len, pq_rw_emit_fn emit, void *ctx) {
+    if (!rw) return PQ_RW_OK;
+    size_t i = 0;
+    int rc = PQ_RW_OK;
+    while (i < len && rc == PQ_RW_OK) {
+        rs_state_t st = rw->rs;
+        if (st == RS_CLOSE || st == RS_TUNNEL || st == RS_LOST) break;
+
+        if (st == RS_BODY || st == RS_CHUNK_DATA) {
+            size_t n = len - i;
+            if ((uint64_t)n > rw->rs_remaining) n = (size_t)rw->rs_remaining;
+            i += n;
+            rw->rs_remaining -= n;
+            if (rw->rs_remaining == 0) {
+                if (st == RS_BODY) response_done(rw);
+                else rw->rs = RS_CHUNK_CRLF;
+            }
+            continue;
+        }
+
+        /* Line states: collect one LF-terminated line (CR stripped). */
+        const unsigned char *lf = memchr(data + i, '\n', len - i);
+        size_t take = lf ? (size_t)(lf - (data + i)) : len - i;
+        size_t room = sizeof(rw->rline) - rw->rline_len;
+        size_t copy = take < room ? take : room;
+        memcpy(rw->rline + rw->rline_len, data + i, copy);
+        rw->rline_len += copy;
+        if (copy < take) rw->rline_over = 1;
+        i += take + (lf ? 1 : 0);
+        if (!lf) break;
+
+        const unsigned char *l = rw->rline;
+        size_t n = rw->rline_len;
+        if (n > 0 && l[n - 1] == '\r') n--;
+        switch (st) {
+        case RS_STATUS:     status_line(rw, l, n); break;
+        case RS_HEADERS:    if (n == 0) rc = end_of_head(rw, emit, ctx);
+                            else header_line(rw, l, n);
+                            break;
+        case RS_CHUNK_SIZE: chunk_size_line(rw, l, n); break;
+        case RS_CHUNK_CRLF: rw->rs = n == 0 ? RS_CHUNK_SIZE : RS_LOST; break;
+        case RS_TRAILER:    if (n == 0) response_done(rw); break;
+        default:            break;
+        }
+        rw->rline_len = 0;
+        rw->rline_over = 0;
+    }
+    /* A stream that cannot be followed never opens a tunnel. */
+    if (rc == PQ_RW_OK && rw->rs == RS_LOST && rw->st == ST_AWAIT)
+        rc = settle_await(rw, 0, emit, ctx);
+    return rc;
+}
+
+long pq_http_rewriter_unanswered(const pq_http_rewriter_t *rw) {
+    if (!rw || rw->st == ST_PASSTHROUGH || rw->rs != RS_STATUS || rw->rline_len || rw->rline_over)
+        return -1;
+    return (long)(rw->requests - rw->responses);
+}
+
+unsigned long pq_http_rewriter_response_count(const pq_http_rewriter_t *rw) {
+    return rw ? rw->responses : 0;
+}
+
+int pq_http_rewriter_idle(const pq_http_rewriter_t *rw) {
+    if (!rw || rw->st == ST_PASSTHROUGH || rw->rs == RS_TUNNEL || rw->rs == RS_LOST) return 1;
+    return rw->st == ST_HEAD && !rw->head_begun && pq_http_rewriter_unanswered(rw) == 0;
+}
+
 int pq_http_rewriter_in_head(const pq_http_rewriter_t *rw) {
-    return rw && rw->st == ST_HEAD && rw->head_len > 0;
+    return rw && rw->st == ST_HEAD && rw->head_begun;
 }
 
 int pq_http_rewriter_awaiting_response(const pq_http_rewriter_t *rw) {

@@ -493,7 +493,7 @@ pq_proxy_result_t pq_proxy_relay(SSL *ssl, int backend_fd, SSL *backend_ssl,
                     result.error = -1;
                     break;
                 }
-                if (rw && pq_http_rewriter_awaiting_response(rw)) {
+                if (rw) {
                     int rc = pq_http_rewriter_on_response(rw, buf, (size_t)n, out_emit, &out);
                     if (rc == PQ_RW_OK && out_flush(&out) != 0) rc = PQ_RW_EMIT_FAILED;
                     if (rc != PQ_RW_OK) {
