@@ -17,19 +17,19 @@ Any code change, new feature, performance optimization, or bug fix exceeding 10 
 ## How to Sign
 
 1. Read the full CLA text below
-2. Add a file named `CLA_SIGNED.txt` to the root of your pull request. Run this in your clone; it fills in your name from `git config user.name`, your GitHub username from the GitHub CLI (`gh`) and today's date (YYYY-MM-DD):
+2. Add your signature to `CLA_SIGNED.txt` in the root of your pull request. Run this in your clone; it appends a signature with your name from `git config user.name`, your GitHub username from the GitHub CLI (`gh`) and today's date (YYYY-MM-DD):
 
 ```bash
-printf 'I, %s, agree to the terms of the PQ-TLS Server Contributor License Agreement.\nGitHub Username: %s\nDate: %s\n' \
-    "$(git config user.name)" "$(gh api user --jq .login)" "$(date +%F)" > CLA_SIGNED.txt
+printf '\nI, %s, agree to the terms of the PQ-TLS Server Contributor License Agreement.\nGitHub Username: %s\nDate: %s\n' \
+    "$(git config user.name)" "$(gh api user --jq .login)" "$(date +%F)" >> CLA_SIGNED.txt
 cat CLA_SIGNED.txt
 ```
 
-Check that the first line has your full name and the second your GitHub username (without `gh`, type the username in yourself), then commit the file with your change.
+Check that your signature has your full name on its first line and your GitHub username on the second (without `gh`, type the username in yourself) and that the signatures of earlier contributors are still in the file, then commit the file with your change. You sign once: when your pull request is merged, the file on `master` holds your signature for your later ones.
 
 3. The project maintainer will verify this before merging your PR.
 
-The repository also has a CLA Assistant workflow (`.github/workflows/cla.yml`) that is meant to take the signature as a pull request comment (`I have read the CLA Document and I hereby sign the CLA`), but its runs on pull requests have failed so far (checked 2026-12-14), so sign with the file.
+The `CLA` check on a pull request (`.github/workflows/cla.yml`) looks for that signature. It passes when the pull request changes at most 10 lines (not counting `CLA_SIGNED.txt`), or when every GitHub account with a commit in it has signed, in this pull request or an earlier one. Commits that GitHub cannot link to an account count as the account's that opened the pull request. Pull requests by the maintainer and by Dependabot pass without a signature. The check fails when a pull request removes someone's signature or adds one for an account that has no commit in it.
 
 ---
 

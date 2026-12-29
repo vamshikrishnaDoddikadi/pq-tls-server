@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- The CLA check on pull requests failed at startup on every pull request:
+  GitHub blocks the `pull_request_target` trigger on public repositories by
+  default, and the CLA Assistant action needs it. `.github/workflows/cla.yml`
+  now runs on `pull_request` with a read-only token and looks for the
+  signature in `CLA_SIGNED.txt` that CLA.md asks for
+  (`.github/scripts/cla_check.py`). Signatures are appended to that file,
+  one block per contributor; the README badge links to CLA.md.
+
 ## [2.3.0] - 2026-12-29
 
 This entry covers the 2.3.0 changes, the fixes from the audit of the 2.3.0

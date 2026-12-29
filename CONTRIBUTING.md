@@ -62,13 +62,17 @@ Read the full [Installation Guide](INSTALL.md) for distro-specific steps.
 
 The CLA grants the project the right to distribute your contribution under both the MIT open-source license and any future commercial licenses. You retain ownership of your contribution.
 
-How to sign: add `CLA_SIGNED.txt` to your PR root. This writes it with your
-git name, your GitHub user name and today's date (check the name before
-you commit it):
+How to sign: add your signature to `CLA_SIGNED.txt` in your PR root. This
+appends it with your git name, your GitHub user name and today's date (check
+the name before you commit it, and keep the signatures the file already has):
 ```bash
-printf 'I, %s, agree to the terms of the PQ-TLS Server Contributor License Agreement.\nGitHub Username: %s\nDate: %s\n' \
-    "$(git config user.name)" "$(gh api user -q .login)" "$(date +%F)" > CLA_SIGNED.txt
+printf '\nI, %s, agree to the terms of the PQ-TLS Server Contributor License Agreement.\nGitHub Username: %s\nDate: %s\n' \
+    "$(git config user.name)" "$(gh api user -q .login)" "$(date +%F)" >> CLA_SIGNED.txt
 ```
+
+You sign once. The `CLA` check on the pull request looks for the signature of
+every GitHub account with a commit in it (the rules are in [CLA.md](CLA.md),
+"How to Sign").
 
 See [CLA.md](CLA.md) for the full text. Trivial changes (typos, docs under 10 lines) don't require signing.
 
@@ -232,7 +236,7 @@ security(mgmt): add CSRF protection to config API
 1. **Fork & Branch** — Create a feature branch from `master`
 2. **Build** — `cmake -S . -B build && cmake --build build -j`
 3. **Test** — `ctest --test-dir build` and the end-to-end suites (see [Testing](#testing); CI runs all of them)
-4. **Sign the CLA** — add `CLA_SIGNED.txt` as described in [CLA Requirement](#cla-requirement) if you haven't signed
+4. **Sign the CLA** — add your signature to `CLA_SIGNED.txt` as described in [CLA Requirement](#cla-requirement) if you haven't signed
 5. **Open PR** — Against `master`. Use the PR template below
 6. **Review** — At least one maintainer review required
 7. **Merge** — Squash-merge with a conventional commit message
@@ -343,6 +347,7 @@ Every PR triggers GitHub Actions CI:
 3. cppcheck and CodeQL
 4. Build the Docker image (its build runs the unit tests and `e2e.sh`) and test it, `docker-compose.yml` and the Helm chart (`PKG_SECTIONS="helm docker compose helm-pod" tests/e2e/packaging.sh`)
 5. On release tags and manual runs (`workflow_dispatch`): `scripts/install.sh` in Debian 13 and Ubuntu 24.04 containers (`PKG_SECTIONS=install tests/e2e/packaging.sh`)
+6. The `CLA` workflow checks the pull request for the signatures described in [CLA Requirement](#cla-requirement) (`.github/scripts/cla_check.py`; its unit tests: `python3 .github/scripts/test_cla_check.py`)
 
 There is no ThreadSanitizer job; for changes to locking, build with
 `-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_FLAGS=-fsanitize=thread` (not

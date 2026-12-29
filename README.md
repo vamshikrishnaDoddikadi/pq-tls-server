@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/vamshikrishnaDoddikadi/pq-tls-server/actions/workflows/ci.yml/badge.svg)](https://github.com/vamshikrishnaDoddikadi/pq-tls-server/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![CLA Assistant](https://github.com/vamshikrishnaDoddikadi/pq-tls-server/actions/workflows/cla.yml/badge.svg)](.github/workflows/cla.yml)
+[![CLA](https://img.shields.io/badge/CLA-required-blue.svg)](CLA.md)
 [![TLS 1.3](https://img.shields.io/badge/TLS-1.3-green.svg)](https://www.rfc-editor.org/rfc/rfc8446)
 [![Post-Quantum](https://img.shields.io/badge/Post--Quantum-ML--KEM--768-purple.svg)](https://csrc.nist.gov/pubs/fips/203/final)
 [![C](https://img.shields.io/badge/language-C-blue.svg)](#building)
