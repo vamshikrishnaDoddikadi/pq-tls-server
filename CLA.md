@@ -29,7 +29,7 @@ Check that your signature has your full name on its first line and your GitHub u
 
 3. The project maintainer will verify this before merging your PR.
 
-The `CLA` check on a pull request (`.github/workflows/cla.yml`) looks for that signature. It passes when the pull request changes at most 10 lines (not counting `CLA_SIGNED.txt`), or when every GitHub account with a commit in it has signed, in this pull request or an earlier one. Commits that GitHub cannot link to an account count as the account's that opened the pull request. Pull requests by the maintainer and by Dependabot pass without a signature. The check fails when a pull request removes someone's signature or adds one for an account that has no commit in it.
+The `CLA` check on a pull request (`.github/workflows/cla.yml`) looks for that signature. It passes when the pull request changes at most 10 lines (not counting `CLA_SIGNED.txt`), or when the account that opened it and every GitHub account with a commit in it have signed, in this pull request or an earlier one. Pull requests by the maintainer and by Dependabot pass without a signature. A pull request can add only the signature of the account that opened it, so a co-author signs in a pull request of their own (one that only adds the signature is enough), and the check fails when a pull request removes a signature.
 
 ---
 

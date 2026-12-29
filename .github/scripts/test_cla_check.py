@@ -99,6 +99,20 @@ class Evaluate(unittest.TestCase):
                                   [changed("Dockerfile", 500)], None, None, ALLOW)
         self.assertIn("allowlisted", reason)
 
+    def test_commits_by_an_allowlisted_account_do_not_exempt_the_opener(self):
+        # The author of a commit is whatever its e-mail address says
+        for commits in ([commit("dependabot[bot]")], [commit(MAINTAINER), commit(None)]):
+            _, _, unsigned = self.check(False, "mallory", commits, [changed("a.c", 200)],
+                                        None, None, ALLOW)
+            self.assertEqual(unsigned, ["mallory"])
+
+    def test_maintainer_pull_request_with_a_contributors_commits(self):
+        commits = [commit(None), commit("ada")]
+        _, _, unsigned = self.check(False, MAINTAINER, commits, [changed("a.c", 200)],
+                                    None, None, ALLOW)
+        self.assertEqual(unsigned, ["ada"])
+        self.check(True, MAINTAINER, commits, [changed("a.c", 200)], block("ada"), None, ALLOW)
+
     def test_maintainer_with_commits_github_cannot_link_passes(self):
         self.check(True, MAINTAINER, [commit(None)] * 3, [changed("src/a.c", 5000)],
                    None, None, ALLOW)
@@ -150,7 +164,22 @@ class Evaluate(unittest.TestCase):
         self.assertEqual(unsigned, ["bob"])
         self.assertEqual(len(problems), 1)
         self.check(True, "ada", commits, [changed("a.c", 200)],
-                   None, block("ada") + "\n" + block("bob"), ALLOW)
+                   block("bob"), block("ada") + "\n" + block("bob"), ALLOW)
+
+    def test_the_opener_has_to_sign_even_without_a_commit(self):
+        _, _, unsigned = self.check(False, "bob", [commit("ada")], [changed("a.c", 200)],
+                                    block("ada"), None, ALLOW)
+        self.assertEqual(unsigned, ["bob"])
+
+    def test_deleted_account(self):
+        _, _, unsigned = self.check(False, "", [commit(None)], [changed("a.c", 200)],
+                                    None, None, ALLOW)
+        self.assertEqual(unsigned, ["ghost"])
+
+    def test_signature_only_pull_request_passes(self):
+        # How a co-author signs: a pull request of their own that adds their block
+        self.check(True, "bob", [commit("bob")], [signature_file(added="\n" + block("bob"))],
+                   block("ada"), block("ada") + "\n" + block("bob"), ALLOW)
 
     # --- changes to the signature file -------------------------------------
     def test_removing_a_signature_fails_whatever_the_size(self):
@@ -167,12 +196,15 @@ class Evaluate(unittest.TestCase):
             _, problems, _ = self.check(False, "ada", [commit("ada")], [f], block("bob"), None, ALLOW)
             self.assertIn("@bob", problems[0])
 
-    def test_signature_for_someone_without_a_commit_fails(self):
-        files = [changed("a.c", 200), signature_file(added=block("ada") + block("carol"))]
-        _, problems, _ = self.check(False, "ada", [commit("ada")], files,
-                                    None, block("ada") + block("carol"), ALLOW)
+    def test_only_the_openers_signature_can_be_added(self):
+        # carol has no commit here; bob has one, but its author field proves nothing
+        files = [changed("a.c", 200),
+                 signature_file(added=block("ada") + block("bob") + block("carol"))]
+        _, problems, _ = self.check(False, "ada", [commit("ada"), commit("bob")], files,
+                                    None, block("ada") + block("bob") + block("carol"), ALLOW)
         self.assertEqual(len(problems), 1)
-        self.assertIn("adds a signature for @carol", problems[0])
+        self.assertIn("adds a signature for @bob, @carol.", problems[0])
+        self.assertIn("(@ada)", problems[0])
 
     def test_signature_file_change_without_a_diff_fails(self):
         _, problems, _ = self.check(False, "ada", [commit("ada")],

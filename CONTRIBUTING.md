@@ -71,8 +71,8 @@ printf '\nI, %s, agree to the terms of the PQ-TLS Server Contributor License Agr
 ```
 
 You sign once. The `CLA` check on the pull request looks for the signature of
-every GitHub account with a commit in it (the rules are in [CLA.md](CLA.md),
-"How to Sign").
+the account that opened it and of every GitHub account with a commit in it
+(the rules are in [CLA.md](CLA.md), "How to Sign").
 
 See [CLA.md](CLA.md) for the full text. Trivial changes (typos, docs under 10 lines) don't require signing.
 

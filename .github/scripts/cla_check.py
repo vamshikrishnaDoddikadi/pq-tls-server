@@ -3,21 +3,23 @@
 
 A pull request passes when one of these holds:
 
-  * every account with a commit in it is on the allowlist (the maintainer
-    and the bots);
+  * the account that opened it and every account with a commit in it are on
+    the allowlist (the maintainer and the bots);
   * it changes at most TRIVIAL_MAX lines, not counting CLA_SIGNED.txt
     (CLA.md: changes exceeding 10 lines need a signed CLA);
-  * every other account with a commit in it has a signature block in
-    CLA_SIGNED.txt, on the base branch or added by the pull request:
+  * each of those accounts that is not on the allowlist has a signature
+    block in CLA_SIGNED.txt, on the base branch or added by the pull request:
 
         I, Full Name, agree to the terms of the PQ-TLS Server Contributor License Agreement.
         GitHub Username: login
         Date: YYYY-MM-DD
 
-Commits that GitHub cannot link to an account count as the account's that
-opened the pull request. Unless everyone is on the allowlist, the check
-fails when the pull request removes a signature or adds one for an account
-that has no commit in it.
+The account that opened the pull request always counts, because the author
+of a commit is whatever its e-mail address says: commits "by" an allowlisted
+account must not exempt anyone, and commits that GitHub cannot link to an
+account are the opener's. For the same reason a pull request can add only
+the signature of the account that opened it, and cannot remove one. Pull
+requests opened by an allowlisted account may change the file freely.
 
 The script only reads the pull request through the GitHub API, so a
 read-only token is enough (.github/workflows/cla.yml).
@@ -100,23 +102,19 @@ def evaluate(opener, commits, files, base_text, head_text, allowlist):
     says what to fix and unsigned lists the logins that still have to sign.
     """
     allow = {a.lower() for a in allowlist}
-    authors = {}                       # lower case -> as GitHub spells it
-    unlinked = 0
+    opener = opener or "ghost"         # GitHub's name for a deleted account
+    accounts = {opener.lower(): opener}                # lower case -> as GitHub spells it
     for c in commits:
         login = (c.get("author") or {}).get("login")
         if login:
-            authors[login.lower()] = login
-        else:
-            unlinked += 1
-    if unlinked or not authors:        # count as the opener's
-        authors.setdefault(opener.lower(), opener)
+            accounts.setdefault(login.lower(), login)
 
-    required = sorted(a for a in authors if a not in allow)
+    required = sorted(a for a in accounts if a not in allow)
     if not required:
-        return True, "every commit is by an allowlisted account", [], []
+        return True, "opened by an allowlisted account, with no commits by other accounts", [], []
 
     size = 0
-    added, removed, problems = set(), set(), []
+    added, removed, no_diff, problems = set(), set(), False, []
     base_signed, head_signed = parse_signatures(base_text), parse_signatures(head_text)
     for f in files:
         if SIGNATURE_FILE not in (f.get("filename"), f.get("previous_filename")):
@@ -126,18 +124,21 @@ def evaluate(opener, commits, files, base_text, head_text, allowlist):
         elif "patch" in f:
             added, removed = patch_usernames(f["patch"])
         else:
+            no_diff = True
+
+    if opener.lower() not in allow:
+        if no_diff:
             problems.append("GitHub gives no diff for the change to %s (too large, or "
                             "not text), so it cannot be checked." % SIGNATURE_FILE)
-
-    if removed:
-        problems.append("This pull request removes the signature of %s from %s. Keep the "
-                        "signatures the file has and add yours at its end."
-                        % (_logins(removed), SIGNATURE_FILE))
-    forged = added - set(authors) - {opener.lower()}
-    if forged:
-        problems.append("This pull request adds a signature for %s, who has no commit in "
-                        "it. Everyone signs in a pull request of their own."
-                        % _logins(forged))
+        if removed:
+            problems.append("This pull request removes the signature of %s from %s. Keep "
+                            "the signatures the file has and add yours at its end."
+                            % (_logins(removed), SIGNATURE_FILE))
+        if added - {opener.lower()}:
+            problems.append("This pull request adds a signature for %s. A pull request can "
+                            "add only the signature of the account that opened it (@%s): "
+                            "everyone signs in a pull request of their own."
+                            % (_logins(added - {opener.lower()}), opener))
     if problems:
         return False, "%s is changed in a way the check does not accept" % SIGNATURE_FILE, problems, []
 
@@ -145,11 +146,11 @@ def evaluate(opener, commits, files, base_text, head_text, allowlist):
         return True, ("%d changed line(s): changes of up to %d lines need no signed CLA"
                       % (size, TRIVIAL_MAX)), [], []
 
-    unsigned = [authors[a] for a in required if a not in base_signed | head_signed]
+    unsigned = [accounts[a] for a in required if a not in base_signed | head_signed]
     if unsigned:
         problems = ["@%s has not signed the CLA (CLA.md, \"How to Sign\")." % u for u in unsigned]
         return False, "%d changed lines need a signed CLA" % size, problems, unsigned
-    return True, "signed by %s" % _logins(required, authors), [], []
+    return True, "signed by %s" % _logins(required, accounts), [], []
 
 
 def _logins(logins, spelling=None):
