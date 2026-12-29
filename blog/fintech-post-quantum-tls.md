@@ -88,7 +88,7 @@ curl --cacert certs/ca.crt https://localhost:8443/
 
 Fintech is the canary in the quantum coal mine. The data is valuable, the timelines are shortening, and the clock is ticking. Post-quantum TLS isn't a "future" problem — it's a *today* problem for anyone with 5+ year data retention requirements.
 
-**PQ-TLS Server is free and open-source (MIT); version 2.3.0 is not released yet.** Start with one non-critical service, benchmark it, and build your migration roadmap from there.
+**PQ-TLS Server is free and open-source (MIT); the current release is v2.3.0.** Start with one non-critical service, benchmark it, and build your migration roadmap from there.
 
 ---
 

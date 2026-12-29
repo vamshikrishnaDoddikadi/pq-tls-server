@@ -8,7 +8,7 @@
 
 ---
 
-## Remediation Status (2.3.0, unreleased; December 2026)
+## Remediation Status (2.3.0; December 2026)
 
 "Test" names the regression test or end-to-end check that covers the fix
 (unit tests run with `ctest`; `tests/e2e/*.sh` start real servers).

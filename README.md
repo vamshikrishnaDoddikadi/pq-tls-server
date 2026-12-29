@@ -945,7 +945,7 @@ PQ-TLS Server uses a **benevolent-dictator-for-life (BDFL)** governance model wi
 
 ### Versioning
 
-This project follows [Semantic Versioning 2.0.0](https://semver.org/). Breaking changes to public API increment the major version. The version in this tree is **2.3.0**, which is not released yet (see [CHANGELOG.md](CHANGELOG.md)).
+This project follows [Semantic Versioning 2.0.0](https://semver.org/). Breaking changes to public API increment the major version. The current release is **v2.3.0** (see [CHANGELOG.md](CHANGELOG.md)).
 
 ### Roadmap
 

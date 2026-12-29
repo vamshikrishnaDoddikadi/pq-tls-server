@@ -1,9 +1,8 @@
 # Promises and the tests that check them
 
 This file lists what [README.md](../README.md) and [INSTALL.md](../INSTALL.md)
-promise, how each promise is checked, and the result on this tree (2.3.0,
-unreleased). It answers one question: does the code deliver what the
-documentation says?
+promise, how each promise is checked, and the result for release 2.3.0. It
+answers one question: does the code deliver what the documentation says?
 
 ## How to read it
 
