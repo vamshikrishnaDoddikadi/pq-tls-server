@@ -1,0 +1,8 @@
+# The maintainer's author identity. Commits made from June to December 2026
+# carry a different address (the two parts of the name in the other order),
+# five earlier ones a placeholder, and the rest GitHub's no-reply address;
+# with this file git log, shortlog and blame show one author for all of
+# them. GitHub does not read this file.
+Vamshi Krishna Doddikadi <doddikadivamshikrishna@gmail.com> <vamshikrishnadoddikadi@gmail.com>
+Vamshi Krishna Doddikadi <doddikadivamshikrishna@gmail.com> <vamshikrishna.doddikadi@example.com>
+Vamshi Krishna Doddikadi <doddikadivamshikrishna@gmail.com> <208143233+vamshikrishnaDoddikadi@users.noreply.github.com>
